@@ -4774,6 +4774,35 @@ class TestKnowledgeRetrievalAndPointView(TopicDockTestCase):
             [entry["index"] for entry in data["outline"]], ["1.1", "1.2"]
         )
 
+    def test_k_view_empty_aliases_meta_line_has_no_concept_segment(self):
+        store = make_store()
+        self._save_doc(store, "no-alias-doc", aliases=[])
+
+        code, out = run_cli(["k", "view", "1", "--store-dir", str(store)])
+        self.assertEqual(code, 0, out)
+        self.assertIn("# no-alias-doc 教程标题", out)
+        self.assertIn("领域: search-ir", out)
+        self.assertRegex(out, r"更新: \d{4}-\d{2}-\d{2}")
+        self.assertNotIn("概念标签:", out)
+        self.assertNotIn("  ", out)
+
+    def test_k_view_index_sec_human_slice_is_coherent_without_machine_noise(self):
+        store, _saved = self._bound_store()
+
+        code, out = run_cli(["k", "view", "1.2", "--store-dir", str(store)])
+        self.assertEqual(code, 0, out)
+        self.assertIn("# joint-knowledge 教程标题", out)
+        self.assertIn("领域: search-ir", out)
+        self.assertIn("## BM25 打分三大直觉与算例", out)
+        self.assertIn(MECHANISM_BODY, out)
+        self.assertIn("例：短文 A vs 长水文 B 对账", out)
+        self.assertNotIn("## 倒排索引与 FTS5 直觉", out)
+        self.assertNotIn(EXAMPLE_BODY, out)
+        self.assertNotIn("[S2]", out)
+        self.assertNotIn("(role=", out)
+        self.assertNotIn("k_uid:", out)
+        self.assertNotIn("base_sha:", out)
+
     def test_k_use_text_has_no_role_tag(self):
         store, _saved = self._bound_store()
         code, data = run_cli_json(

@@ -493,7 +493,8 @@ class TestSkillMdKnowledgeRules(unittest.TestCase):
         self.assertIn("`outline[].role`", text)
         self.assertIn("`td k use <序号>.<节号> --json`", text)
         self.assertIn("`section.role`", text)
-        self.assertIn("`(role=)`", text)
+        self.assertIn("INVALID_INPUT", text)
+        self.assertIn("^[A-Za-z0-9_-]+$", text)
         # 常驻守则 3 行锚点恰好各一处（install.py:_wakeup_rules 的机械提取面）
         self.assertEqual(text.count("- **TopicDock Read (Mount)**:"), 1)
         self.assertEqual(text.count("- **TopicDock Trace (Lineage)**:"), 1)

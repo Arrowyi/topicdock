@@ -209,10 +209,16 @@ def _render_k_view_human(result: dict) -> list:
     lines = [f"# {result.get('title', '')}"]
     aliases = [str(alias) for alias in result.get("aliases") or [] if str(alias)]
     updated = str(result.get("updated_at", "") or "")
-    lines.append(
-        f"领域: {result.get('domain', '')} · 概念标签: {' · '.join(aliases)}"
-        f" · 更新: {updated[:10]}"
-    )
+    domain = str(result.get("domain", "") or "")
+    meta_parts = []
+    if domain:
+        meta_parts.append(f"领域: {domain}")
+    if aliases:
+        meta_parts.append(f"概念标签: {' · '.join(aliases)}")
+    if updated[:10]:
+        meta_parts.append(f"更新: {updated[:10]}")
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
     summary = str(result.get("summary", "") or "")
     if summary:
         lines.append(f"> {summary}")
