@@ -4609,6 +4609,179 @@ class TestKnowledgeRetrievalAndPointView(TopicDockTestCase):
         self.assertIn("看 1", out)
         self.assertNotIn("知识库为空", out)
 
+    # ---- M1：整篇连贯读侧渲染（k list 动作条 + k view 人类整篇渲染） ----
+
+    def test_k_list_action_bar_focuses_whole_doc_reading(self):
+        store = make_store()
+        for index in range(4):
+            self._save_doc(store, f"bar-{index}")
+
+        code, out = run_cli(["k", "list", "--store-dir", str(store)])
+        self.assertEqual(code, 0, out)
+        self.assertIn(
+            "操作: 看 1（阅读全文） / 聊 1（挂载深聊） / 下一页 / 只看 <领域> / 删 1",
+            out,
+        )
+        self.assertNotIn("目录 1", out)
+        self.assertNotIn("看 1.2", out)
+
+    def test_k_view_human_renders_coherent_full_document(self):
+        store = make_store()
+        self._save_doc(store, "peer-knowledge")
+        store, _saved = self._bound_store(
+            relations=[{
+                "type": "related",
+                "target_slug": "peer-knowledge",
+                "target_uid": _k_uid_for("peer-knowledge"),
+                "note": "互补的召回直觉",
+            }],
+        )
+
+        code, out = run_cli(["k", "view", "1", "--store-dir", str(store)])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("[S1]", out)
+        self.assertNotIn("(role=", out)
+        self.assertNotIn("k_uid:", out)
+        self.assertNotIn("base_sha:", out)
+        self.assertNotIn("head_rev_oid:", out)
+        self.assertNotIn("rev_seq:", out)
+        self.assertIn("# joint-knowledge 教程标题", out)
+        self.assertIn("领域: search-ir", out)
+        self.assertIn("概念标签: BM25 · FTS5", out)
+        self.assertRegex(out, r"更新: \d{4}-\d{2}-\d{2}")
+        self.assertIn("> 倒排索引负责圈候选，BM25 负责谁排第一。", out)
+        self.assertIn("适用边界: SQLite FTS5 全文检索与关键词相关性排序。", out)
+        self.assertIn("## 倒排索引与 FTS5 直觉", out)
+        self.assertIn("核心要点: 书尾页码表一秒定位", out)
+        self.assertIn(EXAMPLE_BODY, out)
+        self.assertIn("## BM25 打分三大直觉与算例", out)
+        self.assertIn("核心要点: 稀有词加分、重复封顶、长文打折", out)
+        self.assertIn(MECHANISM_BODY, out)
+        self.assertIn("例：短文 A vs 长水文 B 对账", out)
+        self.assertIn("场景: 短文 A 含稀罕词 2 次；长水文 B 含常见词 10 次。", out)
+        self.assertIn("结论: 稀罕词基础分更高且重复被 k1 封顶，短文 A 稳居第一。", out)
+        self.assertIn("关联知识:", out)
+        self.assertIn(
+            "- peer-knowledge（peer-knowledge 教程标题）: 互补的召回直觉", out
+        )
+        self.assertIn("绑定主题:", out)
+        self.assertIn("- joint-topic（joint-topic 主题标题）", out)
+
+    def test_k_view_human_folds_overlong_lines_and_json_stays_intact(self):
+        store = make_store()
+        long_body = "长" * 2000
+        self._save_doc(
+            store, "fold-doc",
+            sections=[_k_section_payload(sec_id="S1", body=long_body)],
+        )
+
+        code, out = run_cli(["k", "view", "1", "--store-dir", str(store)])
+        self.assertEqual(code, 0, out)
+        physical = out.splitlines()
+        self.assertTrue(physical)
+        for line in physical:
+            self.assertLessEqual(len(line.encode("utf-8")), 1500, line[:40])
+        self.assertTrue(any(line.startswith("↪ ") for line in physical))
+        code, data = run_cli_json(
+            ["k", "view", "1", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, data)
+        self.assertIn(long_body, data["text"])  # --json 不折叠
+
+    def test_k_json_payloads_key_sets_and_no_internal_leak(self):
+        store, _saved = self._bound_store()
+        base_keys = {
+            "status", "k_uid", "k_slug", "rev_seq", "title", "domain",
+            "aliases", "summary", "valid_for", "head_rev_oid", "base_sha",
+            "updated_at", "text", "relations", "active_topics",
+        }
+
+        code, data = run_cli_json(
+            ["k", "view", "1", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(set(data), base_keys)
+
+        code, sliced = run_cli_json(
+            ["k", "view", "1.2", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, sliced)
+        self.assertEqual(set(sliced) - {"section"}, base_keys)
+        self.assertIn("section", sliced)
+
+        code, used = run_cli_json(
+            ["k", "use", "1", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, used)
+        self.assertEqual(set(used), base_keys)
+
+        code, inline_full = run_cli_json(
+            ["use", "joint-topic", "--knowledge", "full",
+             "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, inline_full)
+        code, inline_pick = run_cli_json(
+            ["use", "joint-topic", "--knowledge", "joint-knowledge:S2",
+             "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, inline_pick)
+        self.assertIn("section", inline_pick["knowledge"][0])
+        code, viewed = run_cli_json(
+            ["view", "joint-topic", "--knowledge",
+             "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, viewed)
+        for payload in (inline_full, inline_pick, viewed):
+            for entry in payload["knowledge"]:
+                for key in entry:
+                    self.assertFalse(str(key).startswith("_"), key)
+
+    def test_knowledge_inline_human_has_no_internal_key_noise(self):
+        store, _saved = self._bound_store()
+
+        code, out = run_cli(
+            ["use", "joint-topic", "--knowledge", "full",
+             "--store-dir", str(store)]
+        )
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("_sections", out)
+        for line in out.splitlines():
+            self.assertFalse(line.lstrip().startswith("_"), line)
+        code, viewed = run_cli(
+            ["view", "joint-topic", "--knowledge",
+             "--store-dir", str(store)]
+        )
+        self.assertEqual(code, 0, viewed)
+        self.assertNotIn("_sections", viewed)
+
+    def test_k_view_section_slice_flows_through_coherent_renderer(self):
+        store = make_store()
+        self._save_doc(store, "slice-doc")
+
+        code, out = run_cli(
+            ["k", "view", "1", "--section", "S2", "--store-dir", str(store)]
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("## BM25 打分三大直觉与算例", out)
+        self.assertNotIn("## 倒排索引与 FTS5 直觉", out)
+        self.assertIn("例：短文 A vs 长水文 B 对账", out)
+
+        code, data = run_cli_json(
+            ["k", "view", "1", "--outline", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(
+            [entry["index"] for entry in data["outline"]], ["1.1", "1.2"]
+        )
+
+    def test_k_use_text_has_no_role_tag(self):
+        store, _saved = self._bound_store()
+        code, data = run_cli_json(
+            ["k", "use", "1", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, data)
+        self.assertNotIn("(role=", data["text"])
+
 
 # ---------- M6：td k delete / td k merge / tombstone（Delete-Wins、封板、N4/N8a） ----------
 
@@ -8187,3 +8360,198 @@ class TestM6R4A1AndProtectedPaths(TopicDockTestCase):
         finally:
             conn.close()
         self.assertEqual(alive, 0)
+
+
+# ---------- M1：sec_id/role 引擎侧硬校验（原始值 fullmatch，fail-fast 零写盘） ----------
+
+_MISSING = object()
+
+
+class TestKnowledgeSecIdRoleHardValidation(TopicDockTestCase):
+    """sec_id/role 不合规（空串/空白/非 ASCII/尾随换行/None）一律 INVALID_INPUT
+    exit 7，且在任何落盘（含 allocate_hop_id）之前 fail-fast 零写盘。"""
+
+    def _store_snapshot(self, store) -> dict:
+        root = Path(store)
+        files = {}
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            if path.name.startswith("topicdock.db"):
+                continue  # sqlite 可写 WAL/journal；语义等价另用 dump_tables
+            if path.name == ".topicdock.lock":
+                continue  # 锁文件为进程内空文件（_m6_lenient_snapshot 同约定）
+            files[str(path.relative_to(root))] = path.read_bytes()
+        return files
+
+    def _assert_invalid_zero_write(self, store, before, code, data):
+        self.assertEqual(code, 7)
+        self.assertEqual(data["status"], "INVALID_INPUT")
+        self.assertEqual(self._store_snapshot(store), before)
+
+    def test_k_save_rejects_bad_roles_zero_write(self):
+        role_cases = (
+            ("missing", _MISSING),
+            ("empty", ""),
+            ("none", None),
+            ("space", "mental model"),
+            ("cjk", "心智模型"),
+            ("trailing-newline", "mechanism\n"),
+        )
+        for label, role in role_cases:
+            with self.subTest(role=label):
+                store = make_store()
+                before = self._store_snapshot(store)
+                section = _k_section_payload()
+                if role is _MISSING:
+                    section.pop("role")
+                else:
+                    section["role"] = role
+                payload = _k_save_payload(sections=[section])
+                code, data = _run_k_save(store, payload, self.tmp_root)
+                self._assert_invalid_zero_write(store, before, code, data)
+
+    def test_k_save_rejects_bad_sec_ids_zero_write(self):
+        sec_id_cases = (
+            ("hyphen", "S-1"),
+            ("space", "S 1"),
+            ("none", None),
+            ("trailing-newline", "S1\n"),
+        )
+        for label, sec_id in sec_id_cases:
+            with self.subTest(sec_id=label):
+                store = make_store()
+                before = self._store_snapshot(store)
+                payload = _k_save_payload(
+                    sections=[_k_section_payload(sec_id=sec_id)]
+                )
+                code, data = _run_k_save(store, payload, self.tmp_root)
+                self._assert_invalid_zero_write(store, before, code, data)
+
+    def test_upsert_section_rejects_bad_roles_zero_write(self):
+        store = make_store()
+        code, first = _run_k_save(store, _k_save_payload(), self.tmp_root)
+        self.assertEqual(code, 0, first)
+        md_path = _knowledge_md_path(store, "joint-knowledge")
+        md_before = md_path.read_bytes()
+        role_cases = (
+            ("missing", _MISSING),
+            ("empty", ""),
+            ("none", None),
+            ("space", "mental model"),
+            ("cjk", "心智模型"),
+            ("trailing-newline", "mechanism\n"),
+        )
+        for label, role in role_cases:
+            with self.subTest(role=label):
+                before = self._store_snapshot(store)
+                section = _k_section_payload(sec_id="S3")
+                if role is _MISSING:
+                    section.pop("role")
+                else:
+                    section["role"] = role
+                revision = _k_revision_payload(
+                    "joint-knowledge", first["k_uid"],
+                    first["head_rev_oid"], first["base_sha"],
+                    upsert_section=section,
+                )
+                code, data = _run_k_save(store, revision, self.tmp_root)
+                self._assert_invalid_zero_write(store, before, code, data)
+        self.assertEqual(md_path.read_bytes(), md_before)
+
+    def test_upsert_section_rejects_bad_sec_ids_zero_write(self):
+        store = make_store()
+        code, first = _run_k_save(store, _k_save_payload(), self.tmp_root)
+        self.assertEqual(code, 0, first)
+        md_path = _knowledge_md_path(store, "joint-knowledge")
+        md_before = md_path.read_bytes()
+        sec_id_cases = (
+            ("hyphen", "S-1"),
+            ("space", "S 1"),
+            ("none", None),
+            ("trailing-newline", "S1\n"),
+        )
+        for label, sec_id in sec_id_cases:
+            with self.subTest(sec_id=label):
+                before = self._store_snapshot(store)
+                revision = _k_revision_payload(
+                    "joint-knowledge", first["k_uid"],
+                    first["head_rev_oid"], first["base_sha"],
+                    upsert_section=_k_section_payload(sec_id=sec_id),
+                )
+                code, data = _run_k_save(store, revision, self.tmp_root)
+                self._assert_invalid_zero_write(store, before, code, data)
+        self.assertEqual(md_path.read_bytes(), md_before)
+
+    def test_joint_save_rejects_bad_knowledge_before_allocate(self):
+        joint_cases = (
+            ("bad-role", {"role": "mental model"}),
+            ("bad-sec-id", {"sec_id": "S-1"}),
+        )
+        for label, override in joint_cases:
+            with self.subTest(case=label):
+                store = make_store()
+                before = self._store_snapshot(store)
+                section = _k_section_payload()
+                section.update(override)
+                payload = _join_topic_payload(
+                    knowledge_mutations=[
+                        _k_save_payload(sections=[section]),
+                    ]
+                )
+                code, data = run_save(store, payload, self.tmp_root)
+                self._assert_invalid_zero_write(store, before, code, data)
+                # fail-fast 先于 allocate_hop_id：无任何 hop 分片落盘
+                self.assertEqual(
+                    list((Path(store) / "hops").glob("hop-*.md")), []
+                )
+                meta_path = Path(store) / ".topicdock-meta.json"
+                meta_before = (
+                    meta_path.read_bytes() if meta_path.is_file() else None
+                )
+                if meta_before is None:
+                    self.assertFalse(meta_path.exists())
+                self.assertEqual(
+                    meta_path.read_bytes() if meta_path.is_file() else None,
+                    meta_before,
+                )
+
+    # ---- 直调单元测试（L2 内核，防 str(None)→'None' 绕过回归） ----
+
+    def test_validate_knowledge_doc_rejects_bad_sec_id(self):
+        for bad in (None, 1, "", "S-1", "S 1", "S1\n", " sec"):
+            with self.subTest(sec_id=bad):
+                doc = _example_doc()
+                doc.sections[0].sec_id = bad
+                with self.assertRaises(topicdock.InvalidInput):
+                    topicdock.validate_knowledge_doc(doc)
+
+    def test_validate_knowledge_doc_rejects_bad_role(self):
+        for bad in (None, 1, "", "mental model", "心智模型", "mechanism\n"):
+            with self.subTest(role=bad):
+                doc = _example_doc()
+                doc.sections[0].role = bad
+                with self.assertRaises(topicdock.InvalidInput):
+                    topicdock.validate_knowledge_doc(doc)
+
+    def test_section_from_payload_rejects_raw_sec_id(self):
+        for bad in (None, 1, "", "S-1", "S 1", "S1\n", " sec"):
+            with self.subTest(sec_id=bad):
+                with self.assertRaises(topicdock.InvalidInput):
+                    topicdock._knowledge_section_from_payload(
+                        _k_section_payload(sec_id=bad)
+                    )
+
+    def test_section_from_payload_rejects_raw_role(self):
+        for bad in (None, 1, "", "mental model", "心智模型", "mechanism\n"):
+            with self.subTest(role=bad):
+                with self.assertRaises(topicdock.InvalidInput):
+                    topicdock._knowledge_section_from_payload(
+                        _k_section_payload(role=bad)
+                    )
+
+    def test_section_from_payload_rejects_missing_role(self):
+        payload = _k_section_payload()
+        payload.pop("role")
+        with self.assertRaises(topicdock.InvalidInput):
+            topicdock._knowledge_section_from_payload(payload)

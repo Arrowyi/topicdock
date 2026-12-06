@@ -198,7 +198,67 @@ def _render_k_list_human(result: dict) -> list:
     if total > 0:
         # 有数据即保留有效导航：页码越界时全局编号的「看 1」依然可达，避免死胡同。
         lines.append("")
-        lines.append("操作: 看 1 / 目录 1 / 看 1.2 / 下一页 / 只看 <领域> / 删 1")
+        lines.append(
+            "操作: 看 1（阅读全文） / 聊 1（挂载深聊） / 下一页 / 只看 <领域> / 删 1"
+        )
+    return lines
+
+
+def _render_k_view_human(result: dict) -> list:
+    """td k view 整篇连贯渲染：教程全文一篇式输出，不暴露机器凭证。"""
+    lines = [f"# {result.get('title', '')}"]
+    aliases = [str(alias) for alias in result.get("aliases") or [] if str(alias)]
+    updated = str(result.get("updated_at", "") or "")
+    lines.append(
+        f"领域: {result.get('domain', '')} · 概念标签: {' · '.join(aliases)}"
+        f" · 更新: {updated[:10]}"
+    )
+    summary = str(result.get("summary", "") or "")
+    if summary:
+        lines.append(f"> {summary}")
+    valid_for = str(result.get("valid_for", "") or "")
+    if valid_for:
+        lines.append(f"适用边界: {valid_for}")
+    sections = result.get("_sections")
+    if sections is None:
+        # 兜底：无结构化正文时按 text 逐行原样呈现
+        lines.append("")
+        lines.extend(str(result.get("text", "") or "").splitlines())
+    else:
+        for section in sections:
+            lines.append("")
+            lines.append(f"## {section.get('title', '')}")
+            insight = str(section.get("insight", "") or "")
+            if insight:
+                lines.append(f"核心要点: {insight}")
+            lines.extend(str(section.get("body", "") or "").splitlines())
+            for example in section.get("examples") or []:
+                lines.append("")
+                lines.append(f"例：{example.get('title', '')}")
+                lines.append(f"场景: {example.get('scenario', '')}")
+                lines.append(f"结论: {example.get('takeaway', '')}")
+    relations = result.get("relations") or []
+    if relations:
+        lines.append("")
+        lines.append("关联知识:")
+        for relation in relations:
+            slug = str(relation.get("target_slug", "") or "")
+            title = str(relation.get("target_title", "") or "")
+            note = str(relation.get("note", "") or "")
+            line = f"- {slug}（{title}）" if title else f"- {slug}"
+            if note:
+                line = f"{line}: {note}"
+            lines.append(line)
+    active_topics = result.get("active_topics") or []
+    if active_topics:
+        lines.append("")
+        lines.append("绑定主题:")
+        for topic in active_topics:
+            topic_id = str(topic.get("topic_id", "") or "")
+            title = str(topic.get("title", "") or "")
+            lines.append(
+                f"- {topic_id}（{title}）" if title else f"- {topic_id}"
+            )
     return lines
 
 
@@ -214,6 +274,8 @@ def render_output(result: dict, as_json: bool, kind: str | None = None) -> str:
         return json.dumps(dict(_visible_items(result)), ensure_ascii=False, indent=2)
     if kind == "k_list":
         return "\n".join(_fold_lines(_render_k_list_human(result)))
+    if kind == "k_view":
+        return "\n".join(_fold_lines(_render_k_view_human(result)))
     rendered: list = []
     for key, value in _visible_items(result):
         if key == "results" and isinstance(value, list):
@@ -569,6 +631,14 @@ def main(argv: list[str] | None = None) -> int:
             and "items" in result
         ):
             kind = "k_list"
+        elif (
+            args.command == "k"
+            and getattr(args, "k_command", None) == "view"
+            and result.get("status") == "OK"
+            and "outline" not in result
+            and "text" in result
+        ):
+            kind = "k_view"
     sys.stdout.write(render_output(result, as_json, kind) + "\n")
     return code
 

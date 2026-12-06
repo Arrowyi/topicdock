@@ -1275,9 +1275,17 @@ def _parse_knowledge_sections_payload(value, label: str) -> list:
         unknown = sorted(set(raw) - _K_SECTION_KEYS)
         if unknown:
             raise InvalidInput(f"{label}[{index}] 未知字段: {', '.join(unknown)}")
-        sec_id = str(raw.get("sec_id", "")).strip()
-        if not sec_id:
+        # 原始值先校验再使用（不 strip）：首尾空白/尾随换行一律拒绝；
+        # fullmatch 硬校验（严禁 match/search 放行尾随换行）。
+        raw_sec_id = raw.get("sec_id")
+        if not isinstance(raw_sec_id, str) or not raw_sec_id:
             raise InvalidInput(f"{label}[{index}] 缺少 sec_id")
+        if _KNOWLEDGE_SEC_ID_RE.fullmatch(raw_sec_id) is None:
+            raise InvalidInput(f"{label}[{index}] sec_id 非法: {raw_sec_id!r}")
+        raw_role = raw.get("role")
+        if not isinstance(raw_role, str) or _KNOWLEDGE_ROLE_RE.fullmatch(raw_role) is None:
+            raise InvalidInput(f"{label}[{index}] role 非法: {raw_role!r}")
+        sec_id = raw_sec_id
         if sec_id in seen:
             raise InvalidInput(f"{label} 章节 sec_id 重复: {sec_id}")
         seen.add(sec_id)
@@ -1299,7 +1307,7 @@ def _parse_knowledge_sections_payload(value, label: str) -> list:
             {
                 "sec_id": sec_id,
                 "title": raw.get("title", ""),
-                "role": raw.get("role", ""),
+                "role": raw_role,
                 "insight": raw.get("insight", ""),
                 "body": raw.get("body", ""),
                 "examples": examples,
@@ -3012,9 +3020,7 @@ def _render_knowledge_sections_text(doc, section_ids=None) -> str:
     for section in doc.sections:
         if section_ids is not None and section.sec_id not in section_ids:
             continue
-        lines.append(
-            f"### [{section.sec_id}] (role={section.role}) {section.title}"
-        )
+        lines.append(f"### [{section.sec_id}] {section.title}")
         lines.append(f"- 核心洞察: {section.insight}")
         lines.append("")
         lines.append(str(section.body))
@@ -3072,6 +3078,23 @@ def _knowledge_mount_payload(store, conn, row, *, section_ids=None) -> dict:
     payload["text"] = _render_knowledge_sections_text(doc, section_ids)
     payload["relations"] = _knowledge_relations(conn, payload["k_uid"])
     payload["active_topics"] = _knowledge_active_topics(conn, payload["k_uid"])
+    # L6 整篇连贯渲染的结构化正文（自然阅读序，仅选中章节）；
+    # `_` 前缀保证 --json 与嵌套内联都不泄漏（顶层由 _visible_items 过滤，
+    # 嵌入前经 _strip_internal_payload 剥离）。
+    payload["_sections"] = [
+        {
+            "sec_id": section.sec_id,
+            "title": section.title,
+            "insight": section.insight,
+            "body": section.body,
+            "examples": [
+                _knowledge_example_payload(example)
+                for example in section.examples
+            ],
+        }
+        for section in doc.sections
+        if section_ids is None or section.sec_id in section_ids
+    ]
     if section_ids is not None and len(section_ids) == 1:
         wanted = section_ids[0]
         for section in doc.sections:
@@ -3089,6 +3112,14 @@ def _knowledge_mount_payload(store, conn, row, *, section_ids=None) -> dict:
                 }
                 break
     return payload
+
+
+def _strip_internal_payload(payload: dict) -> dict:
+    """嵌入用载荷剥离 `_` 前缀内部键（`_sections` 等仅供 L6 渲染层消费）。"""
+    return {
+        key: value for key, value in payload.items()
+        if not str(key).startswith("_")
+    }
 
 
 def _knowledge_outline_payload(conn, row) -> dict:
@@ -3372,7 +3403,9 @@ def _bound_knowledge_texts(store, conn, refs, *, section_ids=None) -> list:
         if row is None:
             continue
         entries.append(
-            _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+            _strip_internal_payload(
+                _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+            )
         )
     return entries
 
@@ -3422,7 +3455,9 @@ def _attach_knowledge_inline(store, conn, payload: dict, args) -> dict:
             raise ItemNotFoundError(f"知识不存在: {slug}")
         _validate_knowledge_section_ids(row, section_ids)
         entries.append(
-            _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+            _strip_internal_payload(
+                _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+            )
         )
     payload["knowledge"] = entries
     return payload

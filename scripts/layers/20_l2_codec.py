@@ -845,6 +845,10 @@ _KNOWLEDGE_FRONTMATTER_KEYS = (
 _KNOWLEDGE_SECTION_RE = re.compile(
     r"^### \[([A-Za-z0-9_]+)\] \(role=([A-Za-z0-9_-]+)\) (.*)$"
 )
+# 写时硬校验字符类与磁盘语法（_KNOWLEDGE_SECTION_RE）100% 一致：
+# sec_id 无连字符，role 有连字符；fullmatch 拒绝空串/空白/非 ASCII/尾随换行。
+_KNOWLEDGE_SEC_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_KNOWLEDGE_ROLE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _KNOWLEDGE_EXAMPLE_RE = re.compile(r"^- 典型例证 (\d+): (.*)$")
 _KNOWLEDGE_RELATION_RE = re.compile(
     r"^- \[([a-z0-9_]+)\] (\S+) \(([0-9a-f]{32})\)(?: — (.*))?$"
@@ -1417,6 +1421,16 @@ def validate_knowledge_doc(doc: KnowledgeDoc) -> None:
     if not 1 <= len(sections) <= 8:
         raise InvalidInput("knowledge 章节数必须在 1..8 之间（目标 3–6 节，超 8 节请拆包）")
     for section in sections:
+        if not isinstance(section.sec_id, str) or _KNOWLEDGE_SEC_ID_RE.fullmatch(
+            section.sec_id
+        ) is None:
+            raise InvalidInput(f"knowledge 章节 sec_id 非法: {section.sec_id!r}")
+        if not isinstance(section.role, str) or _KNOWLEDGE_ROLE_RE.fullmatch(
+            section.role
+        ) is None:
+            raise InvalidInput(
+                f"knowledge 章节 {section.sec_id!r} role 非法: {section.role!r}"
+            )
         _validate_knowledge_max("section title", section.title, 36)
         _validate_knowledge_max("section insight", section.insight, 80)
         examples = list(section.examples)
@@ -1453,16 +1467,23 @@ def validate_knowledge_doc(doc: KnowledgeDoc) -> None:
 def _knowledge_section_from_payload(payload) -> KnowledgeSection:
     if not isinstance(payload, dict):
         raise InvalidInput(f"upsert_section 必须是对象: {payload!r}")
-    sec_id = str(payload.get("sec_id", ""))
-    if not sec_id:
+    # 原始值先校验再使用：严防 None 被 str(None) 变 'None' 绕过字符集。
+    raw_sec_id = payload.get("sec_id")
+    if not isinstance(raw_sec_id, str) or not raw_sec_id:
         raise InvalidInput("upsert_section 缺少 sec_id")
+    if _KNOWLEDGE_SEC_ID_RE.fullmatch(raw_sec_id) is None:
+        raise InvalidInput(f"upsert_section sec_id 非法: {raw_sec_id!r}")
+    raw_role = payload.get("role")
+    if not isinstance(raw_role, str) or _KNOWLEDGE_ROLE_RE.fullmatch(raw_role) is None:
+        raise InvalidInput(f"upsert_section 章节 {raw_sec_id} role 非法: {raw_role!r}")
+    sec_id = raw_sec_id
     examples = payload.get("examples", []) or []
     if not isinstance(examples, list):
         raise InvalidInput("upsert_section examples 必须是数组")
     return KnowledgeSection(
         sec_id=sec_id,
         title=str(payload.get("title", "")),
-        role=str(payload.get("role", "")),
+        role=raw_role,
         insight=str(payload.get("insight", "")),
         body=str(payload.get("body", "")),
         examples=[_knowledge_example_payload(example) for example in examples],

@@ -365,6 +365,44 @@ class TestCommandTemplate(InstallLayoutTestCase):
         self.assertNotIn("merge", text)
         self.assertNotIn("合并", text)
 
+    def test_command_template_knowledge_subspace_contract(self):
+        """/topicdock k 知识子空间（方案 A）：k 分支先于 topic-id 判断评估、
+        k list/use/match 三分支 + `知识` 别名 + `看`/`聊`/`删` 操作流、无参引导
+        底部知识库入口行、整篇连贯呈现铁律。"""
+        text = self.TEMPLATE_TEXT
+        # k 知识子空间三分支 + `知识` 别名
+        for needle in (
+            "td k list",
+            "td k use <selector>",
+            "td k match --query",
+            "`k <序号|k_slug>`",
+            "`k <关键词...>`",
+            "`知识`",
+            "`看 <序号>`",
+            "`聊 <序号>`",
+            "`td k delete <序号> --dry-run`",
+            "`td k delete <k_slug> --yes`",
+            "`只看 <领域>`",
+        ):
+            self.assertIn(needle, text)
+        # 整篇连贯呈现铁律：一次性全文 / 不压缩为摘要 / 不暴露机器标签 / 不邀请逐节阅读
+        self.assertIn("in ONE coherent pass", text)
+        self.assertIn("Never compress the tutorial into a summary", text)
+        self.assertIn("Never expose machine labels such as `[S1] (role=...)`", text)
+        self.assertIn("Never invite the user to read the tutorial section by section", text)
+        # 无参引导：同轮调用 + 底部知识库入口行 + 后续回复直达知识流
+        self.assertIn("td k list --page-size 1", text)
+        self.assertIn(
+            "📚 知识库共 N 篇常青教程——回复 k 查看知识列表，或回复 k <序号> 整篇阅读对应知识",
+            text,
+        )
+        self.assertIn("go directly into the matching knowledge flow", text)
+        # 分支次序：知识子空间先于普通 topic-id 判断评估
+        self.assertLess(
+            text.index("knowledge-subspace branches"),
+            text.index("`td use <id|序号> --trace auto`"),
+        )
+
     def test_command_template_installed_claude_opencode(self):
         proc = run_install("--client", "all")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -433,6 +471,33 @@ class TestCommandTemplate(InstallLayoutTestCase):
         self.assertFalse((self.home_dir / ".claude" / "commands").exists())
         self.assertFalse((self.home_dir / ".config" / "opencode" / "commands").exists())
         self.assertFalse((self.home_dir / ".cursor" / "commands").exists())
+
+
+class TestSkillMdKnowledgeRules(unittest.TestCase):
+    """SKILL.md 知识维度整篇连贯阅读铁律 + 段补丁 role 溯源条款（宽松子串钉）；
+    3 行常驻守则锚点保持恰好一处、不受本次扩写影响。"""
+
+    def test_integral_reading_and_role_provenance_clauses(self):
+        text = _SKILL_MD.read_text(encoding="utf-8")
+        # 整篇连贯阅读铁律
+        self.assertIn("Integral coherent reading iron rule", text)
+        self.assertIn("upsert_section", text)
+        self.assertIn("sec_last_rev", text)
+        self.assertIn("in ONE pass", text)
+        self.assertIn("never compress the doc into a summary", text)
+        self.assertIn("`[S1] (role=...)`", text)
+        self.assertIn("section-by-section reading", text)
+        # role 溯源条款
+        self.assertIn("Section-patch role provenance", text)
+        self.assertIn("`td k view <序号> --outline --json`", text)
+        self.assertIn("`outline[].role`", text)
+        self.assertIn("`td k use <序号>.<节号> --json`", text)
+        self.assertIn("`section.role`", text)
+        self.assertIn("`(role=)`", text)
+        # 常驻守则 3 行锚点恰好各一处（install.py:_wakeup_rules 的机械提取面）
+        self.assertEqual(text.count("- **TopicDock Read (Mount)**:"), 1)
+        self.assertEqual(text.count("- **TopicDock Trace (Lineage)**:"), 1)
+        self.assertEqual(text.count("- **TopicDock Write (Distill)**:"), 1)
 
 
 class TestEngineExecutable(InstallLayoutTestCase):
