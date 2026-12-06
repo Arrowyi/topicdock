@@ -113,7 +113,7 @@ def _guideline_block(engine_path: Path) -> str:
         *rules,
         (
             f"- **Invoke**: `python3 {engine_path} <subcommand> …` (alias `td`); "
-            "see skill `references/cli-contract.md` for the 11 subcommands and JSON payload/output contracts."
+            "see skill `references/cli-contract.md` for the 14 top-level subcommands + 7 `td k` subcommands and JSON payload/output contracts."
         ),
         f"- **Exit codes**: {_EXIT_CODE_LINE}",
         SENTINEL_END,

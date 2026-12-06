@@ -40,7 +40,7 @@ from topicdock import (
 STORE_GITIGNORE = (
     "topicdock.db*\n.topicdock.lock\n*.tmp\n"
     ".topicdock-undo-pending.json\n.topicdock-amend-pending.json\n"
-    ".topicdock-published.json\n"
+    ".topicdock-published.json\n.topicdock-tombstone-pending.json\n*.corrupt\n"
 )
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

@@ -834,3 +834,703 @@ def apply_hop(doc: TopicDoc, hop_header: dict, blocks: list[HopBlock]) -> None:
     )
 
 
+# ===================== L2: KnowledgeCodec =====================
+
+_KNOWLEDGE_FRONTMATTER_KEYS = (
+    "schema_version", "k_uid", "k_slug", "rev_seq", "title", "domain",
+    "aliases", "valid_for", "head_rev_oid", "parent_oids", "ancestor_oids",
+    "absorbed_uids", "sec_last_rev", "updated_at", "last_actor", "last_model",
+)
+
+_KNOWLEDGE_SECTION_RE = re.compile(
+    r"^### \[([A-Za-z0-9_]+)\] \(role=([A-Za-z0-9_-]+)\) (.*)$"
+)
+_KNOWLEDGE_EXAMPLE_RE = re.compile(r"^- 典型例证 (\d+): (.*)$")
+_KNOWLEDGE_RELATION_RE = re.compile(
+    r"^- \[([a-z0-9_]+)\] (\S+) \(([0-9a-f]{32})\)(?: — (.*))?$"
+)
+_KNOWLEDGE_ORIGIN_RE = re.compile(r"^- (\S+) \(([0-9a-f]{32})\)(?: — (.*))?$")
+
+_KREV_HEADER_PREFIX = "<!-- topicdock-krev: "
+_KREV_HEADER_SUFFIX = " -->"
+
+_KNOWLEDGE_PATCH_KEYS = frozenset({
+    "schema_version", "k_uid", "k_slug", "rev_seq", "title", "domain",
+    "aliases", "summary", "valid_for", "head_rev_oid", "parent_oids",
+    "ancestor_oids", "absorbed_uids", "sec_last_rev", "updated_at",
+    "last_actor", "last_model", "relations", "origin_topics",
+})
+
+
+# ---------- Knowledge 数据结构 ----------
+
+@dataclass
+class KnowledgeSection:
+    sec_id: str = ""
+    title: str = ""
+    role: str = ""
+    insight: str = ""
+    body: str = ""
+    examples: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class KnowledgeDoc:
+    schema_version: int = SUPPORTED_SCHEMA_VERSION
+    k_uid: str = ""
+    k_slug: str = ""
+    rev_seq: int = 1
+    title: str = ""
+    domain: str = ""
+    aliases: list[str] = field(default_factory=list)
+    summary: str = ""
+    valid_for: str = ""
+    head_rev_oid: str = ""
+    parent_oids: list[str] = field(default_factory=list)
+    ancestor_oids: list[str] = field(default_factory=list)
+    absorbed_uids: list[str] = field(default_factory=list)
+    sec_last_rev: dict[str, dict] = field(default_factory=dict)
+    updated_at: str = ""
+    last_actor: str = ""
+    last_model: str = ""
+    relations: list[dict] = field(default_factory=list)
+    origin_topics: list[dict] = field(default_factory=list)
+    sections: list[KnowledgeSection] = field(default_factory=list)
+    frontmatter_extra: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class KRevDelta:
+    header: dict = field(default_factory=dict)
+    sections: list[KnowledgeSection] = field(default_factory=list)
+
+
+# ---------- 字段归一化 ----------
+
+def _knowledge_required(raw: dict, key: str) -> str:
+    """模板必需 frontmatter 键；缺失即 fail-fast（供 L4 损坏隔离消费）。"""
+    if key not in raw:
+        raise ValueError(f"knowledge frontmatter 缺少必需键: {key}")
+    return raw[key]
+
+
+def _knowledge_required_text(raw: dict, key: str) -> str:
+    value = _knowledge_required(raw, key)
+    if value.startswith('"'):
+        try:
+            parsed = json.loads(value)
+        except ValueError as exc:
+            raise ValueError(f"knowledge frontmatter {key} JSON 非法") from exc
+        if not isinstance(parsed, str):
+            raise ValueError(f"knowledge frontmatter {key} 必须是字符串")
+        return parsed
+    return value
+
+
+def _knowledge_required_int(raw: dict, key: str) -> int:
+    value = _knowledge_required(raw, key)
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"knowledge frontmatter {key} 必须是整数") from exc
+
+
+def _knowledge_required_str_list(raw: dict, key: str) -> list[str]:
+    value = _knowledge_required(raw, key)
+    try:
+        parsed = json.loads(value)
+    except ValueError as exc:
+        raise ValueError(f"knowledge frontmatter {key} JSON 非法") from exc
+    if not isinstance(parsed, list) or any(
+        not isinstance(item, str) for item in parsed
+    ):
+        raise ValueError(f"knowledge frontmatter {key} 必须是字符串数组")
+    return list(parsed)
+
+
+def _knowledge_required_dict(raw: dict, key: str) -> dict:
+    value = _knowledge_required(raw, key)
+    try:
+        parsed = json.loads(value)
+    except ValueError as exc:
+        raise ValueError(f"knowledge frontmatter {key} JSON 非法") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"knowledge frontmatter {key} 必须是对象")
+    return parsed
+
+
+def _knowledge_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _knowledge_example_payload(example) -> dict:
+    data = example if isinstance(example, dict) else {}
+    return {
+        "title": str(data.get("title", "")),
+        "scenario": str(data.get("scenario", "")),
+        "takeaway": str(data.get("takeaway", "")),
+    }
+
+
+def _knowledge_relation_payload(relation) -> dict:
+    data = relation if isinstance(relation, dict) else {}
+    return {
+        "type": str(data.get("type", data.get("rel_type", ""))),
+        "target_uid": str(data.get("target_uid", "")),
+        "note": str(data.get("note", "") or ""),
+    }
+
+
+def _knowledge_origin_uid(origin) -> str:
+    data = origin if isinstance(origin, dict) else {}
+    return str(data.get("topic_uid", "") or "")
+
+
+def _flatten_knowledge_text(text) -> str:
+    return str(text).replace("\n", " ").replace("\r", " ")
+
+
+# ---------- 渲染 ----------
+
+def _render_knowledge_section(section: KnowledgeSection) -> list[str]:
+    lines = [
+        f"### [{section.sec_id}] (role={section.role})"
+        f" {_flatten_knowledge_text(section.title)}",
+        f"- 核心洞察: {_flatten_knowledge_text(section.insight)}",
+    ]
+    body_lines = str(section.body).split("\n")
+    lines.append(f"- 正文: {body_lines[0]}")
+    for continuation in body_lines[1:]:
+        if continuation.startswith(("#", "-", "\\")):
+            continuation = "\\" + continuation
+        lines.append("  " + continuation)
+    for index, example in enumerate(section.examples, 1):
+        payload = _knowledge_example_payload(example)
+        lines.append(f"- 典型例证 {index}: {_flatten_knowledge_text(payload['title'])}")
+        lines.append(f"  - 场景: {_flatten_knowledge_text(payload['scenario'])}")
+        lines.append(f"  - 结论: {_flatten_knowledge_text(payload['takeaway'])}")
+    return lines
+
+
+def render_knowledge_md(doc: KnowledgeDoc) -> str:
+    """渲染 `knowledge/<k_slug>.md`：frontmatter 持久化全部 17 键哈希入参。"""
+    aliases = sorted({str(alias) for alias in doc.aliases})
+    out = [
+        "---",
+        f"schema_version: {_knowledge_int(doc.schema_version, SUPPORTED_SCHEMA_VERSION)}",
+        f"k_uid: {json.dumps(str(doc.k_uid), ensure_ascii=False)}",
+        f"k_slug: {doc.k_slug}",
+        f"rev_seq: {_knowledge_int(doc.rev_seq, 1)}",
+        f"title: {json.dumps(str(doc.title), ensure_ascii=False)}",
+        f"domain: {doc.domain}",
+        "aliases: " + json.dumps(aliases, ensure_ascii=False),
+        f"valid_for: {json.dumps(str(doc.valid_for), ensure_ascii=False)}",
+        f"head_rev_oid: {json.dumps(str(doc.head_rev_oid), ensure_ascii=False)}",
+        "parent_oids: " + json.dumps(
+            [str(oid) for oid in doc.parent_oids], ensure_ascii=False
+        ),
+        "ancestor_oids: " + json.dumps(
+            [str(oid) for oid in doc.ancestor_oids], ensure_ascii=False
+        ),
+        "absorbed_uids: " + json.dumps(
+            sorted({str(uid) for uid in doc.absorbed_uids}), ensure_ascii=False
+        ),
+        "sec_last_rev: " + json.dumps(
+            doc.sec_last_rev, ensure_ascii=False, sort_keys=True
+        ),
+        f"updated_at: {doc.updated_at}",
+        f"last_actor: {doc.last_actor}",
+        f"last_model: {json.dumps(str(doc.last_model), ensure_ascii=False)}",
+    ]
+    for key, value in doc.frontmatter_extra.items():
+        if key in _KNOWLEDGE_FRONTMATTER_KEYS:
+            continue
+        out.append(f"{key}: {value}")
+    out.extend([
+        "---",
+        "",
+        "## 1. 知识脉络总纲 (Pedagogical Spine)",
+        f"- 核心定论 (Summary): {_flatten_knowledge_text(doc.summary)}",
+        "- 章节脉络 (Chapters):",
+    ])
+    for section in doc.sections:
+        out.append(
+            f"  - [{section.sec_id}] {_flatten_knowledge_text(section.title)}"
+            f" ({section.role}) — {_flatten_knowledge_text(section.insight)}"
+        )
+    out.extend(["", "## 2. 专题教程正文 (Tutorial Chapters)"])
+    for section in doc.sections:
+        out.append("")
+        out.extend(_render_knowledge_section(section))
+    out.extend([
+        "",
+        "## 3. 知识关系与溯源锚点 (Relations & Frozen Provenance)",
+        "",
+        "### 关联知识边 (Semantic Relations)",
+    ])
+    for relation in doc.relations:
+        payload = _knowledge_relation_payload(relation)
+        data = relation if isinstance(relation, dict) else {}
+        line = (
+            f"- [{payload['type']}] {str(data.get('target_slug', ''))}"
+            f" ({payload['target_uid']})"
+        )
+        if payload["note"]:
+            line += f" — {_flatten_knowledge_text(payload['note'])}"
+        out.append(line)
+    out.extend(["", "### 冻结来源锚点 (Frozen Origin Topics)"])
+    for origin in doc.origin_topics:
+        data = origin if isinstance(origin, dict) else {}
+        line = f"- {str(data.get('topic_id', ''))} ({_knowledge_origin_uid(origin)})"
+        summary = str(data.get("summary", "") or "")
+        if summary:
+            line += f" — {_flatten_knowledge_text(summary)}"
+        out.append(line)
+    out.append("")
+    return "\n".join(out)
+
+
+# ---------- 解析 ----------
+
+def _parse_knowledge_sections(lines: list[str]) -> list[KnowledgeSection]:
+    """解析章节块序列（`### [S1] (role=...) 标题` + 核心洞察/正文/典型例证）。"""
+    sections: list[KnowledgeSection] = []
+    current: KnowledgeSection | None = None
+    example: dict | None = None
+    body_lines: list[str] = []
+    body_captured = False
+    body_active = False
+
+    def _flush_body() -> None:
+        nonlocal body_lines, body_captured, body_active
+        if current is not None and not body_captured:
+            current.body = "\n".join(body_lines)
+            body_captured = True
+        body_lines = []
+        body_active = False
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            # 正文内的空续行渲染为两空格缩进；结构空行不缩进，二者严格区分。
+            if body_active and line.startswith("  "):
+                body_lines.append(line[2:])
+            continue
+        heading = _KNOWLEDGE_SECTION_RE.match(stripped)
+        if heading is not None:
+            _flush_body()
+            current = KnowledgeSection(
+                sec_id=heading.group(1),
+                role=heading.group(2),
+                title=heading.group(3),
+            )
+            sections.append(current)
+            example = None
+            body_lines, body_captured = [], False
+            continue
+        if current is None:
+            continue
+        if stripped.startswith("- 核心洞察: "):
+            current.insight = stripped[len("- 核心洞察: "):]
+            continue
+        # 首行为空时渲染为 "- 正文: "（尾部空格）；必须用原始行判定，
+        # 否则 strip() 后不再匹配前缀，空首行无法进入正文捕获态。
+        if line.startswith("- 正文: "):
+            body_lines = [line[len("- 正文: "):]]
+            body_captured = False
+            body_active = True
+            continue
+        example_match = _KNOWLEDGE_EXAMPLE_RE.match(stripped)
+        if example_match is not None:
+            _flush_body()
+            example = {
+                "title": example_match.group(2),
+                "scenario": "",
+                "takeaway": "",
+            }
+            current.examples.append(example)
+            continue
+        if example is not None and stripped.startswith("- 场景: "):
+            example["scenario"] = stripped[len("- 场景: "):]
+            continue
+        if example is not None and stripped.startswith("- 结论: "):
+            example["takeaway"] = stripped[len("- 结论: "):]
+            continue
+        if body_active and example is None and line.startswith("  "):
+            content = line[2:]
+            if content.startswith("\\"):
+                content = content[1:]
+            body_lines.append(content)
+    _flush_body()
+    return sections
+
+
+def parse_knowledge_md(text: str) -> KnowledgeDoc:
+    """解析 `knowledge/<k_slug>.md`；未知 frontmatter 键原样保留透传。"""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        raise ValueError("knowledge md 必须以 --- frontmatter 开始")
+    frontmatter_end = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            frontmatter_end = index
+            break
+    if frontmatter_end is None:
+        raise ValueError("knowledge md frontmatter 未闭合")
+
+    raw: dict[str, str] = {}
+    for line in lines[1:frontmatter_end]:
+        if not line.strip():
+            continue
+        key, _, value = line.partition(": ")
+        raw[key.strip()] = value.strip()
+
+    sec_last_rev_raw = _knowledge_required_dict(raw, "sec_last_rev")
+    sec_last_rev: dict[str, dict] = {}
+    for sec_id, entry in sec_last_rev_raw.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"knowledge sec_last_rev.{sec_id} 必须是对象")
+        if "rev_oid" not in entry or "rev_seq" not in entry:
+            raise ValueError(
+                f"knowledge sec_last_rev.{sec_id} 缺少 rev_oid/rev_seq"
+            )
+        if not isinstance(entry["rev_oid"], str):
+            raise ValueError(
+                f"knowledge sec_last_rev.{sec_id}.rev_oid 必须是字符串"
+            )
+        if type(entry["rev_seq"]) is not int:
+            raise ValueError(
+                f"knowledge sec_last_rev.{sec_id}.rev_seq 必须是整数"
+            )
+        sec_last_rev[str(sec_id)] = {
+            "rev_oid": entry["rev_oid"],
+            "rev_seq": entry["rev_seq"],
+        }
+
+    section_start = None
+    section_end = None
+    relations_start = None
+    for index in range(frontmatter_end + 1, len(lines)):
+        stripped = lines[index].strip()
+        if stripped.startswith("## 2."):
+            section_start = index
+        elif stripped.startswith("## 3."):
+            section_end = index
+            relations_start = index
+
+    spine_end = section_start if section_start is not None else len(lines)
+    summary = ""
+    for line in lines[frontmatter_end + 1:spine_end]:
+        stripped = line.strip()
+        if stripped.startswith("- 核心定论 (Summary): "):
+            summary = stripped[len("- 核心定论 (Summary): "):]
+
+    sections: list[KnowledgeSection] = []
+    if section_start is not None:
+        stop = section_end if section_end is not None else len(lines)
+        sections = _parse_knowledge_sections(lines[section_start + 1:stop])
+
+    relations: list[dict] = []
+    origin_topics: list[dict] = []
+    if relations_start is not None:
+        subtrack = None
+        for line in lines[relations_start + 1:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("### 关联知识边"):
+                subtrack = "relations"
+                continue
+            if stripped.startswith("### 冻结来源锚点"):
+                subtrack = "origins"
+                continue
+            if not stripped.startswith("- "):
+                continue
+            if subtrack == "relations":
+                match = _KNOWLEDGE_RELATION_RE.match(stripped)
+                if match is not None:
+                    relations.append({
+                        "type": match.group(1),
+                        "target_slug": match.group(2),
+                        "target_uid": match.group(3),
+                        "note": match.group(4) or "",
+                    })
+            elif subtrack == "origins":
+                match = _KNOWLEDGE_ORIGIN_RE.match(stripped)
+                if match is not None:
+                    origin_topics.append({
+                        "topic_id": match.group(1),
+                        "topic_uid": match.group(2),
+                        "summary": match.group(3) or "",
+                    })
+
+    return KnowledgeDoc(
+        schema_version=_knowledge_required_int(raw, "schema_version"),
+        k_uid=_knowledge_required_text(raw, "k_uid"),
+        k_slug=_knowledge_required(raw, "k_slug"),
+        rev_seq=_knowledge_required_int(raw, "rev_seq"),
+        title=_knowledge_required_text(raw, "title"),
+        domain=_knowledge_required(raw, "domain"),
+        aliases=_knowledge_required_str_list(raw, "aliases"),
+        summary=summary,
+        valid_for=_knowledge_required_text(raw, "valid_for"),
+        head_rev_oid=_knowledge_required_text(raw, "head_rev_oid"),
+        parent_oids=_knowledge_required_str_list(raw, "parent_oids"),
+        ancestor_oids=_knowledge_required_str_list(raw, "ancestor_oids"),
+        absorbed_uids=_knowledge_required_str_list(raw, "absorbed_uids"),
+        sec_last_rev=sec_last_rev,
+        updated_at=_knowledge_required(raw, "updated_at"),
+        last_actor=_knowledge_required(raw, "last_actor"),
+        last_model=_knowledge_required_text(raw, "last_model"),
+        relations=relations,
+        origin_topics=origin_topics,
+        sections=sections,
+        frontmatter_extra={
+            key: value for key, value in raw.items()
+            if key not in _KNOWLEDGE_FRONTMATTER_KEYS
+        },
+    )
+
+
+# ---------- 17 键位置无关哈希 ----------
+
+def _krev_payload(doc: KnowledgeDoc) -> dict:
+    sections = [
+        {
+            "sec_id": str(section.sec_id),
+            "title": str(section.title),
+            "role": str(section.role),
+            "insight": str(section.insight),
+            "body": str(section.body),
+            "examples": [
+                _knowledge_example_payload(example)
+                for example in section.examples
+            ],
+        }
+        for section in doc.sections
+    ]
+    relations = sorted(
+        (_knowledge_relation_payload(relation) for relation in doc.relations),
+        key=lambda item: (item["type"], item["target_uid"]),
+    )
+    return {
+        "v": _knowledge_int(doc.schema_version, SUPPORTED_SCHEMA_VERSION),
+        "k_uid": str(doc.k_uid),
+        "rev_seq": _knowledge_int(doc.rev_seq, 1),
+        "title": str(doc.title),
+        "domain": str(doc.domain),
+        "aliases": sorted({str(alias) for alias in doc.aliases}),
+        "summary": str(doc.summary),
+        "valid_for": str(doc.valid_for),
+        "parent_oids": [str(oid) for oid in doc.parent_oids],
+        "absorbed_uids": sorted({str(uid) for uid in doc.absorbed_uids}),
+        "relations": relations,
+        "origin_topic_uids": sorted(
+            {_knowledge_origin_uid(origin) for origin in doc.origin_topics}
+        ),
+        "section_order": [str(section.sec_id) for section in doc.sections],
+        "updated_at": str(doc.updated_at),
+        "last_actor": str(doc.last_actor),
+        "last_model": str(doc.last_model),
+        "sections": sections,
+    }
+
+
+def compute_krev_oid(doc: KnowledgeDoc) -> str:
+    """17 键位置无关 Merkle 哈希：先经 render/parse 归一化，剥离全部 slug/hop_oid。"""
+    norm = parse_knowledge_md(render_knowledge_md(doc))
+    encoded = json.dumps(
+        _krev_payload(norm), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    digest = hashlib.sha256(b"topicdock-krev-oid:v1\0" + encoded).hexdigest()
+    return "v1:" + digest
+
+
+# ---------- k_revs/krev-<oid16>.md ----------
+
+def _canonical_krev_json(header: dict) -> str:
+    text = json.dumps(header, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return text.replace("--", "-\\u002d").replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def render_krev_md(delta: KRevDelta) -> str:
+    head_rev_oid = str(delta.header.get("head_rev_oid", ""))
+    lines = [
+        f"{_KREV_HEADER_PREFIX}{_canonical_krev_json(delta.header)}{_KREV_HEADER_SUFFIX}",
+        "",
+        f"# Knowledge Revision {head_rev_oid[3:19]}",
+    ]
+    for section in delta.sections:
+        lines.append("")
+        lines.extend(_render_knowledge_section(section))
+    return "\n".join(lines) + "\n"
+
+
+def parse_krev_md(text: str) -> KRevDelta:
+    """解析 krev 缓冲分片；首行必须是转义 JSON 注释头。"""
+    lines = text.split("\n")
+    if (
+        not lines
+        or not lines[0].startswith(_KREV_HEADER_PREFIX)
+        or not lines[0].endswith(_KREV_HEADER_SUFFIX)
+    ):
+        raise ValueError("krev 首行必须是 <!-- topicdock-krev: ... --> JSON 注释头")
+    payload = lines[0][len(_KREV_HEADER_PREFIX):-len(_KREV_HEADER_SUFFIX)]
+    header = json.loads(payload)
+    if not isinstance(header, dict):
+        raise ValueError("krev 头必须是 JSON 对象")
+    return KRevDelta(header=header, sections=_parse_knowledge_sections(lines[1:]))
+
+
+def krev_file_name(head_rev_oid: str) -> str:
+    """krev 分片名：取 `head_rev_oid[3:19]`（`v1:` 之后 16 位小写 hex）。"""
+    return "krev-" + str(head_rev_oid)[3:19] + ".md"
+
+
+# ---------- 写时限长与粒度护栏（N7a） ----------
+
+def _validate_knowledge_max(label: str, value, limit: int) -> None:
+    if len(str(value)) > limit:
+        raise InvalidInput(f"knowledge {label} 超过 {limit} 字上限")
+
+
+def validate_knowledge_doc(doc: KnowledgeDoc) -> None:
+    """N7a 字段正则/限长 + 3–8 节护栏 + 例证上限 + mechanism 必配算例。"""
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", str(doc.k_slug)) is None:
+        raise InvalidInput(f"knowledge k_slug 非法: {doc.k_slug!r}")
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", str(doc.domain)) is None:
+        raise InvalidInput(f"knowledge domain 非法: {doc.domain!r}")
+    _validate_knowledge_max("title", doc.title, 60)
+    _validate_knowledge_max("summary", doc.summary, 120)
+    _validate_knowledge_max("valid_for", doc.valid_for, 120)
+
+    aliases = list(doc.aliases)
+    if len(aliases) > 6:
+        raise InvalidInput("knowledge aliases 超过 6 项上限")
+    for alias in aliases:
+        _validate_knowledge_max("alias", alias, 20)
+
+    sections = list(doc.sections)
+    if not 1 <= len(sections) <= 8:
+        raise InvalidInput("knowledge 章节数必须在 1..8 之间（目标 3–6 节，超 8 节请拆包）")
+    for section in sections:
+        _validate_knowledge_max("section title", section.title, 36)
+        _validate_knowledge_max("section insight", section.insight, 80)
+        examples = list(section.examples)
+        if len(examples) > 2:
+            raise InvalidInput(f"knowledge 章节 {section.sec_id} 例证超过 2 个上限")
+        if section.role == "mechanism" and not examples:
+            raise InvalidInput(
+                f"knowledge 机制节 {section.sec_id} 必须至少配置 1 个算例"
+            )
+        total_chars = 0
+        for example in examples:
+            payload = _knowledge_example_payload(example)
+            total_chars += (
+                len(payload["title"])
+                + len(payload["scenario"])
+                + len(payload["takeaway"])
+            )
+        if total_chars > 800:
+            raise InvalidInput(
+                f"knowledge 章节 {section.sec_id} 例证总字数超过 800 上限"
+            )
+
+    for relation in doc.relations:
+        _validate_knowledge_max(
+            "relation note", _knowledge_relation_payload(relation)["note"], 120
+        )
+    for origin in doc.origin_topics:
+        data = origin if isinstance(origin, dict) else {}
+        _validate_knowledge_max("origin summary", data.get("summary", ""), 120)
+
+
+# ---------- 章节增量合并 ----------
+
+def _knowledge_section_from_payload(payload) -> KnowledgeSection:
+    if not isinstance(payload, dict):
+        raise InvalidInput(f"upsert_section 必须是对象: {payload!r}")
+    sec_id = str(payload.get("sec_id", ""))
+    if not sec_id:
+        raise InvalidInput("upsert_section 缺少 sec_id")
+    examples = payload.get("examples", []) or []
+    if not isinstance(examples, list):
+        raise InvalidInput("upsert_section examples 必须是数组")
+    return KnowledgeSection(
+        sec_id=sec_id,
+        title=str(payload.get("title", "")),
+        role=str(payload.get("role", "")),
+        insight=str(payload.get("insight", "")),
+        body=str(payload.get("body", "")),
+        examples=[_knowledge_example_payload(example) for example in examples],
+    )
+
+
+def _upsert_knowledge_section(doc: KnowledgeDoc, payload) -> None:
+    section = _knowledge_section_from_payload(payload)
+    for index, existing in enumerate(doc.sections):
+        if existing.sec_id == section.sec_id:
+            doc.sections[index] = section
+            return
+    doc.sections.append(section)
+
+
+def apply_krev_mutations(doc: KnowledgeDoc, mutations: dict) -> KnowledgeDoc:
+    """章节增量合并：upsert_section / delete_section / reorder_sections / patch_meta。"""
+    if not isinstance(mutations, dict):
+        raise InvalidInput("knowledge mutations 必须是对象")
+    allowed = {"upsert_section", "delete_section", "reorder_sections", "patch_meta"}
+    unknown = [key for key in mutations if key not in allowed]
+    if unknown:
+        raise InvalidInput(f"未知 knowledge mutation: {unknown[0]}")
+
+    upserts = mutations.get("upsert_section")
+    if upserts is not None:
+        payloads = upserts if isinstance(upserts, list) else [upserts]
+        for payload in payloads:
+            _upsert_knowledge_section(doc, payload)
+
+    delete_value = mutations.get("delete_section")
+    if delete_value is not None:
+        sec_ids = delete_value if isinstance(delete_value, list) else [delete_value]
+        removed = {str(sec_id) for sec_id in sec_ids}
+        doc.sections = [
+            section for section in doc.sections if section.sec_id not in removed
+        ]
+        for sec_id in removed:
+            doc.sec_last_rev.pop(sec_id, None)
+
+    reorder_value = mutations.get("reorder_sections")
+    if reorder_value is not None:
+        if not isinstance(reorder_value, list):
+            raise InvalidInput("reorder_sections 必须是数组")
+        by_id = {section.sec_id: section for section in doc.sections}
+        ordered: list[KnowledgeSection] = []
+        seen: set[str] = set()
+        for raw_id in reorder_value:
+            sec_id = str(raw_id)
+            if sec_id in seen:
+                continue
+            if sec_id not in by_id:
+                raise InvalidInput(f"reorder_sections 引用未知章节: {sec_id}")
+            ordered.append(by_id[sec_id])
+            seen.add(sec_id)
+        ordered.extend(
+            section for section in doc.sections if section.sec_id not in seen
+        )
+        doc.sections = ordered
+
+    patch = mutations.get("patch_meta")
+    if patch is not None:
+        if not isinstance(patch, dict):
+            raise InvalidInput("patch_meta 必须是对象")
+        for key, value in patch.items():
+            if key not in _KNOWLEDGE_PATCH_KEYS:
+                raise InvalidInput(f"patch_meta 不允许的键: {key}")
+            setattr(doc, key, value)
+    return doc
+
+

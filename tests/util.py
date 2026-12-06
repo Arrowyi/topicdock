@@ -39,14 +39,20 @@ class TopicDockTestCase(unittest.TestCase):
         # 后续用例顺序相关的假绿或假红。
         self._orig_fts5_available = topicdock._FTS5_AVAILABLE
         self._orig_fts_needs_full_reindex = topicdock._FTS_NEEDS_FULL_REINDEX
+        self._orig_k_fts_available = topicdock._K_FTS_AVAILABLE
+        self._orig_k_fts_needs_full_reindex = topicdock._K_FTS_NEEDS_FULL_REINDEX
         topicdock._FTS5_AVAILABLE = None
         topicdock._FTS_NEEDS_FULL_REINDEX = False
+        topicdock._K_FTS_AVAILABLE = None
+        topicdock._K_FTS_NEEDS_FULL_REINDEX = False
         self.addCleanup(self._restore_fts_flags)
         self.addCleanup(self._restore_and_verify)
 
     def _restore_fts_flags(self) -> None:
         topicdock._FTS5_AVAILABLE = self._orig_fts5_available
         topicdock._FTS_NEEDS_FULL_REINDEX = self._orig_fts_needs_full_reindex
+        topicdock._K_FTS_AVAILABLE = self._orig_k_fts_available
+        topicdock._K_FTS_NEEDS_FULL_REINDEX = self._orig_k_fts_needs_full_reindex
 
     def _restore_and_verify(self) -> None:
         os.chdir(self._orig_cwd)
@@ -328,7 +334,18 @@ def dump_tables(conn, include_meta=True):
     棘轮会让 md_sha256 变化而索引正文不变，排除它才能做内容恒等断言。
     """
     out = {}
-    for table in ("topics", "hops", "hop_edges", "item_hops", "item_links"):
+    for table in (
+        "topics",
+        "hops",
+        "hop_edges",
+        "item_hops",
+        "item_links",
+        "knowledge_docs",
+        "knowledge_edges",
+        "knowledge_absorbed",
+        "topic_knowledge_refs",
+        "knowledge_tombstones",
+    ):
         out[table] = sorted(tuple(row) for row in conn.execute(f"SELECT * FROM {table}"))
     out["topic_fts"] = sorted(
         tuple(row)
@@ -337,11 +354,19 @@ def dump_tables(conn, include_meta=True):
             " ORDER BY topic_id"
         )
     )
+    out["knowledge_fts"] = sorted(
+        tuple(row)
+        for row in conn.execute(
+            "SELECT k_uid, k_slug, title, aliases, domain, summary, headings, body,"
+            " examples FROM knowledge_fts ORDER BY k_uid"
+        )
+    )
     if include_meta:
         meta = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM meta")}
         out["meta"] = {
             "schema_version": meta.get("schema_version"),
             "next_hop_seq": meta.get("next_hop_seq"),
             "match_index_schema": meta.get("match_index_schema"),
+            "knowledge_index_schema": meta.get("knowledge_index_schema"),
         }
     return out

@@ -1504,7 +1504,13 @@ class TestUndoStackSemantics(TopicDockTestCase):
         for check in report["checks"]:
             if check["name"] == "meta_json":
                 self.assertEqual(check["status"], "ok")
-            elif check["name"] in ("published_ledger", "hop_oid_drift", "match_index"):
+            elif check["name"] in (
+                "published_ledger",
+                "hop_oid_drift",
+                "match_index",
+                "knowledge_index",
+                "tombstones_ledger",
+            ):
                 self.assertEqual(check["status"], "ok")
             else:
                 self.fail(f"健康库不应有修复项: {check}")
@@ -2379,20 +2385,28 @@ LONG_CJK_RUN = "长" * 1600    # 单条 md 行 >1500 字符（CJK）
 # 命令哈希变化。生成方式见本节方法 docstring。
 GOLDEN_JSON_SHA256 = {
     "init": "d1c4da2419297e3b626224bf038fd35440f4b21656cd6d939efbbe1d9a46d1f6",
-    "save_create": "22b3bb5a45c0495bf2fb66d9ff9d49a64ffc05ba64d4976b0bef5b825a5ceed8",
+    # M4 有意再生成：废除 _prune_dead_artifacts，显式传入的死链保留进 md（base_sha 变化）
+    "save_create": "c89256e6b8e8bbe98769b5fd106c8e6c75ec1cd893c1a5ec962f11958a0c5314",
     # M2 有意再生成：similar_topics 改覆盖率口径（50 → 80）
     "save_create_second": "c6441f07b30805e57feb25a63f8149310c337d3787fded78bd6dd9d30ba33844",
-    "view": "174828cbf9fbaaa7f1bfb6972dc03d899c4f5a855666a62cd3de7855695eacb3",
+    # M4 有意再生成：golden-a 保留显式 artifacts（md text 变化）
+    # M5 有意再生成：读面固定返回 artifacts 三态探测 + bound_knowledge
+    "view": "ca7fb18f9a212938176466c2f762d54a5e09d2805d5752bcdda09550ee6bb5dd",
     "view_history": "5ad0035905da9b96617c1715e0ca7266cd7702b053b687cca8a80dd471f8feeb",
     "list": "7338926f69789b994a2586cb7486d10823a204549d83f0ce574291b998dbb4d9",
-    "use": "8c961a89e0762dee28904dd1356a03aa4a146e0e842843247415909e28fe4495",
+    # M4 有意再生成：artifacts 保留（含 missing 探测）与 md text 变化
+    # M5 有意再生成：固定返回 bound_knowledge（probe_knowledge_refs）
+    "use": "e30371655f12900e36582d8d98b4db21f3c1b0f5428d36fc11a887ba2aa00557",
     # M2 有意再生成：tier/matched_terms/score/recall/hint 新字段集
-    "match": "9716e001b01e0a18aab922047cb07a94cf8ed2b8e29b3b2f159d33d8274a4e6c",
+    # M4 有意再生成：golden-a 的 artifacts 保留与 md text 变化
+    # M5 有意再生成：--scope 默认 all 新增 knowledge 分栏（Top≤5 自截断脉络卡）
+    "match": "2563203b64f1d4eaade29a3330dbff987b371dfee478ba586d5b9168da0fe4f6",
     "trace": "575a88977ed5a9777544386d551c458dfefffdeb46bbc77890c5adcb20c12d6f",
     "delete": "2ad2f1e5f0ea50868241f800f7493930856b98992dcb0de281c2d019f2f122cc",
-    "merge": "9fffb215b29b7d5848d17eef6482935633c63b3bda2496eddbfd4f47d251b850",
-    # M1 有意再生成（M2 复核不变）：doctor 的 checks 含 match_index 巡检项
-    "doctor": "45241dccbeaea672f741da86085d9aebf61e7e46f94c92710bcec2f7457ed5c7",
+    # M4 有意再生成：双亲 artifacts 并集保留后合流 md/base_sha 变化
+    "merge": "33f9ca94104b22bb3fd7990b41f664e80323a715f54c49241e96b3d78c2d92f6",
+    # M2 有意再生成：doctor 的 checks 新增 knowledge_index 与 tombstones_ledger 两项
+    "doctor": "0ddd55ff24f462dcb5f7324eb3f3c2c96bb2a25b31865ccf2982cf15aff6df6f",
     "undo": "2c24a7cfe91dc337862cca1710e762f030740c05b782fbb1fffdd78d253ed28b",
 }
 

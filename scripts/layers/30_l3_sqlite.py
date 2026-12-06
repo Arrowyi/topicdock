@@ -68,6 +68,65 @@ CREATE TABLE IF NOT EXISTS undo_stack (
 );
 
 CREATE INDEX IF NOT EXISTS idx_hop_edges_child ON hop_edges(child_hop);
+
+CREATE TABLE IF NOT EXISTS knowledge_docs (
+    k_uid              TEXT PRIMARY KEY,
+    k_slug             TEXT UNIQUE NOT NULL,
+    rev_seq            INTEGER NOT NULL DEFAULT 1,
+    title              TEXT NOT NULL,
+    domain             TEXT NOT NULL,
+    aliases_json       TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    valid_for          TEXT NOT NULL,
+    outline_json       TEXT NOT NULL,      -- [{"sec_id":"S1","title":"...","role":"...","insight":"..."}]
+    head_rev_oid       TEXT NOT NULL,
+    ancestor_oids_json TEXT NOT NULL,
+    sec_last_rev_json  TEXT NOT NULL,
+    origin_topics_json TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    last_actor         TEXT NOT NULL,
+    last_model         TEXT NOT NULL DEFAULT '',
+    md_sha256          TEXT NOT NULL,
+    md_mtime_ns        INTEGER NOT NULL DEFAULT 0,
+    md_size            INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_edges (
+    src_k_uid TEXT NOT NULL,
+    dst_k_uid TEXT NOT NULL,
+    dst_slug  TEXT NOT NULL,
+    rel_type  TEXT NOT NULL,               -- requires | extends | contrasts | related
+    note      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (src_k_uid, dst_k_uid, rel_type)
+);
+CREATE INDEX IF NOT EXISTS idx_k_edges_dst ON knowledge_edges(dst_k_uid);
+
+CREATE TABLE IF NOT EXISTS knowledge_absorbed (
+    absorbed_uid TEXT PRIMARY KEY,
+    target_k_uid TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS topic_knowledge_refs (
+    topic_id      TEXT NOT NULL,
+    k_uid         TEXT NOT NULL,
+    k_slug        TEXT NOT NULL,
+    bound_rev_oid TEXT NOT NULL,
+    note          TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (topic_id, k_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_tk_refs_kuid ON topic_knowledge_refs(k_uid);
+
+CREATE TABLE IF NOT EXISTS knowledge_tombstones (
+    uid                TEXT PRIMARY KEY,
+    kind               TEXT NOT NULL,      -- 'knowledge' | 'topic'
+    slug               TEXT NOT NULL,
+    deleted_at         TEXT NOT NULL,
+    max_rev_seq        INTEGER NOT NULL DEFAULT 0,  -- topic 行为 0；knowledge 行为删前 rev_seq (N8b)
+    last_rev_oid       TEXT NOT NULL,               -- topic 行为 head_hop_oid；knowledge 行为 head_rev_oid
+    covered_oids_json  TEXT NOT NULL,
+    absorbed_uids_json TEXT NOT NULL DEFAULT '[]',
+    merged_into_uid    TEXT NOT NULL DEFAULT ''
+);
 """
 
 # ---------- FTS5 匹配索引（design §3.1/§5.2/§5.4） ----------
@@ -98,6 +157,37 @@ CREATE VIRTUAL TABLE IF NOT EXISTS topic_fts USING fts5(
 );
 """
 
+# ---------- Knowledge FTS5（design §3.3）：与 topic_fts 完全独立的生命周期 ----------
+
+_KNOWLEDGE_INDEX_SCHEMA = "k-fts5-perfield-v1"
+_KNOWLEDGE_INDEX_SCHEMA_KEY = "knowledge_index_schema"
+_KNOWLEDGE_INDEX_SKIPPED_KEY = "knowledge_index_skipped"
+
+# 进程级能力标志：与 _FTS5_AVAILABLE 隔离；None=未探测 / True=可用 / False=不可用。
+_K_FTS_AVAILABLE: bool | None = None
+_K_FTS_NEEDS_FULL_REINDEX = False
+
+_KNOWLEDGE_FTS_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+    k_uid UNINDEXED,
+    md_sha256 UNINDEXED,
+    k_slug,
+    title,
+    aliases,
+    domain,
+    summary,
+    headings,
+    body,
+    examples,
+    detail=full,
+    tokenize='unicode61'
+);
+"""
+
+_KNOWLEDGE_BM25_RANK = (
+    "bm25(knowledge_fts, 0.0, 0.0, 3.0, 3.0, 3.0, 2.0, 2.5, 2.2, 1.5, 0.4)"
+)
+
 
 class MatchIndexError(RuntimeError):
     """匹配索引写删失败（表缺失/损坏）；调用方回滚并提示 doctor --rebuild。"""
@@ -105,6 +195,10 @@ class MatchIndexError(RuntimeError):
 
 class MatchIndexUnavailable(MatchIndexError):
     """SQLite 未启用 FTS5，匹配索引不可用（其余命令照常工作）。"""
+
+
+class KnowledgeIndexError(RuntimeError):
+    """知识索引写删失败（表缺失/损坏）；调用方回滚并提示 doctor --rebuild。"""
 
 
 @dataclass
@@ -115,6 +209,16 @@ class CascadePlan:
     topic_heads: dict[str, str] = field(default_factory=dict)
     dead_hops: list[str] = field(default_factory=list)
     removed_edges: list[tuple[str, str]] = field(default_factory=list)
+    pre_files: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class KnowledgeCascadePlan:
+    """plan_k_cascade 的纯计算结果（不写任何东西）。"""
+
+    k_uids: list[str] = field(default_factory=list)
+    k_slugs: dict[str, str] = field(default_factory=dict)
+    md_paths: list[str] = field(default_factory=list)
     pre_files: dict[str, str] = field(default_factory=dict)
 
 
@@ -158,6 +262,7 @@ def get_or_create_db(store: StoreContext) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '1')")
     ensure_match_index(conn)
+    ensure_knowledge_index(conn)
     conn.commit()  # 建库初始化独立提交，不进入命令层事务
     return conn
 
@@ -356,8 +461,711 @@ def ensure_match_index(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def _drop_knowledge_index_table(conn: sqlite3.Connection) -> None:
+    """清理损坏的 `knowledge_fts`（DROP 失败则 rebuild 后重试）。"""
+    try:
+        conn.execute("DROP TABLE IF EXISTS knowledge_fts")
+        return
+    except sqlite3.DatabaseError:
+        pass
+    conn.execute("INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')")
+    conn.execute("DROP TABLE IF EXISTS knowledge_fts")
+
+
+def _probe_knowledge_fts5(conn: sqlite3.Connection) -> bool:
+    """知识侧独立 FTS5 能力探测：不读取也不改写 `_FTS5_AVAILABLE`。
+
+    `_FTS5_AVAILABLE=False` 既可能表示缺 FTS5 模块，也可能仅是 `topic_fts`
+    持续恢复失败；知识索引必须按模块能力独立判定（design §3.3 / D5）。
+    """
+    try:
+        conn.execute("DROP TABLE IF EXISTS temp._k_fts5_probe")
+    except sqlite3.DatabaseError:
+        pass
+    try:
+        conn.execute("CREATE VIRTUAL TABLE temp._k_fts5_probe USING fts5(x)")
+    except sqlite3.DatabaseError:
+        return False
+    try:
+        conn.execute("DROP TABLE temp._k_fts5_probe")
+    except sqlite3.DatabaseError:  # pragma: no cover — 建表成功时删除不应失败
+        pass
+    return True
+
+
+def ensure_knowledge_index(conn: sqlite3.Connection) -> bool:
+    """连接打开时确保 `knowledge_fts` 就位；损坏则重建空表并置全量重索引标志。
+
+    与 `_FTS5_AVAILABLE` 完全隔离：仅在 `_K_FTS_AVAILABLE is None` 时做一次
+    独立模块探测，绝不从 Topic 索引健康状态推导知识可用性。
+    """
+    global _K_FTS_AVAILABLE, _K_FTS_NEEDS_FULL_REINDEX
+    if _K_FTS_AVAILABLE is None:
+        _K_FTS_AVAILABLE = _probe_knowledge_fts5(conn)
+    if _K_FTS_AVAILABLE is False:
+        return False
+    try:
+        conn.execute(_KNOWLEDGE_FTS_SQL)
+        conn.execute("SELECT COUNT(*), MIN(md_sha256) FROM knowledge_fts").fetchone()
+        return True
+    except sqlite3.DatabaseError:
+        pass
+    try:
+        _drop_knowledge_index_table(conn)
+        conn.execute(_KNOWLEDGE_FTS_SQL)
+        conn.execute("SELECT COUNT(*), MIN(md_sha256) FROM knowledge_fts").fetchone()
+    except sqlite3.DatabaseError:
+        _K_FTS_AVAILABLE = False
+        return False
+    _K_FTS_NEEDS_FULL_REINDEX = True
+    return True
+
+
+def _knowledge_headings_text(doc: KnowledgeDoc) -> str:
+    return " ".join(
+        f"{section.title} {section.insight}" for section in doc.sections
+    )
+
+
+def _knowledge_body_text(doc: KnowledgeDoc) -> str:
+    return " ".join(section.body for section in doc.sections)
+
+
+def _knowledge_examples_text(doc: KnowledgeDoc) -> str:
+    parts = []
+    for section in doc.sections:
+        for example in section.examples:
+            parts.extend(
+                str(example.get(key, ""))
+                for key in ("title", "scenario", "takeaway")
+            )
+    return " ".join(parts)
+
+
+def _refresh_knowledge_index_rows(
+    conn: sqlite3.Connection, doc: KnowledgeDoc, md_sha256: str
+) -> None:
+    columns = (
+        str(doc.k_uid),
+        str(md_sha256),
+        _indexed_field_text(doc.k_slug),
+        _indexed_field_text(doc.title),
+        _indexed_field_text(" ".join(doc.aliases)),
+        _indexed_field_text(doc.domain),
+        _indexed_field_text(doc.summary),
+        _indexed_field_text(_knowledge_headings_text(doc)),
+        _indexed_field_text(_knowledge_body_text(doc)),
+        _indexed_field_text(_knowledge_examples_text(doc)),
+    )
+    conn.execute("DELETE FROM knowledge_fts WHERE k_uid=?", (str(doc.k_uid),))
+    conn.execute(
+        "INSERT INTO knowledge_fts(k_uid, md_sha256, k_slug, title, aliases,"
+        " domain, summary, headings, body, examples) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        columns,
+    )
+
+
+def refresh_knowledge_index(
+    conn: sqlite3.Connection, doc: KnowledgeDoc, md_sha256: str = ""
+) -> None:
+    """`knowledge_fts` 唯一写入口：DELETE+INSERT 幂等单行。"""
+    if _K_FTS_AVAILABLE is False:
+        return
+    try:
+        _refresh_knowledge_index_rows(conn, doc, md_sha256)
+    except sqlite3.DatabaseError as exc:
+        raise KnowledgeIndexError(
+            f"知识索引写入失败（请运行 td doctor --rebuild）: {exc}"
+        ) from exc
+
+
+def delete_knowledge_index(conn: sqlite3.Connection, k_uids) -> None:
+    """`knowledge_fts` 唯一删除入口；仅能力缺失时 no-op。"""
+    if _K_FTS_AVAILABLE is False:
+        return
+    ids = [str(k_uid) for k_uid in dict.fromkeys(k_uids)]
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    try:
+        conn.execute(f"DELETE FROM knowledge_fts WHERE k_uid IN ({marks})", ids)
+    except sqlite3.DatabaseError as exc:
+        raise KnowledgeIndexError(
+            f"知识索引删除失败（请运行 td doctor --rebuild）: {exc}"
+        ) from exc
+
+
+def knowledge_index_health(conn: sqlite3.Connection) -> int:
+    """知识索引健康巡检：FTS5 `integrity-check` + 内容行数（只读）。"""
+    conn.execute("INSERT INTO knowledge_fts(knowledge_fts) VALUES('integrity-check')")
+    return conn.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0]
+
+
+def _write_knowledge_index_meta(
+    conn: sqlite3.Connection, schema: str, skipped: dict[str, str]
+) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_KNOWLEDGE_INDEX_SCHEMA_KEY, schema),
+    )
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (
+            _KNOWLEDGE_INDEX_SKIPPED_KEY,
+            json.dumps(skipped, ensure_ascii=False, sort_keys=True),
+        ),
+    )
+
+
+def _read_knowledge_index_skipped(conn: sqlite3.Connection) -> dict[str, str]:
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key=?", (_KNOWLEDGE_INDEX_SKIPPED_KEY,)
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        data = json.loads(row["value"])
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(key): str(value) for key, value in data.items()}
+
+
+def _load_knowledge_doc_for_index(
+    store: StoreContext, k_slug: str
+) -> KnowledgeDoc | None:
+    """迁移读 `knowledge/<k_slug>.md`；解析失败/身份或哈希不符 → None。"""
+    md_path = store.knowledge_dir / f"{k_slug}.md"
+    try:
+        doc = parse_knowledge_md(md_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnsupportedSchemaVersion):
+        return None
+    if doc.k_slug != k_slug:
+        return None
+    try:
+        if compute_krev_oid(doc) != doc.head_rev_oid:
+            return None
+    except ValueError:
+        return None
+    return doc
+
+
+def _migrate_knowledge_index_once(
+    store: StoreContext, conn: sqlite3.Connection
+) -> dict | None:
+    global _K_FTS_NEEDS_FULL_REINDEX
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key=?", (_KNOWLEDGE_INDEX_SCHEMA_KEY,)
+    ).fetchone()
+    current_schema = row["value"] if row is not None else None
+    full = _K_FTS_NEEDS_FULL_REINDEX or current_schema != _KNOWLEDGE_INDEX_SCHEMA
+    docs = {
+        row["k_uid"]: (row["k_slug"], row["md_sha256"])
+        for row in conn.execute("SELECT k_uid, k_slug, md_sha256 FROM knowledge_docs")
+    }
+    indexed = {
+        row["k_uid"]: row["md_sha256"]
+        for row in conn.execute("SELECT k_uid, md_sha256 FROM knowledge_fts")
+    }
+    if full:
+        conn.execute("DELETE FROM knowledge_fts")
+    stale = [k_uid for k_uid in indexed if k_uid not in docs]
+    if stale:
+        delete_knowledge_index(conn, stale)
+    duplicated = {
+        row["k_uid"]
+        for row in conn.execute(
+            "SELECT k_uid FROM knowledge_fts GROUP BY k_uid HAVING COUNT(*) > 1"
+        )
+    }
+    skipped_previous = _read_knowledge_index_skipped(conn)
+    skipped: dict[str, str] = {}
+    reindexed = 0
+    for k_uid, (k_slug, md_sha) in docs.items():
+        if not full and skipped_previous.get(k_uid) == md_sha:
+            if k_uid in indexed or k_uid in duplicated:
+                delete_knowledge_index(conn, [k_uid])
+            skipped[k_uid] = md_sha
+            continue
+        if (
+            not full
+            and k_uid not in duplicated
+            and indexed.get(k_uid) == md_sha
+        ):
+            continue
+        doc = _load_knowledge_doc_for_index(store, k_slug)
+        if doc is None:
+            if k_uid in indexed or k_uid in duplicated:
+                delete_knowledge_index(conn, [k_uid])
+            skipped[k_uid] = md_sha
+            continue
+        refresh_knowledge_index(conn, doc, md_sha)
+        reindexed += 1
+    if full or current_schema != _KNOWLEDGE_INDEX_SCHEMA or skipped != skipped_previous:
+        _write_knowledge_index_meta(conn, _KNOWLEDGE_INDEX_SCHEMA, skipped)
+    _K_FTS_NEEDS_FULL_REINDEX = False
+    if skipped:
+        return {
+            "name": "knowledge_index",
+            "status": "mismatch",
+            "detail": f"跳过 {len(skipped)} 个无法解析的知识包",
+        }
+    if reindexed or stale:
+        return {
+            "name": "knowledge_index",
+            "status": "rebuilt",
+            "detail": f"重建 {reindexed} 个知识索引",
+        }
+    return None
+
+
+def migrate_knowledge_index(
+    store: StoreContext, conn: sqlite3.Connection
+) -> dict | None:
+    """独立知识索引迁移：`(k_uid, md_sha256)` 增量对账 + SAVEPOINT 隔离。"""
+    if not ensure_knowledge_index(conn):
+        return {
+            "name": "knowledge_index",
+            "status": "unavailable",
+            "detail": "SQLite 未启用 FTS5；知识索引不可用",
+        }
+    try:
+        conn.execute("SAVEPOINT knowledge_index_migrate")
+    except sqlite3.DatabaseError:
+        _mark_knowledge_index_unavailable()
+        return _knowledge_unavailable_report()
+    try:
+        report = _migrate_knowledge_index_once(store, conn)
+    except (KnowledgeIndexError, sqlite3.DatabaseError):
+        try:
+            conn.execute("ROLLBACK TO SAVEPOINT knowledge_index_migrate")
+            conn.execute("RELEASE SAVEPOINT knowledge_index_migrate")
+        except sqlite3.DatabaseError:
+            pass
+        _mark_knowledge_index_unavailable()
+        return _knowledge_unavailable_report()
+    conn.execute("RELEASE SAVEPOINT knowledge_index_migrate")
+    return report
+
+
+def _mark_knowledge_index_unavailable() -> None:
+    global _K_FTS_AVAILABLE
+    _K_FTS_AVAILABLE = False
+
+
+def _knowledge_unavailable_report() -> dict:
+    return {
+        "name": "knowledge_index",
+        "status": "unavailable",
+        "detail": "知识索引损坏且无法重建；请运行 td doctor --rebuild",
+    }
+
+
+def upsert_knowledge_doc(
+    conn: sqlite3.Connection,
+    doc: KnowledgeDoc,
+    md_sha256: str = "",
+    md_mtime_ns: int = 0,
+    md_size: int = 0,
+) -> None:
+    """`knowledge_docs` 唯一写入口：整行 + 出边 + absorbed 映射 + FTS 单行幂等。"""
+    outline = [
+        {
+            "sec_id": str(section.sec_id),
+            "title": str(section.title),
+            "role": str(section.role),
+            "insight": str(section.insight),
+        }
+        for section in doc.sections
+    ]
+    conn.execute(
+        "INSERT OR REPLACE INTO knowledge_docs(k_uid, k_slug, rev_seq, title,"
+        " domain, aliases_json, summary, valid_for, outline_json, head_rev_oid,"
+        " ancestor_oids_json, sec_last_rev_json, origin_topics_json, updated_at,"
+        " last_actor, last_model, md_sha256, md_mtime_ns, md_size)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(doc.k_uid),
+            str(doc.k_slug),
+            int(doc.rev_seq),
+            str(doc.title),
+            str(doc.domain),
+            json.dumps(list(doc.aliases), ensure_ascii=False),
+            str(doc.summary),
+            str(doc.valid_for),
+            json.dumps(outline, ensure_ascii=False),
+            str(doc.head_rev_oid),
+            json.dumps(list(doc.ancestor_oids), ensure_ascii=False),
+            json.dumps(doc.sec_last_rev, ensure_ascii=False, sort_keys=True),
+            json.dumps(list(doc.origin_topics), ensure_ascii=False),
+            str(doc.updated_at),
+            str(doc.last_actor),
+            str(doc.last_model),
+            str(md_sha256),
+            int(md_mtime_ns),
+            int(md_size),
+        ),
+    )
+    conn.execute("DELETE FROM knowledge_edges WHERE src_k_uid=?", (str(doc.k_uid),))
+    edge_rows = []
+    for relation in doc.relations:
+        rel_type = str(relation.get("type", ""))
+        dst_uid = str(relation.get("target_uid", ""))
+        if not rel_type or not dst_uid:
+            continue
+        edge_rows.append(
+            (
+                str(doc.k_uid),
+                dst_uid,
+                str(relation.get("target_slug", "")),
+                rel_type,
+                str(relation.get("note", "")),
+            )
+        )
+    conn.executemany(
+        "INSERT OR REPLACE INTO knowledge_edges(src_k_uid, dst_k_uid, dst_slug,"
+        " rel_type, note) VALUES(?,?,?,?,?)",
+        edge_rows,
+    )
+    conn.execute(
+        "DELETE FROM knowledge_absorbed WHERE target_k_uid=?", (str(doc.k_uid),)
+    )
+    absorbed_rows = [
+        (str(uid), str(doc.k_uid))
+        for uid in sorted({str(uid) for uid in doc.absorbed_uids})
+    ]
+    conn.executemany(
+        "INSERT OR REPLACE INTO knowledge_absorbed(absorbed_uid, target_k_uid)"
+        " VALUES(?,?)",
+        absorbed_rows,
+    )
+    refresh_knowledge_index(conn, doc, md_sha256)
+
+
+def rewrite_topic_knowledge_refs(
+    conn: sqlite3.Connection, topic_id: str, head_header: dict
+) -> None:
+    """由头 hop 的 `knowledge_refs` 扩展键重写该 Topic 的绑定行（唯一真相源）。"""
+    conn.execute(
+        "DELETE FROM topic_knowledge_refs WHERE topic_id=?", (str(topic_id),)
+    )
+    refs = head_header.get("knowledge_refs") if isinstance(head_header, dict) else None
+    if not isinstance(refs, list):
+        return
+    rows = []
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        k_uid = str(ref.get("k_uid", ""))
+        k_slug = str(ref.get("k_slug", ""))
+        rev_oid = str(ref.get("rev_oid", ""))
+        if not k_uid or not k_slug or not rev_oid:
+            continue
+        rows.append((str(topic_id), k_uid, k_slug, rev_oid, str(ref.get("note", "") or "")))
+    conn.executemany(
+        "INSERT OR REPLACE INTO topic_knowledge_refs(topic_id, k_uid, k_slug,"
+        " bound_rev_oid, note) VALUES(?,?,?,?,?)",
+        rows,
+    )
+
+
+def delete_topic_knowledge_refs(conn: sqlite3.Connection, topic_ids) -> None:
+    """按 topic_id 删除绑定行（姊妹函数；与 Topic 删除/合流 src 清理同事务）。"""
+    ids = [str(topic_id) for topic_id in dict.fromkeys(topic_ids)]
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    conn.execute(
+        f"DELETE FROM topic_knowledge_refs WHERE topic_id IN ({marks})", ids
+    )
+
+
+def _knowledge_absorbed_target(conn: sqlite3.Connection, k_uid: str) -> str | None:
+    """`knowledge_absorbed` 传递闭包（最多 16 跳，带环保护），返回存活目标 uid。"""
+    seen: set[str] = set()
+    current = str(k_uid)
+    for _ in range(16):
+        if current in seen:
+            return None
+        seen.add(current)
+        row = conn.execute(
+            "SELECT target_k_uid FROM knowledge_absorbed WHERE absorbed_uid=?",
+            (current,),
+        ).fetchone()
+        if row is None:
+            return None
+        current = str(row["target_k_uid"])
+        if conn.execute(
+            "SELECT 1 FROM knowledge_docs WHERE k_uid=?", (current,)
+        ).fetchone() is not None:
+            return current
+    return None
+
+
+def probe_knowledge_refs(conn: sqlite3.Connection, topic_id: str) -> list[dict]:
+    """读时 4 态 Doorstop 纯 SQL 探测（环保护吸收闭包；0 次磁盘读写）。"""
+    out: list[dict] = []
+    refs = conn.execute(
+        "SELECT k_uid, k_slug, bound_rev_oid, note FROM topic_knowledge_refs"
+        " WHERE topic_id=? ORDER BY k_uid",
+        (str(topic_id),),
+    ).fetchall()
+    for ref in refs:
+        k_uid = str(ref["k_uid"])
+        entry = {
+            "k_uid": k_uid,
+            "k_slug": str(ref["k_slug"]),
+            "bound_rev_oid": str(ref["bound_rev_oid"]),
+            "note": str(ref["note"]),
+            "status": "missing",
+        }
+        doc = conn.execute(
+            "SELECT head_rev_oid, k_slug, title, rev_seq FROM knowledge_docs"
+            " WHERE k_uid=?",
+            (k_uid,),
+        ).fetchone()
+        if doc is not None:
+            entry["head_rev_oid"] = str(doc["head_rev_oid"])
+            entry["title"] = str(doc["title"])
+            entry["rev_seq"] = int(doc["rev_seq"])
+            entry["status"] = (
+                "ok" if str(doc["head_rev_oid"]) == str(ref["bound_rev_oid"])
+                else "suspect"
+            )
+            out.append(entry)
+            continue
+        tombstone = conn.execute(
+            "SELECT merged_into_uid, last_rev_oid, max_rev_seq"
+            " FROM knowledge_tombstones WHERE uid=?",
+            (k_uid,),
+        ).fetchone()
+        if tombstone is not None:
+            entry["last_rev_oid"] = str(tombstone["last_rev_oid"])
+            entry["max_rev_seq"] = int(tombstone["max_rev_seq"])
+            merged_into = str(tombstone["merged_into_uid"])
+            if merged_into:
+                entry["status"] = "merged"
+                entry["merged_into"] = merged_into
+            else:
+                entry["status"] = "deleted"
+            out.append(entry)
+            continue
+        target_uid = _knowledge_absorbed_target(conn, k_uid)
+        if target_uid is not None:
+            target = conn.execute(
+                "SELECT k_slug, title, head_rev_oid FROM knowledge_docs WHERE k_uid=?",
+                (target_uid,),
+            ).fetchone()
+            entry["status"] = "merged"
+            entry["merged_into"] = target_uid
+            if target is not None:
+                entry["merged_into_slug"] = str(target["k_slug"])
+                entry["head_rev_oid"] = str(target["head_rev_oid"])
+                entry["title"] = str(target["title"])
+        out.append(entry)
+    return out
+
+
+def _is_knowledge_index_missing(exc: BaseException) -> bool:
+    message = str(exc)
+    return "no such table: knowledge_fts" in message or (
+        _FTS5_MISSING_MODULE_MESSAGE in message
+    )
+
+
+def _query_knowledge_index(conn: sqlite3.Connection, expression: str) -> list:
+    """执行一次知识 FTS5 MATCH；缺表/缺模块 → MatchIndexUnavailable。"""
+    if _K_FTS_AVAILABLE is False:
+        _raise_match_unavailable("知识索引不可用")
+    try:
+        return conn.execute(
+            "SELECT k_uid, "
+            f"{_KNOWLEDGE_BM25_RANK} AS rank FROM knowledge_fts"
+            " WHERE knowledge_fts MATCH ?",
+            (expression,),
+        ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        if _is_knowledge_index_missing(exc):
+            _raise_match_unavailable(str(exc))
+        raise KnowledgeIndexError(
+            f"知识索引查询失败（请运行 td doctor --rebuild）: {exc}"
+        ) from exc
+
+
+def _knowledge_recall(
+    conn: sqlite3.Connection, tokens
+) -> dict[str, dict]:
+    token_list = sorted({str(token) for token in tokens if str(token)})
+    if not token_list:
+        return {}
+    universe = {
+        row["k_uid"] for row in conn.execute("SELECT k_uid FROM knowledge_docs")
+    }
+    matched: dict[str, set[str]] = {}
+    for token in token_list:
+        for row in _query_knowledge_index(conn, _fts_quote(token)):
+            k_uid = row["k_uid"]
+            if k_uid in universe:
+                matched.setdefault(k_uid, set()).add(token)
+    expression = " OR ".join(_fts_quote(token) for token in token_list)
+    bm25: dict[str, float] = {}
+    for row in _query_knowledge_index(conn, expression):
+        k_uid = row["k_uid"]
+        if k_uid not in universe:
+            continue
+        rank = float(row["rank"])
+        if k_uid not in bm25 or rank < bm25[k_uid]:
+            bm25[k_uid] = rank
+    return {
+        k_uid: {
+            "matched": matched.get(k_uid, set()),
+            "bm25": bm25.get(k_uid, 0.0),
+        }
+        for k_uid in set(matched) | set(bm25)
+    }
+
+
+def match_knowledge(
+    conn: sqlite3.Connection,
+    queries: list[str],
+    tier: str = "all",
+    domain: str | None = None,
+) -> list[dict]:
+    """知识分层 BM25 召回（与 topic 对称的分层结构）；返回 `knowledge_docs` 原始行。"""
+    if _K_FTS_AVAILABLE is False:
+        _raise_match_unavailable("知识索引不可用")
+    sql = (
+        "SELECT k_uid, k_slug, rev_seq, title, domain, aliases_json, summary,"
+        " valid_for, outline_json, head_rev_oid, updated_at"
+        " FROM knowledge_docs"
+    )
+    params: list[str] = []
+    if domain:
+        sql += " WHERE domain=?"
+        params.append(str(domain))
+    doc_rows = conn.execute(sql, params).fetchall()
+    rows_by_uid = {row["k_uid"]: row for row in doc_rows}
+    phrase_specs = [(str(phrase).lower(), tokenize(phrase)) for phrase in queries]
+    all_tokens = {token for _text, tokens in phrase_specs for token in tokens}
+    if not all_tokens:
+        return []
+    recall = _knowledge_recall(conn, all_tokens)
+    entries: dict[str, dict] = {}
+    for k_uid, data in recall.items():
+        row = rows_by_uid.get(k_uid)
+        if row is None:
+            continue
+        entries[k_uid] = {
+            "k_uid": k_uid,
+            "row": row,
+            "_bm25": float(data["bm25"]),
+            "matched": set(data["matched"]),
+        }
+    for row in doc_rows:
+        k_uid = row["k_uid"]
+        title_lower, slug_lower = row["title"].lower(), row["k_slug"].lower()
+        for phrase_text, phrase_tokens in phrase_specs:
+            if not phrase_tokens:
+                continue
+            if not phrase_text or (
+                phrase_text not in title_lower and phrase_text not in slug_lower
+            ):
+                continue
+            entry = entries.get(k_uid)
+            if entry is None:
+                entry = {
+                    "k_uid": k_uid,
+                    "row": row,
+                    "_bm25": 0.0,
+                    "matched": set(),
+                }
+                entries[k_uid] = entry
+            attributed = phrase_tokens - entry["matched"]
+            if attributed:
+                entry["_bm25"] += _SUBSTRING_BM25 * len(attributed)
+                entry["matched"] |= attributed
+    token_count = len(all_tokens)
+    half = (token_count + 1) // 2
+    buckets: dict[str, list[dict]] = {"all": [], "partial": [], "any": []}
+    for entry in entries.values():
+        matched_count = len(entry["matched"])
+        if matched_count == token_count:
+            entry["tier"] = "all"
+        elif half <= matched_count < token_count:
+            entry["tier"] = "partial"
+        elif 1 <= matched_count < half:
+            entry["tier"] = "any"
+        else:
+            continue
+        entry["matched_terms"] = matched_count
+        entry["topic_id"] = entry["k_uid"]
+        entry["updated_at"] = entry["row"]["updated_at"]
+        buckets[entry["tier"]].append(entry)
+    for bucket in buckets.values():
+        _finalize_tier_bucket(bucket)
+    results: list[dict] = []
+    for name in _TIER_ORDER.get(tier, ("all",)):
+        for entry in buckets[name]:
+            row = entry["row"]
+            item = {key: row[key] for key in row.keys()}
+            item.update(
+                {
+                    "tier": entry["tier"],
+                    "matched_terms": entry["matched_terms"],
+                    "score": entry["score"],
+                }
+            )
+            results.append(item)
+    return results
+
+
+def plan_k_cascade(
+    conn: sqlite3.Connection, store: StoreContext, k_uids: list[str]
+) -> KnowledgeCascadePlan:
+    """知识删除两阶段之纯计算：收集文档身份与文件快照，不写任何东西。"""
+    k_uids = list(dict.fromkeys(str(k_uid) for k_uid in k_uids))
+    plan = KnowledgeCascadePlan(k_uids=k_uids)
+    for k_uid in k_uids:
+        row = conn.execute(
+            "SELECT k_slug FROM knowledge_docs WHERE k_uid=?", (k_uid,)
+        ).fetchone()
+        if row is None:
+            continue
+        k_slug = str(row["k_slug"])
+        plan.k_slugs[k_uid] = k_slug
+        md_path = store.knowledge_dir / f"{k_slug}.md"
+        if md_path.is_file():
+            plan.md_paths.append(str(md_path))
+            plan.pre_files[str(md_path)] = md_path.read_text(
+                encoding="utf-8", errors="surrogateescape"
+            )
+    return plan
+
+
+def apply_k_cascade(
+    conn: sqlite3.Connection, plan: KnowledgeCascadePlan
+) -> None:
+    """知识删除两阶段之执行（调用方持有事务；文件删除由命令层提交后完成）。"""
+    if not plan.k_uids:
+        return
+    marks = ",".join("?" * len(plan.k_uids))
+    delete_knowledge_index(conn, plan.k_uids)
+    conn.execute(f"DELETE FROM knowledge_docs WHERE k_uid IN ({marks})", plan.k_uids)
+    conn.execute(
+        f"DELETE FROM knowledge_edges WHERE src_k_uid IN ({marks})", plan.k_uids
+    )
+    conn.execute(
+        f"DELETE FROM knowledge_absorbed WHERE target_k_uid IN ({marks})",
+        plan.k_uids,
+    )
+
+
 def _refresh_match_index_rows(conn: sqlite3.Connection, topic_id: str, doc: TopicDoc,
                               md_sha256: str) -> None:
+    """写入单条 `topic_fts` 行（调用方保证表可用）。"""
     latest = doc.latest
     columns = (
         topic_id,
@@ -851,6 +1659,7 @@ def apply_cascade(conn: sqlite3.Connection, plan: CascadePlan) -> None:
     dead_set = set(plan.dead_hops)
     topic_marks = ",".join("?" * len(plan.topic_ids))
     conn.execute(f"DELETE FROM topics WHERE topic_id IN ({topic_marks})", plan.topic_ids)
+    delete_topic_knowledge_refs(conn, plan.topic_ids)
     if plan.dead_hops:
         hop_marks = ",".join("?" * len(plan.dead_hops))
         conn.execute(f"DELETE FROM hops WHERE hop_id IN ({hop_marks})", plan.dead_hops)

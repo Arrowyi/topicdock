@@ -1,5 +1,14 @@
 # ===================== L1: StoreResolver & LockGuard =====================
 
+STORE_GITIGNORE = (
+    "topicdock.db*\n.topicdock.lock\n*.tmp\n"
+    ".topicdock-undo-pending.json\n.topicdock-amend-pending.json\n"
+    ".topicdock-published.json\n.topicdock-tombstone-pending.json\n*.corrupt\n"
+)
+
+_REQUIRED_GITIGNORE_LINES = tuple(STORE_GITIGNORE.splitlines())
+
+
 def atomic_write_text(path: Path, content: str) -> None:
     """原子写文本：同目录 .tmp → flush+fsync → os.replace → 父目录 fsync。"""
     path = Path(path)
@@ -141,6 +150,37 @@ class StoreContext:
     @property
     def gitignore_path(self) -> Path:
         return self.root / ".gitignore"
+
+    @property
+    def knowledge_dir(self) -> Path:
+        return self.root / "knowledge"
+
+    @property
+    def k_revs_dir(self) -> Path:
+        return self.root / "k_revs"
+
+    @property
+    def tombstones_path(self) -> Path:
+        return self.root / "tombstones" / "index.json"
+
+    def ensure_gitignore(self) -> None:
+        """幂等补齐 .gitignore：缺失写全量常量，已有则仅追加缺失行。"""
+        if self.gitignore_path.is_file():
+            existing = self.gitignore_path.read_text(encoding="utf-8")
+            existing_lines = existing.splitlines()
+            missing = [
+                line for line in _REQUIRED_GITIGNORE_LINES
+                if line not in existing_lines
+            ]
+            if not missing:
+                return
+            content = existing
+            if content and not content.endswith("\n"):
+                content += "\n"
+            content += "\n".join(missing) + "\n"
+        else:
+            content = STORE_GITIGNORE
+        atomic_write_text(self.gitignore_path, content)
 
     def meta_json(self) -> dict:
         """读 meta；缺失或 JSON 损坏（含非 dict）时返回默认值。"""

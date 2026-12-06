@@ -1,8 +1,8 @@
-# TopicDock Dual Markdown Syntax Specification (`topics/<id>.md` and `hops/hop-NNN.md`)
+# TopicDock Dual Markdown Syntax Specification (`topics/<id>.md`, `hops/hop-NNN.md`, `knowledge/<k_slug>.md`, and `k_revs/krev-<oid16>.md`)
 
-This specification defines the per-field syntax of both templates, anti-injection escaping rules, the trailing short-tag downgrade chain, and numbering watermarks. **Current `SUPPORTED_SCHEMA_VERSION = 1`**; reading `schema_version > 1` or a hop header `v > 1` is rejected with `UNSUPPORTED_SCHEMA_VERSION` (exit code 6) before any write/delete.
+This specification defines the per-field syntax of the four on-disk templates (topic ledger, hop shards, knowledge tutorials, knowledge revision shards), anti-injection escaping rules, the trailing short-tag downgrade chain, and numbering watermarks. **Current `SUPPORTED_SCHEMA_VERSION = 1`**; reading `schema_version > 1` or a hop/krev header `v > 1` is rejected with `UNSUPPORTED_SCHEMA_VERSION` (exit code 6) before any write/delete.
 
-Global invariant: `parse(render(doc)) == doc` (bidirectional identity). Both the top-level md and hop shards are **writable only via `td` commands**; any manual modification counts as file corruption (self-healing: see the `doctor` section in `references/cli-contract.md`).
+Global invariant: `parse(render(doc)) == doc` (bidirectional identity) — for the knowledge templates this holds modulo the canonical normalization of §4.3 (`compute_krev_oid` round-trip). All four template families are **writable only via `td` commands**; any manual modification counts as file corruption (self-healing: see the `doctor` section in `references/cli-contract.md`).
 
 > **Protocol-literal note**: the Chinese section titles, field labels, separators, and short-tag forms shown in the code samples below (` — 依据(verified): `, ` — 原因: `, ` — 断点: `, `结论正文`, `一句话依据`, `一句话原因`, `推导与权衡`, `核心证据 (verified)`, `核心证据 (inferred)`, `重审条件`, `断点`, `(原立H001→推翻H003)`, `跳`, the four `##` section titles, etc.) are **exact L2 codec protocol literals**. They are part of the on-disk format and MUST be reproduced verbatim when generating or parsing — never translated in ledger content. English text around them is explanation only.
 
@@ -32,7 +32,7 @@ next_seq: {"C":4,"R":2,"Q":2,"A":4}
 | `head_hop` | Current head hop id (`H004`) |
 | `updated_at` | Sole source = head hop header `created_at` (refreshed by `--amend`, same rule on cold rebuild) |
 | `last_actor` | Head hop `actor` |
-| `next_seq` | **Largest number already used** per track (storage semantics, see §4 watermarks), e.g. `{"C":4,"R":2,"Q":2,"A":4}` |
+| `next_seq` | **Largest number already used** per track (storage semantics, see §5 watermarks), e.g. `{"C":4,"R":2,"Q":2,"A":4}` |
 
 ### 1.2 The four sections and item-line syntax
 
@@ -156,7 +156,7 @@ Hop header fields are strictly decoupled into "store-local routing slots" (`hop_
 
 ### 3.2 `title` / `artifacts` snapshot flow
 
-- (1) A `td save` payload that omits `artifacts` (or passes `null`) inherits the `base_hop` header snapshot; an explicit `[]` clears it; a new list updates it and **automatically prunes destroyed dead links**.
+- (1) A `td save` payload that omits `artifacts` (or passes `null`) inherits the `base_hop` header snapshot; an explicit `[]` clears it; a new list replaces the snapshot with every explicit entry retained verbatim — dead links are **not** pruned, liveness is reported on read (`artifacts[].status` `ok`/`moved`/`missing`).
 - (2) A `td merge <src> <dst>` consolidation hop: `artifacts` is the union of the dst and src latest-hop snapshots (**deduplicated by `path`, order-preserving**); `title` is taken from dst.
 - (3) Tamper repair, cold rebuild (`doctor --rebuild`), and forking from a historical ancestor hop via `--fork-as`: the topic title and `## 3. 关联文件链接` are restored 100% from the target hop header's `title` and `artifacts`.
 
@@ -188,9 +188,111 @@ Full hop example:
 
 ---
 
-## 4. Numbering watermarks (monotonic no-reuse invariants)
+## 4. Knowledge dimension templates (`knowledge/<k_slug>.md` and `k_revs/krev-<oid16>.md`)
 
-### 4.1 Global hop-number watermark (four-source max)
+The knowledge dimension stores reusable tutorials as first-class Markdown entities. A knowledge tutorial has its own revision lineage (parent_oids / ancestor_oids / rev_seq, same position-independent Merkle style as hops) and is bound into topics via the hop-header extension key `knowledge_refs` (`[{k_uid, k_slug, rev_oid, note}]` — a `v: 1` forward-compatible extension key, passed through verbatim by parsing/rendering; it is **not** part of the 13-key `compute_hop_oid` hash).
+
+### 4.1 `knowledge/<k_slug>.md` frontmatter (16 persisted keys)
+
+```markdown
+---
+schema_version: 1
+k_uid: "9f1c2a3b4d5e6f708192a3b4c5d6e7f8"
+k_slug: bm25-and-fts5-recall
+rev_seq: 3
+title: "BM25 与 FTS5 分层召回机制"
+domain: retrieval
+aliases: ["BM25","FTS5"]
+valid_for: "SQLite 启用 FTS5 的平台；检索工程实践"
+head_rev_oid: "v1:<64-hex>"
+parent_oids: ["v1:<64-hex>"]
+ancestor_oids: ["v1:<64-hex>"]
+absorbed_uids: []
+sec_last_rev: {"S1": {"rev_oid": "v1:<64-hex>","rev_seq": 3}}
+updated_at: 2026-12-01T10:00:00Z
+last_actor: opencode/architect
+last_model: "opencode-go/glm-5-3-flash"
+---
+```
+
+| Field | Semantics |
+| --- | --- |
+| `schema_version` | Always `1`; `>1` triggers the version guard |
+| `k_uid` | Immutable 32-hex lineage id |
+| `k_slug` | `^[a-z0-9][a-z0-9-]{0,63}$`; must match the file name |
+| `rev_seq` | Monotonic revision number, never reset (a tombstone `recover_uid` revival restarts at `tombstone.max_rev_seq + 1`) |
+| `title` / `domain` / `aliases` / `valid_for` | Display title (≤60 chars); domain `^[a-z0-9][a-z0-9-]{0,31}$`; ≤6 aliases, each ≤20 chars; applicability boundary (≤120 chars) |
+| `head_rev_oid` | `"v1:<64-hex>"` — the authoritative `compute_krev_oid` of the current revision |
+| `parent_oids` / `ancestor_oids` | Position-independent Merkle lineage (≤16 entries after dedupe) |
+| `absorbed_uids` | k_uids merged away into this doc (rendered sorted + deduped) |
+| `sec_last_rev` | Per-section last revision `{sec_id: {"rev_oid": str, "rev_seq": int}}` |
+| `updated_at` / `last_actor` / `last_model` | Revision timestamp; acting principal; optional model id |
+
+Unknown frontmatter keys are preserved verbatim on parse and passed through on render (forward compatibility, same rule as hop headers). `summary` is **not** a frontmatter key — it lives on the `## 1.` body line below.
+
+### 4.2 The three fixed sections and section-block syntax
+
+```markdown
+## 1. 知识脉络总纲 (Pedagogical Spine)
+- 核心定论 (Summary): <≤120 字一句话总纲>
+- 章节脉络 (Chapters):
+  - [S1] BM25 的直觉与算式 (mechanism) — 从词频到打分，一个算例讲透
+
+## 2. 专题教程正文 (Tutorial Chapters)
+
+### [S1] (role=mechanism) BM25 的直觉与算式
+- 核心洞察: <≤80 字单节洞见>
+- 正文: <首行>
+  <2 空格缩进续行；正文内的空续行也渲染为 2 空格缩进空行>
+- 典型例证 1: <标题>
+  - 场景: <场景>
+  - 结论: <结论>
+
+## 3. 知识关系与溯源锚点 (Relations & Frozen Provenance)
+
+### 关联知识边 (Semantic Relations)
+- [related] fts5-query-languages (<target_k_uid 32hex>) — <≤120 字说明>
+
+### 冻结来源锚点 (Frozen Origin Topics)
+- <topic_id> (<topic_uid 32hex>) — <≤120 字来源摘要>
+```
+
+- **Protocol-literal note**: the Chinese labels above (`知识脉络总纲`, `核心定论 (Summary): `, `章节脉络 (Chapters):`, `专题教程正文`, `核心洞察: `, `正文: `, `典型例证 N: `, `场景: `, `结论: `, `知识关系与溯源锚点`, `关联知识边`, `冻结来源锚点`) are **exact L2 codec protocol literals** and must be reproduced verbatim.
+- Section heading regex: `### [<sec_id>] (role=<role>) <title>` with `sec_id ∈ [A-Za-z0-9_]+`, `role ∈ [A-Za-z0-9_-]+` (e.g. `mechanism`, `principle`, `pitfall`).
+- Body continuation lines are uniformly indented by 2 spaces; a continuation line starting with `#`, `-`, or `\` is escaped with a leading `\` (prevents mis-splitting into a new heading/field). An empty body continuation line renders as a two-space-indented blank; a structural blank line stays unindented — the two are strictly distinguished on parse.
+- **Write-time guards** (`validate_knowledge_doc`, `INVALID_INPUT` exit 7 on violation): sections 1..8 (target 3–6, >8 rejected); section `title` ≤36 / `insight` ≤80 chars; ≤2 examples per section with ≤800 total chars per section; `role == "mechanism"` requires ≥1 example; relation `note` / origin `summary` ≤120 chars.
+- A `td k save` payload section object carries exactly `{sec_id, title, role, insight, body, examples[{title, scenario, takeaway}]}` (unknown keys rejected; `upsert_section` / `delete_section` / `reorder_sections` / `patch_meta` merge per `apply_krev_mutations`).
+
+### 4.3 The 17-key `compute_krev_oid` (single source of truth)
+
+`compute_krev_oid(doc)` = `"v1:" + sha256(b"topicdock-krev-oid:v1\0" + canonical-json)` where `canonical-json` = `json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` over a fixed **17-key** dictionary, computed on `parse_knowledge_md(render_knowledge_md(doc))` (normalized form):
+
+`v`, `k_uid`, `rev_seq`, `title`, `domain`, `aliases` (sorted, deduped), `summary`, `valid_for`, `parent_oids`, `absorbed_uids` (sorted, deduped), `relations` (sorted by `(type, target_uid)`, each `{type, target_uid, note}`), `origin_topic_uids` (sorted set), `section_order`, `updated_at`, `last_actor`, `last_model`, `sections` (each `{sec_id, title, role, insight, body, examples[{title, scenario, takeaway}]}`).
+
+- All slug routing and hop-binding data (`k_slug`, `head_rev_oid`-style self references, topic-side `knowledge_refs`) are excluded — the oid is 100% position-independent across cross-store renumbering.
+- At the write entry the doc is re-normalized and `compute_krev_oid(norm)` must equal the newly allocated `head_rev_oid`, otherwise `INVALID_INPUT` (17-key round-trip guard).
+- Render normalization sorts/dedupes `aliases` and `absorbed_uids`: a payload's original order is not preserved — the canonical form above is the single source of truth.
+
+### 4.4 `k_revs/krev-<oid16>.md` revision shards
+
+- File name: `krev-` + `head_rev_oid[3:19]` (the 16 lowercase hex characters after `v1:`) + `.md`.
+- First line: `<!-- topicdock-krev: <canonical-json> -->` — `json.dumps(header, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` with the same escaping order as hop headers (`--` → `-\u002d`, then `<` → `\u003c`, `>` → `\u003e`).
+- Header keys written by every save/merge (self-heal step-② repair fallback): `v`, `k_uid`, `k_slug`, `rev_seq`, `head_rev_oid`, `base_rev_oid`, `title`, `domain`, `aliases`, `summary`, `valid_for`, `parent_oids`, `ancestor_oids`, `absorbed_uids`, `sec_last_rev`, `updated_at`, `last_actor`, `last_model`, `relations`, `origin_topics`.
+- The header is followed by `# Knowledge Revision <oid16>` and the **complete section set** in the same `### [S] (role=…) …` block syntax as §4.2. A shard missing the full frontmatter fallback keys or the full section set cannot rebuild an oid-identical `.md`.
+- Shards are write buffers: garbage collection keeps only the shards referenced by the `undo_stack` LIMIT 3 window; outside the window the count returns to zero (net growth ≈ 0B).
+
+### 4.5 Cold-rebuild invariants and known boundaries
+
+- Cold rebuild (`td doctor --rebuild` / missing-DB rebuild) adopts `knowledge/*.md` (parse + tombstone filtering + `validate_knowledge_doc`-shape checks) into `knowledge_docs` / `knowledge_edges` / `knowledge_fts`, and derives `topic_knowledge_refs` from the head hops' `knowledge_refs` extension keys — that table's only source of truth is the hop headers, never `knowledge/*.md` alone.
+- **Tombstone filtering**: a `tombstones/index.json` entry (format `{"v": 1, "tombstones": {uid: entry}}`, each entry exactly `{kind, slug, deleted_at, max_rev_seq, last_rev_oid, covered_oids, absorbed_uids, merged_into_uid}`, `kind ∈ {knowledge, topic}`) blocks re-adoption of a deleted entity: Delete-Wins holds when `head_rev_oid ∈ covered_oids` or `rev_seq <= max_rev_seq`; a merge entry (`merged_into_uid` non-empty) reroutes adoption to the absorbing doc.
+- **Ledger-corrupt tolerance**: a corrupt `tombstones/index.json` freezes regular self-heal's knowledge adoption/quarantine (protecting against resurrection), while cold rebuild adopts the surviving files normally and reports `tombstones_ledger: invalid`; write-side commands fail closed (`INVALID_INPUT` exit 7).
+- **Known boundaries**: (1) the untouched-file quick screen keys on `st_mtime_ns` + file size — a file whose content is tampered with without mtime/size change is not re-opened (accepted boundary; healthy-store read commands open no `knowledge/*.md` at all); (2) body-continuation escaping is decided by each raw line's leading characters, so a continuation line that itself begins with whitespace and contains structural markers is recorded as-is (same render/parse asymmetry family as the topic §1.3 note); (3) `sec_last_rev` is rewritten wholesale on `td k merge` (per-section history restarts at the merge revision).
+
+---
+
+## 5. Numbering watermarks (monotonic no-reuse invariants)
+
+### 5.1 Global hop-number watermark (four-source max)
 
 ```
 next_hop_seq = max(db.meta.next_hop_seq, .topicdock-meta.max_hop_seq + 1,
@@ -199,7 +301,7 @@ next_hop_seq = max(db.meta.next_hop_seq, .topicdock-meta.max_hop_seq + 1,
 
 `.topicdock-meta.json` is updated whenever a new hop id is allocated; allocation always goes through the engine's `allocate_hop_id` — bypassing it is forbidden.
 
-### 4.2 Per-track numbering watermark inside a topic (three-source max)
+### 5.2 Per-track numbering watermark inside a topic (three-source max)
 
 ```
 next_seq[T] = max(frontmatter.next_seq[T], max(topic.md(T)) + 1, max(item_hops(T)) + 1)
@@ -207,24 +309,26 @@ next_seq[T] = max(frontmatter.next_seq[T], max(topic.md(T)) + 1, max(item_hops(T
 
 **Storage and allocation semantics**: in normal operation, the md frontmatter `next_seq[T]` and DB `topics.next_seq_json` store the **largest item number already used** on track `T` (updated by `_note_seq` during replay). Before allocating, `next_seq_for_topic` computes the three-source maximum `max(frontmatter.next_seq[T], max(topic.md(T)) + 1, max(item_hops(T)) + 1)`, and `_make_allocator` allocates that value directly (defaulting to `1` when the maximum is `0`) and increments its in-memory counter by `1` for subsequent allocations in the same save. Normal saves never write an unallocated `used + 1` value into `doc.next_seq` (so `render_topic_md(rep.doc)` matches the on-disk md during crash adoption).
 
-### 4.3 Post-undo md high-watermark semantics
+### 5.3 Post-undo md high-watermark semantics
 
 When `td undo` restores an old md, only the **actually restored md** has its frontmatter `next_seq` forcibly overwritten to `max(restored value, largest number used before the undo + 1)` — the number of a retracted item is never reused; bystander topics are unaffected (no contagion). Merge renumbering and the save replay base apply the same md frontmatter watermark floor (no number reuse, md watermark never regresses).
 
 ---
 
-## 5. Store housekeeping files
+## 6. Store housekeeping files
 
 - `.topicdock-meta.json` — persisted watermark `{"schema_version": 1, "max_hop_seq": N}`.
 - `.topicdock.lock` — cross-platform exclusive/shared file lock (POSIX `flock` / Windows `msvcrt`).
-- `.topicdock-undo-pending.json` / `.topicdock-amend-pending.json` — crash-window journals (removed after their transaction commits).
+- `.topicdock-undo-pending.json` / `.topicdock-amend-pending.json` — crash-window journals (removed after their transaction commits; the amend journal may carry a `k_entries` list for joint Topic+Knowledge crash windows — see `references/cli-contract.md`).
 - **`.topicdock-published.json` — publish seal ledger**: records hop oids that have been exported/synced, as `{"v": 1, "published_oids": ["v1:<64-hex>", ...]}`. Publishing seals a hop without rewriting any `hop-NNN.md` byte (0 cross-window CAS false conflicts). Reading is fail-closed: a missing file is `(set(), False)`; any parse/shape failure is `(set(), True)`. A sealed head's `--amend` auto-degrades to a new next hop, and `td undo` on a sealed hop — or while the ledger is corrupt — always reports `UNDO_BLOCKED` (exit code 7), which `--force` cannot bypass. The ledger is listed in the store `.gitignore` as machine-local state and is preserved by `doctor --rebuild`.
-- `.gitignore` — written by `td init` with exactly these lines: `topicdock.db*`, `.topicdock.lock`, `*.tmp`, `.topicdock-undo-pending.json`, `.topicdock-amend-pending.json`, `.topicdock-published.json`.
+- **`tombstones/index.json` — deletion tombstone ledger**: `{"v": 1, "tombstones": {uid: entry}}`, each entry exactly `{kind, slug, deleted_at, max_rev_seq, last_rev_oid, covered_oids, absorbed_uids, merged_into_uid}` (`kind ∈ {knowledge, topic}`); see §4.5 for the filtering semantics.
+- **`.topicdock-tombstone-pending.json` — deletion crash-window journal (strict `v: 2`)**: written before the DB commit of tombstone-bearing deletions/merges/imports, consumed and deleted after the commit; a surviving journal freezes all write commands (`pending_stuck`) until converged or archived via `td doctor --pending` — full schema, four `op` shapes, and the three-state doctor contract live in `references/cli-contract.md`.
+- `.gitignore` — written by `td init` (and idempotently patched by the write paths) with exactly these lines: `topicdock.db*`, `.topicdock.lock`, `*.tmp`, `.topicdock-undo-pending.json`, `.topicdock-amend-pending.json`, `.topicdock-published.json`, `.topicdock-tombstone-pending.json`, `*.corrupt`.
 
 ---
 
-## 6. Known boundaries
+## 7. Known boundaries
 
 - **Post-undo cold-rebuild watermark boundary**: the post-undo high watermark lives only in the md frontmatter and the DB topics row — if the DB is **also** corrupted and replayed from the hop chain (cold rebuild), a retracted item's number may be reused.
 - **Self-heal and crash-window boundaries**: (1) after a `MISSING` hop is restored, `sha != MISSING` enters the next judging round (handled via the corruption path — converges correctly, one extra round); (2) a crash between "commit and file deletion" is closed by crash adoption (3) plus DB closure (5) in the same round (no dedicated undo entry); (3) the version guard scans all md/hop files on every command (extra I/O); (4) the heal main path has no rebuild retry when it hits `DatabaseError` mid-way; (5) the `quick_check` failure branch has no dedicated test.
-- **Undo journal and doctor boundaries**: (1) startup heal wiring for the undo journal is not implemented — entry rejection (undo reports `INVALID_INPUT` exit 7 while `.topicdock-undo-pending.json` remains; delete the file manually) narrows the un-consumed window to an in-process crash; (2) a no-arg `doctor` on a healthy store reports only `meta_json: ok` (plus `published_ledger`, `hop_oid_drift`, and `match_index`, all `ok`); (3) the undo ratchet leaves a +1 hole in retracted track numbers; (4) the delete-undo payload encodes garbage-file pre-images as base64 bytes, so `json.dumps(ensure_ascii=False)` into a text column may be unreadable in extreme cases.
+- **Undo journal and doctor boundaries**: (1) startup heal wiring for the undo journal is not implemented — entry rejection (undo reports `INVALID_INPUT` exit 7 while `.topicdock-undo-pending.json` remains; delete the file manually) narrows the un-consumed window to an in-process crash; (2) a no-arg `doctor` on a healthy store reports only `meta_json: ok` (plus `published_ledger`, `hop_oid_drift`, `match_index`, `knowledge_index`, and `tombstones_ledger`, all `ok`); (3) the undo ratchet leaves a +1 hole in retracted track numbers; (4) the delete-undo payload encodes garbage-file pre-images as base64 bytes, so `json.dumps(ensure_ascii=False)` into a text column may be unreadable in extreme cases.

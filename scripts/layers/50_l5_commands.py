@@ -22,18 +22,12 @@ def cmd_init(args: argparse.Namespace) -> tuple[dict, int]:
     store.mkdir(parents=True, exist_ok=True)
     (store / "topics").mkdir(exist_ok=True)
     (store / "hops").mkdir(exist_ok=True)
+    (store / "knowledge").mkdir(exist_ok=True)
+    (store / "k_revs").mkdir(exist_ok=True)
+    (store / "tombstones").mkdir(exist_ok=True)
 
     ctx = StoreContext(store)
-    gitignore_content = (
-        "topicdock.db*\n.topicdock.lock\n*.tmp\n"
-        ".topicdock-undo-pending.json\n.topicdock-amend-pending.json\n"
-        ".topicdock-published.json\n"
-    )
-    if (
-        not ctx.gitignore_path.exists()
-        or ctx.gitignore_path.read_text(encoding="utf-8") != gitignore_content
-    ):
-        atomic_write_text(ctx.gitignore_path, gitignore_content)
+    ctx.ensure_gitignore()
 
     existing_meta: object = None
     if ctx.meta_path.exists():
@@ -129,31 +123,28 @@ def _require_topic_item(doc, item_id: str) -> None:
     return item
 
 
-def _prune_dead_artifacts(artifacts: list) -> list:
-    """新列表自动剔除已销毁死链（D-P33/D-P34：仅对显式提供的新列表生效）。"""
-    pruned = []
-    for entry in artifacts:
-        if not isinstance(entry, dict) or "path" not in entry:
-            raise InvalidInput(f"artifacts 条目非法: {entry!r}")
-        path = Path(str(entry["path"])).expanduser()
-        if path.is_file():
-            pruned.append(
-                {
-                    "name": str(entry.get("name", path.name)),
-                    "path": str(entry["path"]),
-                    "note": str(entry.get("note", "") or ""),
-                }
-            )
-    return pruned
-
-
 def _normalize_artifacts(payload_artifacts, base_snapshot: list | None) -> list:
-    """D-P33 流转：省略/None → 继承 base 快照；[] → 清空；新列表 → 更新并剔除死链。"""
+    """D-P33 流转：省略/None → 继承 base 快照；[] → 清空；新列表 → 一律显式保留。
+
+    外部链接是否存活交由读面 `probe_artifact_links` 探测（status: ok/moved/missing），
+    写侧不再静默删除死链（design §3.2）。
+    """
     if payload_artifacts is None:
         return [dict(a) for a in (base_snapshot or [])]
     if not isinstance(payload_artifacts, list):
         raise InvalidInput("artifacts 必须是列表")
-    return _prune_dead_artifacts(payload_artifacts)
+    normalized = []
+    for entry in payload_artifacts:
+        if not isinstance(entry, dict) or "path" not in entry:
+            raise InvalidInput(f"artifacts 条目非法: {entry!r}")
+        normalized.append(
+            {
+                "name": str(entry.get("name", Path(str(entry["path"])).name)),
+                "path": str(entry["path"]),
+                "note": str(entry.get("note", "") or ""),
+            }
+        )
+    return normalized
 
 
 def _make_allocator(conn, topic_id: str, doc) -> tuple[dict, callable]:
@@ -549,10 +540,44 @@ def _save_row_dict(row) -> dict:
     return {key: row[key] for key in keys}
 
 
+def _clone_topic_doc(doc):
+    """隔离纯内存预演用的 TopicDoc 深拷贝（经 L2 render/parse 回合）。"""
+    return parse_topic_md(render_topic_md(doc, {}))
+
+
+def _clone_replayed_chain(rep):
+    clone = ReplayedChain(doc=_clone_topic_doc(rep.doc))
+    clone.records = {
+        item_id: list(hops) for item_id, hops in rep.records.items()
+    }
+    clone.create_hops = dict(rep.create_hops)
+    clone.overturns = dict(rep.overturns)
+    return clone
+
+
+def _preflight_hop_commit(store, topic_id, header, blocks, base_rep):
+    """allocate_hop_id 之前的隔离纯内存预演：与真实提交同基态 apply + 双渲染。
+
+    `base_rep` 必须与 `_commit_new_hop` 实际传入的 `rep_old` 同源（含 head 缺失
+    降级时由 md/DB 恢复的基态）；在克隆上 apply，避免污染真实提交基态。
+    """
+    try:
+        probe_rep = _clone_replayed_chain(base_rep)
+        hop_text = render_hop_md(HopDoc(header=header, blocks=list(blocks)))
+        hop_sha = sha256_text(hop_text)
+        probe_doc, delta = _apply_blocks_and_render(
+            topic_id, probe_rep.doc, blocks, probe_rep,
+            str(header["hop_id"]), header,
+        )
+        _render_md_with_tags(probe_doc, delta.records, delta.overturns, hop_sha)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise InvalidInput(f"载荷与主题状态不相容: {exc}") from exc
+
+
 def _commit_new_hop(
     store, conn, *, topic_id, header, blocks, doc, rep_old, old_head,
     old_row, payload_summary, amend_meta, degraded_from=None,
-    undo_op_type=None, undo_extra=None,
+    undo_op_type=None, undo_extra=None, knowledge_plan=None,
 ) -> dict:
     """四步落盘 ③④ 段（CAS 已过）：应用块（重放校验，失败零落盘）→ 渲染 →
     写分片 → 写 md（提交点）→ DB 行 + undo。"""
@@ -570,6 +595,8 @@ def _commit_new_hop(
     md_path = store.topics_dir / f"{topic_id}.md"
     old_md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
     hop_path = store.hops_dir / hop_file_name(hop_id)
+    # F1 有序落盘：krev → knowledge md → hop 分片 → topic md（提交点）
+    knowledge_fragment = _write_knowledge_plan(store, conn, knowledge_plan or [])
     atomic_write_text(hop_path, hop_text)  # 步骤 ②：先写分片（meta 已随分配更新）
     atomic_write_text(md_path, md_text)    # 步骤 ③：持久化提交点
     # 步骤 ④：DB 事务（调用方统一提交）
@@ -608,6 +635,7 @@ def _commit_new_hop(
             sha256_text(md_text),
         ),
     )
+    rewrite_topic_knowledge_refs(conn, topic_id, header)
     refresh_match_index(conn, topic_id, doc, sha256_text(md_text))
     refresh_ref_counts(conn, [hop_id] + ([old_head] if old_head else []))
     created_files = []
@@ -622,11 +650,16 @@ def _commit_new_hop(
     }
     if undo_extra:
         undo_payload.update(undo_extra)
+    _merge_knowledge_undo(undo_payload, knowledge_fragment)
     push_undo(
         conn, undo_op_type or ("amend" if amend_meta else "save"),
         payload_summary, undo_payload,
     )
-    return {"md_text": md_text, "hop_sha": hop_sha, "delta": delta, "doc": doc}
+    return {
+        "md_text": md_text, "hop_sha": hop_sha, "delta": delta, "doc": doc,
+        "knowledge": knowledge_fragment["knowledge"],
+        "deferred": knowledge_fragment["deferred"],
+    }
 
 
 def _state_from_md(store, conn, topic_id):
@@ -909,16 +942,21 @@ def _finalize_hop_merkle_header(
     return header
 
 
-def _save_new_topic(store, conn, payload, topic_id, actor, model):
+def _save_new_topic(store, conn, payload, topic_id, actor, model,
+                    knowledge_entries=None):
     """场景 1：base_hop=null 首次建档。"""
     doc = TopicDoc(topic_id=topic_id, title=str(payload.get("title") or topic_id))
     _counters, allocate = _make_allocator(conn, topic_id, doc)
     blocks = _normalize_mutations(
         conn, topic_id, doc, ReplayedChain(doc=doc), payload.get("mutations") or [], allocate
     )
-    hop_id = allocate_hop_id(store, conn)
+    knowledge_plan = _prepare_knowledge_plan(
+        store, conn, knowledge_entries, amend_default=False, force_merge=False,
+        actor=actor, model=model,
+    )
+    knowledge_refs = _resolve_knowledge_refs(conn, {}, payload, knowledge_plan)
     header = _hop_trace_header({
-        "v": 1, "hop_id": hop_id, "topic_origin": topic_id,
+        "v": 1, "hop_id": "H000", "topic_origin": topic_id,
         "title": doc.title, "parents": [],
         "session_id": str(payload.get("session_id", "")),
         "created_at": _utc_now(),
@@ -926,18 +964,25 @@ def _save_new_topic(store, conn, payload, topic_id, actor, model):
         "next_focus": str(payload.get("next_focus", "")),
         "artifacts": _normalize_artifacts(payload.get("artifacts"), None),
     }, actor, model)
+    _set_knowledge_refs_header(header, knowledge_refs)
     _finalize_hop_merkle_header(
         store, conn, topic_id, header, blocks, [], ReplayedChain(doc=doc),
         fresh_uid=True,
     )
+    _preflight_hop_commit(
+        store, topic_id, header, blocks, ReplayedChain(doc=doc)
+    )
+    hop_id = allocate_hop_id(store, conn)
+    header["hop_id"] = hop_id
     counts = _count_creates(blocks)
     committed = _commit_new_hop(
         store, conn, topic_id=topic_id, header=header, blocks=blocks, doc=doc,
         rep_old=ReplayedChain(doc=doc), old_head=None, old_row=None,
         payload_summary=str(payload.get("summary", "")), amend_meta=None,
+        knowledge_plan=knowledge_plan,
     )
     base_sha = sha256_text(committed["md_text"])
-    return {
+    result = {
         "status": "OK", "topic_id": topic_id, "head_hop": hop_id, "base_sha": base_sha,
         "amend": False, "degraded": False, "created": counts,
         "echo": _anchor_echo(
@@ -946,10 +991,15 @@ def _save_new_topic(store, conn, payload, topic_id, actor, model):
         ),
         "conflicts": [], "overwritten": [],
     }
+    if committed["knowledge"]:
+        result["knowledge"] = committed["knowledge"]
+    if committed["deferred"]:
+        result["_deferred"] = list(committed["deferred"])
+    return result
 
 
 def _save_amend(store, conn, payload, topic_id, row, chain, rep, counters_allocate,
-                model, actor):
+                model, actor, force_merge=False):
     """amend 原地合并（D-P10/35）：先重放校验（任何载荷不相容零落盘），
     再 pending → 分片覆写 → md（提交点）→ DB 追平。"""
     head = row["head_hop"]
@@ -962,6 +1012,13 @@ def _save_amend(store, conn, payload, topic_id, row, chain, rep, counters_alloca
     )
     old_blocks = head_loaded.hop.blocks
     merged_blocks = _merge_amend_blocks(old_blocks, new_blocks)
+    knowledge_plan = _prepare_knowledge_plan(
+        store, conn, payload.get("knowledge_mutations"), amend_default=True,
+        force_merge=force_merge, actor=actor, model=model,
+    )
+    knowledge_refs = _resolve_knowledge_refs(
+        conn, head_loaded.hop.header, payload, knowledge_plan
+    )
     new_header = dict(head_loaded.hop.header)
     if payload.get("summary") is not None:
         new_header["summary"] = str(payload["summary"])
@@ -972,6 +1029,7 @@ def _save_amend(store, conn, payload, topic_id, row, chain, rep, counters_alloca
     new_header["artifacts"] = _normalize_artifacts(
         payload.get("artifacts"), head_loaded.hop.header.get("artifacts") or []
     )
+    _set_knowledge_refs_header(new_header, knowledge_refs)
     new_header["created_at"] = _utc_now()  # D-P10：head created_at ≡ topics.updated_at 唯一来源
     if actor and not _normalize_actor(new_header.get("actor")):
         new_header["actor"] = actor  # D7：空 actor 跳在 amend 时回填载荷 actor（防归属丢失）
@@ -995,14 +1053,25 @@ def _save_amend(store, conn, payload, topic_id, row, chain, rep, counters_alloca
         raise InvalidInput("amend 合并后重放失败（载荷顺序或状态不合法）")
     md_text = _render_replayed_text(rep2, new_sha, floor)
     pending_path = store.root / _AMEND_PENDING_NAME
-    atomic_write_text(
-        pending_path,
-        json.dumps({"hop_id": head, "expected_sha": new_sha}),  # D-P35：先写 pending
-    )
+    pending_data = {"hop_id": head, "expected_sha": new_sha}
+    if knowledge_plan:
+        pending_data["k_entries"] = [
+            {
+                "k_slug": item["k_slug"],
+                "k_uid": item["k_uid"],
+                "old_rev_oid": item["old_rev_oid"],
+                "new_rev_oid": item["new_rev_oid"],
+                "expected_md_sha": item["md_sha"],
+            }
+            for item in knowledge_plan
+        ]
+    atomic_write_text(pending_path, json.dumps(pending_data))
     old_hop_text = head_loaded.path.read_text(encoding="utf-8")
-    atomic_write_text(head_loaded.path, hop_text)  # 步骤 ②：分片原子覆写
     md_path = store.topics_dir / f"{topic_id}.md"
     old_md_text = md_path.read_text(encoding="utf-8")
+    # F1 有序落盘：krev → knowledge md → hop 分片 → topic md
+    knowledge_fragment = _write_knowledge_plan(store, conn, knowledge_plan)
+    atomic_write_text(head_loaded.path, hop_text)  # 步骤 ②：分片原子覆写
     atomic_write_text(md_path, md_text)  # 步骤 ③：持久化提交点
     # 步骤 ④：DB 追平（调用方统一提交）
     conn.execute(
@@ -1033,17 +1102,19 @@ def _save_amend(store, conn, payload, topic_id, row, chain, rep, counters_alloca
             sha256_text(md_text), topic_id,
         ),
     )
+    rewrite_topic_knowledge_refs(conn, topic_id, new_header)
     refresh_match_index(conn, topic_id, rep2.doc, sha256_text(md_text))
-    push_undo(
-        conn, "amend", str(payload.get("summary", "")),
-        {
-            "pre_files": {str(md_path): old_md_text, str(head_loaded.path): old_hop_text},
-            "post_hashes": {
-                str(md_path): sha256_text(md_text), str(head_loaded.path): new_sha,
-            },
-            "old_row": _save_row_dict(row), "created": [], "new_hop": head,
-            "amend": True, "old_head": head, "old_hop_sha": head_loaded.sha,
+    undo_payload = {
+        "pre_files": {str(md_path): old_md_text, str(head_loaded.path): old_hop_text},
+        "post_hashes": {
+            str(md_path): sha256_text(md_text), str(head_loaded.path): new_sha,
         },
+        "old_row": _save_row_dict(row), "created": [], "new_hop": head,
+        "amend": True, "old_head": head, "old_hop_sha": head_loaded.sha,
+    }
+    _merge_knowledge_undo(undo_payload, knowledge_fragment)
+    push_undo(
+        conn, "amend", str(payload.get("summary", "")), undo_payload,
     )
     old_creating = {b.item_id for b in old_blocks if _creating_op(b)}  # 全部建条目型块（N3）
     counts = _count_creates(merged_blocks, old_creating)  # 合并后净新增（口径与实际落盘一致）
@@ -1055,13 +1126,16 @@ def _save_amend(store, conn, payload, topic_id, row, chain, rep, counters_alloca
             topic_id, head, base_sha[:6], new_topic=False, amend=True,
             degraded_from=None, counts=counts,
         ),
-        "conflicts": [], "overwritten": [], "_deferred": [pending_path],
+        "conflicts": [], "overwritten": [],
+        "_deferred": [pending_path, *knowledge_fragment["deferred"]],
     }
+    if knowledge_fragment["knowledge"]:
+        result["knowledge"] = knowledge_fragment["knowledge"]
     return result
 
 
 def _save_fork(store, conn, payload, topic_id, row, chain, rep, base_hop, fork_as,
-               actor, model):
+               actor, model, knowledge_entries=None):
     """--fork-as 分叉（D-P25）：源=base_hop 态，新主题首跳 parents=[base_hop]。"""
     chain_ids = [str(loaded.hop.header.get("hop_id", "")) for loaded in chain]
     prefix = chain[: chain_ids.index(base_hop) + 1]
@@ -1090,13 +1164,19 @@ def _save_fork(store, conn, payload, topic_id, row, chain, rep, base_hop, fork_a
         conn, fork_as, draft, rep_base, payload.get("mutations") or [], allocate
     )
     blocks = inherit_blocks + mutation_blocks
-    hop_id = allocate_hop_id(store, conn)
+    knowledge_plan = _prepare_knowledge_plan(
+        store, conn, knowledge_entries, amend_default=False, force_merge=False,
+        actor=actor, model=model,
+    )
+    knowledge_refs = _resolve_knowledge_refs(
+        conn, base_header, payload, knowledge_plan
+    )
     title = (
         str(payload["title"]) if payload.get("title")
         else str(base_header.get("title", ""))  # 非空才改（空串=继承）
     )
     header = _hop_trace_header({
-        "v": 1, "hop_id": hop_id, "topic_origin": fork_as, "title": title,
+        "v": 1, "hop_id": "H000", "topic_origin": fork_as, "title": title,
         "parents": [base_hop], "session_id": str(payload.get("session_id", "")),
         "created_at": _utc_now(),
         "summary": str(payload.get("summary", "")),
@@ -1105,19 +1185,27 @@ def _save_fork(store, conn, payload, topic_id, row, chain, rep, base_hop, fork_a
             payload.get("artifacts"), base_header.get("artifacts") or []
         ),
     }, actor, model)
+    _set_knowledge_refs_header(header, knowledge_refs)
     _finalize_hop_merkle_header(
         store, conn, fork_as, header, blocks, [], rep_base, fresh_uid=True
     )
+    _preflight_hop_commit(
+        store, fork_as, header, blocks,
+        ReplayedChain(doc=TopicDoc(topic_id=fork_as, title=title)),
+    )
+    hop_id = allocate_hop_id(store, conn)
+    header["hop_id"] = hop_id
     doc = TopicDoc(topic_id=fork_as, title=title)
     counts = _count_creates(mutation_blocks)
     committed = _commit_new_hop(
         store, conn, topic_id=fork_as, header=header, blocks=blocks, doc=doc,
         rep_old=ReplayedChain(doc=doc), old_head=None, old_row=None,
         payload_summary=str(payload.get("summary", "")), amend_meta=None,
+        knowledge_plan=knowledge_plan,
     )
     refresh_ref_counts(conn, [base_hop])  # base_hop ref +1 自动封板
     base_sha = sha256_text(committed["md_text"])
-    return {
+    result = {
         "status": "OK", "topic_id": fork_as, "head_hop": hop_id, "base_sha": base_sha,
         "amend": False, "degraded": False, "created": counts, "fork_from": topic_id,
         "fork_base": base_hop,
@@ -1127,6 +1215,11 @@ def _save_fork(store, conn, payload, topic_id, row, chain, rep, base_hop, fork_a
         ),
         "conflicts": [], "overwritten": [],
     }
+    if committed["knowledge"]:
+        result["knowledge"] = committed["knowledge"]
+    if committed["deferred"]:
+        result["_deferred"] = list(committed["deferred"])
+    return result
 
 
 def _similar_topics_hint(conn, payload, topic_id):
@@ -1142,11 +1235,1043 @@ def _similar_topics_hint(conn, payload, topic_id):
         return None
 
 
+# ---------- 知识写路径（design C2/F1、§3.1.1、§3.2、§3.4.1.4） ----------
+
+_K_SECTION_KEYS = frozenset({"sec_id", "title", "role", "insight", "body", "examples"})
+_K_EXAMPLE_KEYS = frozenset({"title", "scenario", "takeaway"})
+_K_RELATION_KEYS = frozenset({"type", "target_slug", "target_uid", "note"})
+_K_ORIGIN_KEYS = frozenset({"topic_id", "topic_uid", "summary"})
+_K_DOC_KEYS = frozenset({
+    "title", "domain", "aliases", "summary", "valid_for", "relations",
+    "origin_topics", "absorbed_uids",
+})
+# k save 载荷键白名单（身份/CAS/恢复/变更四类 + 作者上下文）
+_KNOWLEDGE_SAVE_KEYS = frozenset({
+    "k_slug", "k_uid", "base_rev_oid", "base_sha", "recover_uid", "amend",
+    "title", "domain", "aliases", "summary", "valid_for", "relations",
+    "origin_topics", "absorbed_uids", "sections", "mutations", "actor", "model",
+})
+_K_MUTATION_KEYS = frozenset({
+    "upsert_section", "delete_section", "reorder_sections", "patch_meta",
+})
+# patch_meta 仅允许可读字段；身份与代数键由引擎计算，禁止载荷篡改。
+_K_PATCH_META_KEYS = frozenset({
+    "title", "domain", "aliases", "summary", "valid_for", "relations",
+    "origin_topics", "absorbed_uids",
+})
+_KNOWLEDGE_UID_RE = re.compile(r"^[0-9a-f]{32}$")
+_KNOWLEDGE_OID_RE = re.compile(r"^v1:[0-9a-f]{64}$")
+
+
+def _parse_knowledge_sections_payload(value, label: str) -> list:
+    """校验并规范化 `sections` / `upsert_section` 的章节对象列表。"""
+    if not isinstance(value, list):
+        raise InvalidInput(f"{label} 必须是数组")
+    sections = []
+    seen: set = set()
+    for index, raw in enumerate(value):
+        if not isinstance(raw, dict):
+            raise InvalidInput(f"{label}[{index}] 必须是对象")
+        unknown = sorted(set(raw) - _K_SECTION_KEYS)
+        if unknown:
+            raise InvalidInput(f"{label}[{index}] 未知字段: {', '.join(unknown)}")
+        sec_id = str(raw.get("sec_id", "")).strip()
+        if not sec_id:
+            raise InvalidInput(f"{label}[{index}] 缺少 sec_id")
+        if sec_id in seen:
+            raise InvalidInput(f"{label} 章节 sec_id 重复: {sec_id}")
+        seen.add(sec_id)
+        examples = raw.get("examples", []) or []
+        if not isinstance(examples, list):
+            raise InvalidInput(f"{label}[{index}] examples 必须是数组")
+        for exam_index, example in enumerate(examples):
+            if not isinstance(example, dict):
+                raise InvalidInput(
+                    f"{label}[{index}].examples[{exam_index}] 必须是对象"
+                )
+            unknown = sorted(set(example) - _K_EXAMPLE_KEYS)
+            if unknown:
+                raise InvalidInput(
+                    f"{label}[{index}].examples[{exam_index}] 未知字段: "
+                    f"{', '.join(unknown)}"
+                )
+        sections.append(
+            {
+                "sec_id": sec_id,
+                "title": raw.get("title", ""),
+                "role": raw.get("role", ""),
+                "insight": raw.get("insight", ""),
+                "body": raw.get("body", ""),
+                "examples": examples,
+            }
+        )
+    return sections
+
+
+def _validate_knowledge_relations(value) -> None:
+    if not isinstance(value, list):
+        raise InvalidInput("knowledge relations 必须是数组")
+    for index, relation in enumerate(value):
+        if not isinstance(relation, dict):
+            raise InvalidInput(f"knowledge relations[{index}] 必须是对象")
+        unknown = sorted(set(relation) - _K_RELATION_KEYS)
+        if unknown:
+            raise InvalidInput(
+                f"knowledge relations[{index}] 未知字段: {', '.join(unknown)}"
+            )
+        if not str(relation.get("type", "")):
+            raise InvalidInput(f"knowledge relations[{index}] 缺少 type")
+        if _KNOWLEDGE_UID_RE.fullmatch(str(relation.get("target_uid", ""))) is None:
+            raise InvalidInput(
+                f"knowledge relations[{index}] target_uid 必须是 32-hex"
+            )
+
+
+def _validate_knowledge_origins(value) -> None:
+    if not isinstance(value, list):
+        raise InvalidInput("knowledge origin_topics 必须是数组")
+    for index, origin in enumerate(value):
+        if not isinstance(origin, dict):
+            raise InvalidInput(f"knowledge origin_topics[{index}] 必须是对象")
+        unknown = sorted(set(origin) - _K_ORIGIN_KEYS)
+        if unknown:
+            raise InvalidInput(
+                f"knowledge origin_topics[{index}] 未知字段: {', '.join(unknown)}"
+            )
+        if _TOPIC_ID_RE.fullmatch(str(origin.get("topic_id", ""))) is None:
+            raise InvalidInput(
+                f"knowledge origin_topics[{index}] topic_id 非法"
+            )
+        if _KNOWLEDGE_UID_RE.fullmatch(str(origin.get("topic_uid", ""))) is None:
+            raise InvalidInput(
+                f"knowledge origin_topics[{index}] topic_uid 必须是 32-hex"
+            )
+
+
+def _validate_knowledge_mutations(value) -> None:
+    """`mutations` 四 op 白名单与 patch_meta 计算键守卫（写前内存校验）。"""
+    if not isinstance(value, dict):
+        raise InvalidInput("knowledge mutations 必须是对象")
+    unknown = sorted(set(value) - _K_MUTATION_KEYS)
+    if unknown:
+        raise InvalidInput(f"未知 knowledge mutation: {unknown[0]}")
+    if value.get("upsert_section") is not None:
+        upserts = value["upsert_section"]
+        _parse_knowledge_sections_payload(
+            upserts if isinstance(upserts, list) else [upserts],
+            "upsert_section",
+        )
+    if value.get("delete_section") is not None:
+        delete_value = value["delete_section"]
+        values = delete_value if isinstance(delete_value, list) else [delete_value]
+        for sec_id in values:
+            if not str(sec_id):
+                raise InvalidInput("delete_section 的 sec_id 不能为空")
+    if value.get("reorder_sections") is not None:
+        reorder = value["reorder_sections"]
+        if not isinstance(reorder, list):
+            raise InvalidInput("reorder_sections 必须是数组")
+        if any(not str(sec_id) for sec_id in reorder):
+            raise InvalidInput("reorder_sections 的 sec_id 不能为空")
+    patch = value.get("patch_meta")
+    if patch is not None:
+        if not isinstance(patch, dict):
+            raise InvalidInput("patch_meta 必须是对象")
+        forbidden = sorted(set(patch) - _K_PATCH_META_KEYS)
+        if forbidden:
+            raise InvalidInput(f"patch_meta 不允许的键: {forbidden[0]}")
+        if "relations" in patch:
+            _validate_knowledge_relations(patch["relations"])
+        if "origin_topics" in patch:
+            _validate_knowledge_origins(patch["origin_topics"])
+        aliases = patch.get("aliases")
+        if aliases is not None and (
+            not isinstance(aliases, list)
+            or any(not isinstance(alias, str) for alias in aliases)
+        ):
+            raise InvalidInput("patch_meta.aliases 必须是字符串数组")
+
+
+def _validate_knowledge_payload(payload: dict) -> dict:
+    """k save 载荷键白名单 + 类型/互斥 + 计算键守卫（构造 KnowledgeDoc 前置）。"""
+    if not isinstance(payload, dict):
+        raise InvalidInput("knowledge 载荷必须是 JSON 对象")
+    unknown = sorted(set(payload) - _KNOWLEDGE_SAVE_KEYS)
+    if unknown:
+        raise InvalidInput(f"知识载荷未知字段: {', '.join(unknown)}")
+    base_rev_oid = payload.get("base_rev_oid")
+    if base_rev_oid not in (None, ""):
+        if not isinstance(base_rev_oid, str) or _KNOWLEDGE_OID_RE.fullmatch(
+            base_rev_oid
+        ) is None:
+            raise InvalidInput(f"base_rev_oid 非法: {base_rev_oid!r}")
+    base_sha = payload.get("base_sha")
+    if base_sha not in (None, "") and (
+        not isinstance(base_sha, str) or len(base_sha) < 12
+    ):
+        raise InvalidInput("base_sha 必须是 ≥12 位十六进制前缀或完整 64-hex")
+    recover_uid = payload.get("recover_uid")
+    if recover_uid is not None:
+        if not isinstance(recover_uid, str) or _KNOWLEDGE_UID_RE.fullmatch(
+            recover_uid
+        ) is None:
+            raise InvalidInput("recover_uid 必须是 32-hex")
+        if base_rev_oid not in (None, ""):
+            raise InvalidInput("recover_uid 与 base_rev_oid 不能同时提供")
+    if payload.get("amend") is not None and not isinstance(payload["amend"], bool):
+        raise InvalidInput("amend 必须是布尔值")
+    k_uid = payload.get("k_uid")
+    if k_uid is not None and (
+        not isinstance(k_uid, str) or _KNOWLEDGE_UID_RE.fullmatch(k_uid) is None
+    ):
+        raise InvalidInput("k_uid 必须是 32-hex")
+    k_slug = payload.get("k_slug")
+    if k_slug is not None and (
+        not isinstance(k_slug, str)
+        or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", k_slug) is None
+    ):
+        raise InvalidInput(f"k_slug 非法: {k_slug!r}")
+    aliases = payload.get("aliases")
+    if aliases is not None and (
+        not isinstance(aliases, list)
+        or any(not isinstance(alias, str) for alias in aliases)
+    ):
+        raise InvalidInput("aliases 必须是字符串数组")
+    if payload.get("relations") is not None:
+        _validate_knowledge_relations(payload["relations"])
+    if payload.get("origin_topics") is not None:
+        _validate_knowledge_origins(payload["origin_topics"])
+    if payload.get("sections") is not None:
+        _parse_knowledge_sections_payload(payload["sections"], "sections")
+    if payload.get("mutations") is not None:
+        _validate_knowledge_mutations(payload["mutations"])
+    return payload
+
+
+def _clone_sections(sections) -> list:
+    """章节深拷贝（承载纯内存计划；不依赖 copy 模块）。"""
+    return [
+        KnowledgeSection(
+            sec_id=str(section.sec_id),
+            title=str(section.title),
+            role=str(section.role),
+            insight=str(section.insight),
+            body=str(section.body),
+            examples=[dict(example) for example in section.examples],
+        )
+        for section in sections
+    ]
+
+
+def _section_fingerprint(section) -> tuple:
+    return (
+        str(section.sec_id),
+        str(section.title),
+        str(section.role),
+        str(section.insight),
+        str(section.body),
+        tuple(
+            (
+                str(example.get("title", "")),
+                str(example.get("scenario", "")),
+                str(example.get("takeaway", "")),
+            )
+            for example in section.examples
+        ),
+    )
+
+
+def _knowledge_doc_fingerprint(doc) -> tuple:
+    return tuple(_section_fingerprint(section) for section in doc.sections)
+
+
+def _knowledge_stale_payload(slug, row, base_rev_oid, base_sha) -> dict:
+    return {
+        "status": "STALE_BASE",
+        "scope": "knowledge",
+        "k_slug": slug,
+        "current_rev_oid": str(row["head_rev_oid"]) if row is not None else None,
+        "current_sha": str(row["md_sha256"]) if row is not None else None,
+        "base_rev_oid": base_rev_oid or None,
+        "base_sha": base_sha or None,
+    }
+
+
+def _load_knowledge_md(store, row) -> KnowledgeDoc:
+    """读取并自校验当前知识 md（写前基态；缺失/失配 → InvalidInput）。"""
+    md_path = store.knowledge_dir / f"{row['k_slug']}.md"
+    try:
+        doc = parse_knowledge_md(md_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise InvalidInput(
+            f"知识 md 不可读或损坏（请先运行 doctor）: {row['k_slug']}: {exc}"
+        )
+    if (
+        str(doc.k_uid) != str(row["k_uid"])
+        or str(doc.head_rev_oid) != str(row["head_rev_oid"])
+        or compute_krev_oid(doc) != str(row["head_rev_oid"])
+    ):
+        raise InvalidInput(f"知识 md 与索引失步（请先运行 doctor）: {row['k_slug']}")
+    return doc
+
+
+def _apply_knowledge_doc_fields(doc, payload: dict) -> None:
+    for key in _K_DOC_KEYS:
+        if key in payload and payload[key] is not None:
+            setattr(doc, key, payload[key])
+
+
+def _build_knowledge_doc(
+    payload: dict, old_doc, *, rev_seq: int, parent_oids, ancestor_oids,
+    absorb_default=None, actor: str, model: str,
+) -> KnowledgeDoc:
+    """纯内存构造 KnowledgeDoc（新文档 / 修订 / amend / recover 共用）。"""
+    if old_doc is not None:
+        doc = KnowledgeDoc(
+            schema_version=SUPPORTED_SCHEMA_VERSION,
+            k_uid=str(old_doc.k_uid),
+            k_slug=str(old_doc.k_slug),
+            rev_seq=int(rev_seq),
+            title=str(old_doc.title),
+            domain=str(old_doc.domain),
+            aliases=list(old_doc.aliases),
+            summary=str(old_doc.summary),
+            valid_for=str(old_doc.valid_for),
+            parent_oids=[str(oid) for oid in parent_oids],
+            ancestor_oids=[str(oid) for oid in ancestor_oids],
+            absorbed_uids=list(old_doc.absorbed_uids),
+            sec_last_rev=dict(old_doc.sec_last_rev),
+            updated_at=_utc_now(),
+            last_actor=actor,
+            last_model=model,
+            relations=list(old_doc.relations),
+            origin_topics=list(old_doc.origin_topics),
+            sections=_clone_sections(old_doc.sections),
+            frontmatter_extra=dict(old_doc.frontmatter_extra),
+        )
+    else:
+        doc = KnowledgeDoc(
+            schema_version=SUPPORTED_SCHEMA_VERSION,
+            k_uid=str(payload.get("k_uid", "")),
+            k_slug=str(payload.get("k_slug", "")),
+            rev_seq=int(rev_seq),
+            title="",
+            domain="",
+            aliases=[],
+            summary="",
+            valid_for="",
+            parent_oids=[str(oid) for oid in parent_oids],
+            ancestor_oids=[str(oid) for oid in ancestor_oids],
+            absorbed_uids=[],
+            sec_last_rev={},
+            updated_at=_utc_now(),
+            last_actor=actor,
+            last_model=model,
+            relations=[],
+            origin_topics=[],
+            sections=[],
+        )
+    _apply_knowledge_doc_fields(doc, payload)
+    if absorb_default is not None and "absorbed_uids" not in payload:
+        doc.absorbed_uids = list(absorb_default)
+    if payload.get("sections") is not None:
+        doc.sections = [
+            KnowledgeSection(
+                sec_id=item["sec_id"],
+                title=str(item["title"]),
+                role=str(item["role"]),
+                insight=str(item["insight"]),
+                body=str(item["body"]),
+                examples=[dict(example) for example in item["examples"]],
+            )
+            for item in _parse_knowledge_sections_payload(
+                payload["sections"], "sections"
+            )
+        ]
+    if payload.get("mutations") is not None:
+        apply_krev_mutations(doc, payload["mutations"])
+    return doc
+
+
+def _finalize_knowledge_doc(doc, old_doc, *, rev_seq: int) -> tuple:
+    """限长/粒度校验 → 17 键 oid → 章节 rev → 归一化 md 与 krev 分片。"""
+    seen: set = set()
+    for section in doc.sections:
+        if section.sec_id in seen:
+            raise InvalidInput(f"knowledge 章节 sec_id 重复: {section.sec_id}")
+        seen.add(section.sec_id)
+    doc.rev_seq = int(rev_seq)
+    validate_knowledge_doc(doc)
+    new_oid = compute_krev_oid(doc)
+    doc.head_rev_oid = new_oid
+    old_by_id = (
+        {section.sec_id: section for section in old_doc.sections}
+        if old_doc is not None else {}
+    )
+    old_revs = old_doc.sec_last_rev if old_doc is not None else {}
+    section_revs: dict = {}
+    for section in doc.sections:
+        unchanged = (
+            old_doc is not None
+            and section.sec_id in old_by_id
+            and _section_fingerprint(old_by_id[section.sec_id])
+            == _section_fingerprint(section)
+        )
+        if unchanged and section.sec_id in old_revs:
+            entry = old_revs[section.sec_id]
+            section_revs[section.sec_id] = {
+                "rev_oid": str(entry.get("rev_oid", "")),
+                "rev_seq": int(entry.get("rev_seq", 0)),
+            }
+        else:
+            section_revs[section.sec_id] = {
+                "rev_oid": new_oid,
+                "rev_seq": int(rev_seq),
+            }
+    doc.sec_last_rev = section_revs
+    normalized = parse_knowledge_md(render_knowledge_md(doc))
+    if str(normalized.head_rev_oid) != new_oid:
+        raise InvalidInput("knowledge 17 键回合恒等校验失败")
+    md_text = render_knowledge_md(normalized)
+    krev_header = {
+        "v": SUPPORTED_SCHEMA_VERSION,
+        "k_uid": normalized.k_uid,
+        "k_slug": normalized.k_slug,
+        "rev_seq": normalized.rev_seq,
+        "head_rev_oid": normalized.head_rev_oid,
+        "base_rev_oid": (
+            old_doc.head_rev_oid if old_doc is not None else ""
+        ),
+        "title": normalized.title,
+        "domain": normalized.domain,
+        "aliases": list(normalized.aliases),
+        "summary": normalized.summary,
+        "valid_for": normalized.valid_for,
+        "parent_oids": list(normalized.parent_oids),
+        "ancestor_oids": list(normalized.ancestor_oids),
+        "absorbed_uids": list(normalized.absorbed_uids),
+        "sec_last_rev": dict(normalized.sec_last_rev),
+        "updated_at": normalized.updated_at,
+        "last_actor": normalized.last_actor,
+        "last_model": normalized.last_model,
+        "relations": list(normalized.relations),
+        "origin_topics": list(normalized.origin_topics),
+    }
+    krev_text = render_krev_md(
+        KRevDelta(header=krev_header, sections=_clone_sections(normalized.sections))
+    )
+    return normalized, md_text, krev_text, new_oid
+
+
+def _validate_corrupt_lineage(doc, path) -> None:
+    """无墓碑 `.corrupt` 恢复前的血统校验（rev_seq/OID/ancestor 上限/节级修订）。
+
+    隔离稿可能被外部篡改；可解析不等于血统合法。非法时明确 INVALID_INPUT，
+    绝不把非法代数或畸形 OID 写入恢复后的文档。
+    """
+    if int(doc.rev_seq) < 1:
+        raise InvalidInput(
+            f"隔离稿 {path.name} 的 rev_seq 非法: {doc.rev_seq}（必须 >= 1）"
+        )
+    if _KNOWLEDGE_OID_RE.fullmatch(str(doc.head_rev_oid)) is None:
+        raise InvalidInput(
+            f"隔离稿 {path.name} 的 head_rev_oid 非法: {doc.head_rev_oid!r}"
+        )
+    for field in ("parent_oids", "ancestor_oids"):
+        for index, oid in enumerate(getattr(doc, field)):
+            if _KNOWLEDGE_OID_RE.fullmatch(str(oid)) is None:
+                raise InvalidInput(
+                    f"隔离稿 {path.name} 的 {field}[{index}] OID 非法: {oid!r}"
+                )
+    if len(doc.ancestor_oids) > 16:
+        raise InvalidInput(
+            f"隔离稿 {path.name} 的 ancestor_oids 超过 16 条上限: "
+            f"{len(doc.ancestor_oids)}"
+        )
+    for sec_id, entry in doc.sec_last_rev.items():
+        if not isinstance(entry, dict):
+            raise InvalidInput(
+                f"隔离稿 {path.name} 的 sec_last_rev[{sec_id}] 必须是对象"
+            )
+        if _KNOWLEDGE_OID_RE.fullmatch(str(entry.get("rev_oid", ""))) is None:
+            raise InvalidInput(
+                f"隔离稿 {path.name} 的 sec_last_rev[{sec_id}].rev_oid 非法"
+            )
+        if type(entry.get("rev_seq")) is not int or int(entry["rev_seq"]) < 1:
+            raise InvalidInput(
+                f"隔离稿 {path.name} 的 sec_last_rev[{sec_id}].rev_seq 非法"
+            )
+
+
+def _prepare_knowledge_entry(store, conn, payload: dict, *, amend_default: bool,
+                             force_merge: bool, actor: str, model: str) -> dict:
+    """单条 knowledge mutation 的纯内存预校验与计划（失败 0 写盘）。"""
+    _validate_knowledge_payload(payload)
+    old_doc = None
+    old_row = None
+    old_md_text = None
+    md_path = None
+    krev_path = None
+    remove_tombstone_uid = None
+    corrupt_paths: list = []
+    recover_corrupt_path = None
+    recover_corrupt_text = None
+    recover_uid = payload.get("recover_uid")
+
+    if recover_uid is not None:
+        ledger, is_corrupt = read_tombstones_ledger(store)
+        if is_corrupt:
+            raise InvalidInput(
+                "墓碑台账损坏（失败关闭）：请修复或删除 tombstones/index.json"
+            )
+        tombstone = ledger.get(str(recover_uid))
+        if isinstance(tombstone, dict):
+            if payload.get("k_uid") not in (None, "", str(recover_uid)):
+                raise InvalidInput("recover_uid 与载荷 k_uid 不一致")
+            tombstone_slug = str(tombstone.get("slug") or "")
+            k_slug = str(payload.get("k_slug") or tombstone_slug) or ""
+            if tombstone_slug and k_slug != tombstone_slug:
+                raise InvalidInput("recover_uid 恢复不得更换 k_slug")
+            if not k_slug:
+                raise InvalidInput("recover_uid 需要 k_slug（墓碑未记录 slug）")
+            if (
+                _KNOWLEDGE_UID_RE.fullmatch(str(recover_uid)) is None
+                or _TOPIC_ID_RE.fullmatch(k_slug) is None
+            ):
+                raise InvalidInput("recover_uid/k_slug 非法")
+            if conn.execute(
+                "SELECT 1 FROM knowledge_docs WHERE k_uid=? OR k_slug=?",
+                (str(recover_uid), k_slug),
+            ).fetchone() is not None:
+                raise InvalidInput(f"知识已存活，不能以 recover_uid 复活: {k_slug}")
+            rev_seq = int(tombstone.get("max_rev_seq", 0) or 0) + 1
+            last_rev_oid = str(tombstone.get("last_rev_oid", "") or "")
+            payload = dict(payload)
+            payload.setdefault("k_uid", str(recover_uid))
+            payload.setdefault("k_slug", k_slug)
+            absorb_value = tombstone.get("absorbed_uids")
+            absorb_default = (
+                [str(uid) for uid in absorb_value]
+                if isinstance(absorb_value, list) else []
+            )
+            doc = _build_knowledge_doc(
+                payload, None, rev_seq=rev_seq,
+                parent_oids=[last_rev_oid] if last_rev_oid else [],
+                ancestor_oids=[last_rev_oid] if last_rev_oid else [],
+                absorb_default=absorb_default,
+                actor=actor, model=model,
+            )
+            remove_tombstone_uid = str(recover_uid)
+            corrupt_paths = [
+                path
+                for path in store.knowledge_dir.glob(
+                    f"{k_slug}-{str(recover_uid)[:8]}*.md.corrupt"
+                )
+            ]
+        else:
+            # 无墓碑的真实 `.corrupt` 隔离稿恢复（M3 步骤② 自校验失败的产物）。
+            if payload.get("k_uid") not in (None, "", str(recover_uid)):
+                raise InvalidInput("recover_uid 与载荷 k_uid 不一致")
+            if payload.get("base_rev_oid") not in (None, ""):
+                raise InvalidInput("recover_uid 与 base_rev_oid 不能同时提供")
+            slug_hint = str(payload.get("k_slug") or "")
+            pattern = (
+                f"{slug_hint}-{str(recover_uid)[:8]}*.md.corrupt"
+                if slug_hint else f"*-{str(recover_uid)[:8]}*.md.corrupt"
+            )
+            candidates = sorted(store.knowledge_dir.glob(pattern))
+            if not candidates:
+                raise InvalidInput(
+                    f"recover_uid 无墓碑且未找到 .corrupt 隔离稿: {recover_uid}"
+                )
+            for candidate in candidates:
+                try:
+                    text = candidate.read_text(
+                        encoding="utf-8", errors="surrogateescape"
+                    )
+                    corrupt_doc = parse_knowledge_md(text)
+                except (OSError, UnicodeDecodeError, ValueError, TypeError):
+                    continue
+                if str(corrupt_doc.k_uid) != str(recover_uid):
+                    continue
+                if slug_hint and str(corrupt_doc.k_slug) != slug_hint:
+                    continue
+                if not corrupt_doc.sections:
+                    continue
+                _validate_corrupt_lineage(corrupt_doc, candidate)
+                recover_corrupt_path = candidate
+                recover_corrupt_text = text
+                old_doc = corrupt_doc
+                k_slug = str(corrupt_doc.k_slug)
+                if conn.execute(
+                    "SELECT 1 FROM knowledge_docs WHERE k_uid=? OR k_slug=?",
+                    (str(recover_uid), k_slug),
+                ).fetchone() is not None:
+                    raise InvalidInput(
+                        f"知识已存活，不能以 recover_uid 复活: {k_slug}"
+                    )
+                parent_oids = list(corrupt_doc.parent_oids) or (
+                    [str(corrupt_doc.head_rev_oid)]
+                    if str(corrupt_doc.head_rev_oid) else []
+                )
+                ancestor_oids = list(corrupt_doc.ancestor_oids) or list(
+                    parent_oids
+                )
+                payload = dict(payload)
+                payload.setdefault("k_uid", str(recover_uid))
+                payload.setdefault("k_slug", k_slug)
+                doc = _build_knowledge_doc(
+                    payload, corrupt_doc,
+                    rev_seq=int(corrupt_doc.rev_seq),
+                    parent_oids=parent_oids, ancestor_oids=ancestor_oids,
+                    actor=actor, model=model,
+                )
+                break
+            if recover_corrupt_path is None:
+                raise InvalidInput(
+                    "recover_uid 无墓碑且 .corrupt 隔离稿不可解析/身份不匹配: "
+                    f"{recover_uid}"
+                )
+    else:
+        base_rev_oid = payload.get("base_rev_oid")
+        base_sha = str(payload.get("base_sha") or "")
+        if base_rev_oid in (None, ""):
+            k_slug = str(payload.get("k_slug", ""))
+            k_uid = str(payload.get("k_uid", ""))
+            if not k_slug:
+                raise InvalidInput("新建知识必须提供 k_slug")
+            if not k_uid:
+                k_uid = uuid.uuid4().hex
+                payload = dict(payload)
+                payload["k_uid"] = k_uid
+            if _KNOWLEDGE_UID_RE.fullmatch(k_uid) is None:
+                raise InvalidInput("k_uid 必须是 32-hex")
+            if conn.execute(
+                "SELECT 1 FROM knowledge_docs WHERE k_uid=? OR k_slug=?",
+                (k_uid, k_slug),
+            ).fetchone() is not None:
+                raise InvalidInput(f"知识 k_slug/k_uid 已存在: {k_slug}")
+            doc = _build_knowledge_doc(
+                payload, None, rev_seq=1, parent_oids=[], ancestor_oids=[],
+                actor=actor, model=model,
+            )
+        else:
+            row = conn.execute(
+                "SELECT * FROM knowledge_docs WHERE head_rev_oid=?",
+                (str(base_rev_oid),),
+            ).fetchone()
+            if row is None:
+                k_uid = str(payload.get("k_uid", ""))
+                if k_uid:
+                    row = conn.execute(
+                        "SELECT * FROM knowledge_docs WHERE k_uid=?", (k_uid,)
+                    ).fetchone()
+                if row is None:
+                    raise StaleBase(
+                        _knowledge_stale_payload(
+                            payload.get("k_slug", ""), None, str(base_rev_oid),
+                            base_sha,
+                        )
+                    )
+            cas_ok = (
+                str(row["head_rev_oid"]) == str(base_rev_oid)
+                and _cas_prefix(base_sha, str(row["md_sha256"]))
+            )
+            if not cas_ok and not force_merge:
+                raise StaleBase(
+                    _knowledge_stale_payload(
+                        row["k_slug"], row, str(base_rev_oid), base_sha
+                    )
+                )
+            k_slug = str(payload.get("k_slug") or row["k_slug"])
+            k_uid = str(payload.get("k_uid") or row["k_uid"])
+            if k_slug != str(row["k_slug"]) or k_uid != str(row["k_uid"]):
+                raise InvalidInput("修订不得改变 k_slug/k_uid 身份")
+            old_doc = _load_knowledge_md(store, row)
+            old_row = row
+            old_md_text = (store.knowledge_dir / f"{k_slug}.md").read_text(
+                encoding="utf-8"
+            )
+            amend = bool(payload.get("amend", amend_default))
+            if amend:
+                rev_seq = int(old_doc.rev_seq)
+                parent_oids = list(old_doc.parent_oids)
+                ancestor_oids = list(old_doc.ancestor_oids)
+            else:
+                rev_seq = int(old_doc.rev_seq) + 1
+                parent_oids = [str(old_doc.head_rev_oid)]
+                ancestor_oids = (
+                    [str(oid) for oid in old_doc.ancestor_oids]
+                    + [str(old_doc.head_rev_oid)]
+                )[-16:]
+            doc = _build_knowledge_doc(
+                payload, old_doc, rev_seq=rev_seq,
+                parent_oids=parent_oids, ancestor_oids=ancestor_oids,
+                actor=actor, model=model,
+            )
+            md_path = store.knowledge_dir / f"{k_slug}.md"
+
+    doc.k_uid = str(payload.get("k_uid") or doc.k_uid)
+    doc.k_slug = str(payload.get("k_slug") or doc.k_slug)
+    normalized, md_text, krev_text, new_oid = _finalize_knowledge_doc(
+        doc, old_doc, rev_seq=int(doc.rev_seq)
+    )
+    slug = str(normalized.k_slug)
+    md_path = md_path or (store.knowledge_dir / f"{slug}.md")
+    krev_path = store.k_revs_dir / krev_file_name(new_oid)
+    # rev_seq 代数规则（首建 1 / 修订 parent+1 / amend 不变 / recover max+1 /
+    # `.corrupt` 隔离稿恢复沿用隔离稿内最后合法修订的 rev_seq）
+    if recover_corrupt_path is not None:
+        if int(normalized.rev_seq) != int(old_doc.rev_seq):
+            raise InvalidInput("knowledge .corrupt 恢复的 rev_seq 代数校验失败")
+    elif old_doc is None:
+        if remove_tombstone_uid is None and int(normalized.rev_seq) != 1:
+            raise InvalidInput("新建知识 rev_seq 必须为 1")
+        if remove_tombstone_uid is not None and int(normalized.rev_seq) < 2:
+            raise InvalidInput("recover_uid 的 rev_seq 必须大于墓碑 max_rev_seq")
+    else:
+        amend = bool(payload.get("amend", amend_default))
+        expected = int(old_doc.rev_seq) if amend else int(old_doc.rev_seq) + 1
+        if int(normalized.rev_seq) != expected:
+            raise InvalidInput("knowledge rev_seq 代数校验失败")
+    return {
+        "k_uid": str(normalized.k_uid),
+        "k_slug": slug,
+        "old_doc": old_doc,
+        "old_row": old_row,
+        "old_md_text": old_md_text,
+        "old_md_path": str(md_path) if old_md_text is not None else None,
+        "md_path": md_path,
+        "krev_path": krev_path,
+        "new_doc": normalized,
+        "md_text": md_text,
+        "md_sha": sha256_text(md_text),
+        "krev_text": krev_text,
+        "krev_sha": sha256_text(krev_text),
+        "new_rev_oid": new_oid,
+        "old_rev_oid": (
+            str(old_doc.head_rev_oid) if old_doc is not None else ""
+        ),
+        "rev_seq": int(normalized.rev_seq),
+        "remove_tombstone_uid": remove_tombstone_uid,
+        "corrupt_paths": corrupt_paths,
+        "recover_corrupt_path": recover_corrupt_path,
+        "recover_corrupt_text": recover_corrupt_text,
+        "created": old_doc is None,
+    }
+
+
+def _prepare_knowledge_plan(store, conn, entries, *, amend_default: bool,
+                            force_merge: bool, actor: str, model: str) -> list:
+    """多条 knowledge mutation 计划；同批 k_uid/k_slug 不得重复。"""
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise InvalidInput("knowledge_mutations 必须是数组")
+    plan: list = []
+    seen_uid: set = set()
+    seen_slug: set = set()
+    for entry in entries:
+        item = _prepare_knowledge_entry(
+            store, conn, entry, amend_default=amend_default,
+            force_merge=force_merge, actor=actor, model=model,
+        )
+        if item["k_uid"] in seen_uid or item["k_slug"] in seen_slug:
+            raise InvalidInput(f"同批知识变更重复: {item['k_slug']}")
+        seen_uid.add(item["k_uid"])
+        seen_slug.add(item["k_slug"])
+        plan.append(item)
+    return plan
+
+
+def _write_knowledge_plan(store, conn, plan) -> dict:
+    """有序原子写 krev → knowledge md → 墓碑清理；DB upsert 由调用方事务提交。"""
+    fragment = {
+        "pre_files": {},
+        "post_hashes": {},
+        "created": [],
+        "k_entries": [],
+        "new_krev_oid": "",
+        "new_krev_oids": [],
+        "tombstone_oids": [],
+        "deferred": [],
+        "knowledge": [],
+    }
+    if not plan:
+        return fragment
+    store.ensure_gitignore()
+    recover_uids = []
+    for item in plan:
+        item["md_path"].parent.mkdir(parents=True, exist_ok=True)
+        item["krev_path"].parent.mkdir(parents=True, exist_ok=True)
+        if item["old_md_text"] is not None:
+            fragment["pre_files"][str(item["md_path"])] = item["old_md_text"]
+        else:
+            fragment["created"].append(str(item["md_path"]))
+        if item.get("recover_corrupt_path") is not None:
+            # 隔离稿原文进 undo 快照；提交成功后才物理删除，undo 可原样恢复。
+            fragment["pre_files"][str(item["recover_corrupt_path"])] = (
+                item["recover_corrupt_text"]
+            )
+            fragment["deferred"].append(item["recover_corrupt_path"])
+        if not item["krev_path"].is_file():
+            fragment["created"].append(str(item["krev_path"]))
+        atomic_write_text(item["krev_path"], item["krev_text"])
+        atomic_write_text(item["md_path"], item["md_text"])
+        stat = item["md_path"].stat()
+        upsert_knowledge_doc(
+            conn, item["new_doc"], item["md_sha"], stat.st_mtime_ns, stat.st_size
+        )
+        fragment["post_hashes"][str(item["md_path"])] = item["md_sha"]
+        fragment["post_hashes"][str(item["krev_path"])] = item["krev_sha"]
+        fragment["k_entries"].append(
+            {
+                "k_slug": item["k_slug"],
+                "k_uid": item["k_uid"],
+                "old_rev_oid": item["old_rev_oid"],
+                "new_rev_oid": item["new_rev_oid"],
+                "expected_md_sha": item["md_sha"],
+            }
+        )
+        fragment["new_krev_oids"].append(item["new_rev_oid"])
+        fragment["knowledge"].append(
+            {
+                "k_uid": item["k_uid"],
+                "k_slug": item["k_slug"],
+                "rev_oid": item["new_rev_oid"],
+                "rev_seq": item["rev_seq"],
+            }
+        )
+        if item["remove_tombstone_uid"]:
+            recover_uids.append(item["remove_tombstone_uid"])
+        fragment["deferred"].extend(item["corrupt_paths"])
+    if fragment["new_krev_oids"]:
+        fragment["new_krev_oid"] = fragment["new_krev_oids"][0]
+    if recover_uids:
+        ledger, is_corrupt = read_tombstones_ledger(store)
+        if is_corrupt:
+            raise InvalidInput(
+                "墓碑台账损坏（失败关闭）：请修复或删除 tombstones/index.json"
+            )
+        if store.tombstones_path.is_file():
+            fragment["pre_files"][str(store.tombstones_path)] = (
+                store.tombstones_path.read_text(encoding="utf-8")
+            )
+        else:
+            fragment["created"].append(str(store.tombstones_path))
+        for uid in recover_uids:
+            ledger.pop(str(uid), None)
+            conn.execute("DELETE FROM knowledge_tombstones WHERE uid=?", (str(uid),))
+        store.tombstones_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            store.tombstones_path,
+            json.dumps(
+                {"v": 1, "tombstones": ledger},
+                ensure_ascii=False, sort_keys=True, indent=2,
+            ) + "\n",
+        )
+        fragment["post_hashes"][str(store.tombstones_path)] = sha256_text(
+            store.tombstones_path.read_text(encoding="utf-8")
+        )
+    return fragment
+
+
+def _merge_knowledge_undo(undo_payload: dict, fragment: dict) -> None:
+    if not fragment or not fragment.get("k_entries"):
+        return
+    undo_payload.setdefault("pre_files", {}).update(fragment["pre_files"])
+    undo_payload.setdefault("post_hashes", {}).update(fragment["post_hashes"])
+    undo_payload.setdefault("created", []).extend(fragment["created"])
+    undo_payload["k_entries"] = fragment["k_entries"]
+    undo_payload["new_krev_oid"] = fragment["new_krev_oid"]
+    undo_payload["new_krev_oids"] = fragment["new_krev_oids"]
+    if fragment["tombstone_oids"]:
+        undo_payload["tombstone_oids"] = fragment["tombstone_oids"]
+
+
+def _knowledge_head_oid(conn, k_uid: str):
+    row = conn.execute(
+        "SELECT head_rev_oid FROM knowledge_docs WHERE k_uid=?", (str(k_uid),)
+    ).fetchone()
+    return str(row["head_rev_oid"]) if row is not None else None
+
+
+def _knowledge_is_deleted(conn, k_uid: str) -> bool:
+    row = conn.execute(
+        "SELECT merged_into_uid FROM knowledge_tombstones WHERE uid=?",
+        (str(k_uid),),
+    ).fetchone()
+    return row is not None and not str(row["merged_into_uid"] or "")
+
+
+def _normalize_ref_list(value, label: str) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise InvalidInput(f"{label} 必须是数组")
+    refs = []
+    for index, ref in enumerate(value):
+        if not isinstance(ref, dict):
+            raise InvalidInput(f"{label}[{index}] 必须是对象")
+        unknown = sorted(set(ref) - {"k_uid", "k_slug", "rev_oid", "note"})
+        if unknown:
+            raise InvalidInput(f"{label}[{index}] 未知字段: {', '.join(unknown)}")
+        k_uid = str(ref.get("k_uid", ""))
+        k_slug = str(ref.get("k_slug", ""))
+        if _KNOWLEDGE_UID_RE.fullmatch(k_uid) is None:
+            raise InvalidInput(f"{label}[{index}] k_uid 必须是 32-hex")
+        if _TOPIC_ID_RE.fullmatch(k_slug) is None:
+            raise InvalidInput(f"{label}[{index}] k_slug 非法")
+        rev_oid = ref.get("rev_oid")
+        if rev_oid is not None and not isinstance(rev_oid, str):
+            raise InvalidInput(f"{label}[{index}] rev_oid 必须是字符串")
+        refs.append(
+            {
+                "k_uid": k_uid,
+                "k_slug": k_slug,
+                "rev_oid": str(rev_oid or ""),
+                "note": str(ref.get("note", "") or ""),
+            }
+        )
+    return refs
+
+
+def _knowledge_refs_from_db(conn, topic_id: str) -> list:
+    """head 分片缺失时的绑定继承快照（DB 派生行是冷重建可恢复的持久化基态）。"""
+    rows = conn.execute(
+        "SELECT k_uid, k_slug, bound_rev_oid, note FROM topic_knowledge_refs"
+        " WHERE topic_id=? ORDER BY rowid",
+        (str(topic_id),),
+    ).fetchall()
+    return [
+        {
+            "k_uid": str(row["k_uid"]),
+            "k_slug": str(row["k_slug"]),
+            "rev_oid": str(row["bound_rev_oid"]),
+            "note": str(row["note"]),
+        }
+        for row in rows
+    ]
+
+
+def _resolve_knowledge_refs(conn, base_header: dict, payload: dict, plan) -> list:
+    """绑定继承 / 同轮刷新 / suspect 显式确认 / deleted 自动摘除。"""
+    base_refs = _normalize_ref_list(
+        (base_header or {}).get("knowledge_refs"), "knowledge_refs"
+    )
+    explicit = None
+    if "knowledge_refs" in payload and payload.get("knowledge_refs") is not None:
+        explicit = _normalize_ref_list(payload.get("knowledge_refs"), "knowledge_refs")
+    refresh_value = payload.get("refresh_knowledge_refs")
+    if refresh_value is not None and not isinstance(refresh_value, bool):
+        raise InvalidInput("refresh_knowledge_refs 必须是布尔值")
+    refresh = bool(refresh_value) or explicit is not None
+    ordered: dict = {}
+    for ref in explicit if explicit is not None else base_refs:
+        head = _knowledge_head_oid(conn, ref["k_uid"])
+        if refresh and head is not None:
+            ref["rev_oid"] = head
+        elif not ref["rev_oid"]:
+            if head is None:
+                continue
+            ref["rev_oid"] = head
+        ordered[ref["k_uid"]] = ref
+    plan_uids = {item["k_uid"] for item in plan}
+    for item in plan:
+        existing = ordered.get(item["k_uid"])
+        note = existing["note"] if existing is not None else ""
+        ordered[item["k_uid"]] = {
+            "k_uid": item["k_uid"],
+            "k_slug": item["k_slug"],
+            "rev_oid": item["new_rev_oid"],
+            "note": note,
+        }
+    result = []
+    for ref in ordered.values():
+        if _knowledge_is_deleted(conn, ref["k_uid"]) and ref["k_uid"] not in plan_uids:
+            continue
+        result.append(ref)
+    return result
+
+
+def _set_knowledge_refs_header(header: dict, refs: list) -> None:
+    if refs:
+        header["knowledge_refs"] = refs
+    else:
+        header.pop("knowledge_refs", None)
+
+
+def _merge_knowledge_ref_lists(*snapshots) -> list:
+    ordered: dict = {}
+    for snapshot in snapshots:
+        for ref in snapshot or []:
+            if not isinstance(ref, dict):
+                continue
+            k_uid = str(ref.get("k_uid", ""))
+            if not k_uid or k_uid in ordered:
+                continue
+            ordered[k_uid] = {
+                "k_uid": k_uid,
+                "k_slug": str(ref.get("k_slug", "")),
+                "rev_oid": str(ref.get("rev_oid", "")),
+                "note": str(ref.get("note", "") or ""),
+            }
+    return list(ordered.values())
+
+
+def _similar_knowledge_hint(conn, payload: dict) -> list:
+    """新建知识查重提示：标题/摘要/别名覆盖率 ≥35%（fail-open）。"""
+    try:
+        text = " ".join(
+            [
+                str(payload.get("title", "")),
+                str(payload.get("summary", "")),
+                *[str(alias) for alias in (payload.get("aliases") or [])],
+            ]
+        )
+        tokens = tokenize(text)
+        if not tokens:
+            return []
+        denominator = len(tokens)
+        scored = []
+        for row in conn.execute(
+            "SELECT k_uid, k_slug, title, aliases_json, summary FROM knowledge_docs"
+        ):
+            if str(row["k_uid"]) == str(payload.get("k_uid", "")) or str(
+                row["k_slug"]
+            ) == str(payload.get("k_slug", "")):
+                continue
+            try:
+                aliases = json.loads(row["aliases_json"])
+            except (TypeError, ValueError):
+                aliases = []
+            candidate = " ".join(
+                [str(row["title"]), str(row["summary"])]
+                + [str(alias) for alias in aliases if isinstance(alias, str)]
+            )
+            matched = len(tokens & tokenize(candidate))
+            score = round(100 * matched / denominator)
+            if score >= 35:
+                scored.append(
+                    {
+                        "k_uid": str(row["k_uid"]),
+                        "k_slug": str(row["k_slug"]),
+                        "title": str(row["title"]),
+                        "score": score,
+                    }
+                )
+        scored.sort(key=lambda entry: (-entry["score"], entry["k_slug"]))
+        return scored[:3]
+    except Exception:
+        return []
+
+
 # ---------- save 载荷白名单（P5：校验钉在 _save_locked 入口，先于分支树） ----------
 
 _SAVE_TOP_KEYS = frozenset({
     "topic_id", "title", "base_hop", "base_sha", "session_id", "actor",
     "model", "summary", "next_focus", "parent_hops", "mutations", "artifacts",
+    "knowledge_refs", "refresh_knowledge_refs", "knowledge_mutations",
 })
 _MUTATION_COMMON_KEYS = frozenset({
     "op", "statement", "basis", "rationale", "evidence_detail",
@@ -1193,6 +2318,18 @@ def _validate_save_whitelist(payload: dict) -> None:
     unknown = sorted(set(payload) - _SAVE_TOP_KEYS)
     if unknown:
         raise InvalidInput(f"载荷未知字段: {', '.join(unknown)}")
+    if payload.get("refresh_knowledge_refs") is not None and not isinstance(
+        payload.get("refresh_knowledge_refs"), bool
+    ):
+        raise InvalidInput("refresh_knowledge_refs 必须是布尔值")
+    if payload.get("knowledge_refs") is not None:
+        _normalize_ref_list(payload.get("knowledge_refs"), "knowledge_refs")
+    knowledge_mutations = payload.get("knowledge_mutations")
+    if knowledge_mutations is not None:
+        if not isinstance(knowledge_mutations, list):
+            raise InvalidInput("knowledge_mutations 必须是数组")
+        for entry in knowledge_mutations:
+            _validate_knowledge_payload(entry)
     mutations = payload.get("mutations")
     if not isinstance(mutations, list):
         return
@@ -1256,9 +2393,21 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
         if base_hop is not None:
             raise TopicNotFoundError(f"主题不存在: {topic_id}")
         similar = _similar_topics_hint(conn, payload, topic_id)  # 写路径前计算，fail-open
-        result = _save_new_topic(store, conn, payload, topic_id, actor, model)
+        result = _save_new_topic(
+            store, conn, payload, topic_id, actor, model,
+            knowledge_entries=payload.get("knowledge_mutations"),
+        )
         if similar is not None:
             result["similar_topics"] = similar
+        if payload.get("knowledge_mutations"):
+            hints = []
+            for entry in payload.get("knowledge_mutations") or []:
+                if entry.get("base_rev_oid") in (None, "") and not entry.get(
+                    "recover_uid"
+                ):
+                    hints.extend(_similar_knowledge_hint(conn, entry))
+            if hints:
+                result["similar_knowledge"] = hints[:3]
         return result
 
     head = row["head_hop"]
@@ -1285,14 +2434,14 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
             ))
         return _save_fork(
             store, conn, payload, topic_id, row, chain, rep, base_hop, fork_as,
-            actor, model,
+            actor, model, knowledge_entries=payload.get("knowledge_mutations"),
         )
 
     if base_hop != head:
         if force_merge:
             return _save_force_merge(
                 store, conn, payload, topic_id, row, chain, rep, base_hop, mutations,
-                actor, model,
+                actor, model, knowledge_entries=payload.get("knowledge_mutations"),
             )
         raise StaleBase(_stale_payload(
             store, conn, topic_id, row, chain, base_hop, mutations, payload
@@ -1304,7 +2453,7 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
         if force_merge:
             return _save_force_merge(
                 store, conn, payload, topic_id, row, chain, rep, head, mutations,
-                actor, model,
+                actor, model, knowledge_entries=payload.get("knowledge_mutations"),
             )
         raise StaleBase({
             "status": "STALE_BASE", "topic_id": topic_id, "current_head": head,
@@ -1344,6 +2493,7 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
             return _save_amend(
                 store, conn, payload, topic_id, row, chain, rep,
                 _make_allocator(conn, topic_id, rep.doc), model, actor,
+                force_merge=force_merge,
             )
         # 封板/session 失配/head 缺失 → 自动降级新建下一跳（场景 2B）
         degraded_from = head
@@ -1353,8 +2503,17 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
 
     _counters, allocate = _make_allocator(conn, topic_id, rep.doc)
     blocks = _normalize_mutations(conn, topic_id, rep.doc, rep, mutations, allocate)
-    hop_id = allocate_hop_id(store, conn)
-    base_header = chain[-1].hop.header if chain else {}
+    knowledge_plan = _prepare_knowledge_plan(
+        store, conn, payload.get("knowledge_mutations"), amend_default=False,
+        force_merge=force_merge, actor=actor, model=model,
+    )
+    base_header = (
+        chain[-1].hop.header if chain
+        else {"knowledge_refs": _knowledge_refs_from_db(conn, topic_id)}
+    )
+    knowledge_refs = _resolve_knowledge_refs(
+        conn, base_header, payload, knowledge_plan
+    )
     if chain:
         artifacts_base = base_header.get("artifacts") or []
     else:
@@ -1365,7 +2524,7 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
         ]
     payload_title = payload.get("title")
     header = _hop_trace_header({
-        "v": 1, "hop_id": hop_id, "topic_origin": topic_id,
+        "v": 1, "hop_id": "H000", "topic_origin": topic_id,
         "title": str(payload_title) if payload_title
         else str(rep.doc.title or topic_id),  # 非空才改
         "parents": [head],
@@ -1374,18 +2533,22 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
         "next_focus": str(payload.get("next_focus", "")),
         "artifacts": _normalize_artifacts(payload.get("artifacts"), artifacts_base),
     }, actor, model)
+    _set_knowledge_refs_header(header, knowledge_refs)
     _finalize_hop_merkle_header(
         store, conn, topic_id, header, blocks, chain or [], rep
     )
+    _preflight_hop_commit(store, topic_id, header, blocks, rep)
+    hop_id = allocate_hop_id(store, conn)
+    header["hop_id"] = hop_id
     counts = _count_creates(blocks)
     committed = _commit_new_hop(
         store, conn, topic_id=topic_id, header=header, blocks=blocks, doc=rep.doc,
         rep_old=rep, old_head=head, old_row=_save_row_dict(row),
         payload_summary=str(payload.get("summary", "")), amend_meta=None,
-        degraded_from=degraded_from,
+        degraded_from=degraded_from, knowledge_plan=knowledge_plan,
     )
     base_sha = sha256_text(committed["md_text"])
-    return {
+    result = {
         "status": "OK", "topic_id": topic_id, "head_hop": hop_id, "base_sha": base_sha,
         "amend": False, "degraded": degraded_from is not None,
         "created": counts,
@@ -1395,10 +2558,15 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
         ),
         "conflicts": [], "overwritten": [],
     }
+    if committed["knowledge"]:
+        result["knowledge"] = committed["knowledge"]
+    if committed["deferred"]:
+        result["_deferred"] = list(committed["deferred"])
+    return result
 
 
 def _save_force_merge(store, conn, payload, topic_id, row, chain, rep, base_hop,
-                      mutations, actor, model):
+                      mutations, actor, model, knowledge_entries=None):
     """--force-merge（D-P24）：以当前 head 为基重放（最后写入胜）。
 
     载荷引用已消失条目 → INVALID_INPUT + 清单；同载荷刚分配的新号
@@ -1448,7 +2616,22 @@ def _save_force_merge(store, conn, payload, topic_id, row, chain, rep, base_hop,
                     entry for entry in overwritten
                     if not (entry["item_id"] in seen or seen.add(entry["item_id"]))
                 ]
-    hop_id = allocate_hop_id(store, conn)
+    knowledge_plan = _prepare_knowledge_plan(
+        store, conn, knowledge_entries, amend_default=False, force_merge=True,
+        actor=actor, model=model,
+    )
+    head_loaded = _load_hop(store, row["head_hop"])
+    if head_loaded is not None:
+        head_header = head_loaded.hop.header
+    elif chain:
+        head_header = chain[-1].hop.header
+    else:
+        head_header = {
+            "knowledge_refs": _knowledge_refs_from_db(conn, topic_id)
+        }
+    knowledge_refs = _resolve_knowledge_refs(
+        conn, head_header, payload, knowledge_plan
+    )
     if chain:
         artifacts_base = chain[-1].hop.header.get("artifacts") or []
     else:
@@ -1458,7 +2641,7 @@ def _save_force_merge(store, conn, payload, topic_id, row, chain, rep, base_hop,
             for name, path, note in rep.doc.artifacts
         ]
     header = _hop_trace_header({
-        "v": 1, "hop_id": hop_id, "topic_origin": topic_id,
+        "v": 1, "hop_id": "H000", "topic_origin": topic_id,
         "title": str(payload["title"]) if payload.get("title")
         else str(rep.doc.title or topic_id),
         "parents": [row["head_hop"]],
@@ -1470,17 +2653,22 @@ def _save_force_merge(store, conn, payload, topic_id, row, chain, rep, base_hop,
             payload.get("artifacts"), artifacts_base
         ),
     }, actor, model)
+    _set_knowledge_refs_header(header, knowledge_refs)
     _finalize_hop_merkle_header(
         store, conn, topic_id, header, blocks, chain or [], rep
     )
+    _preflight_hop_commit(store, topic_id, header, blocks, rep)
+    hop_id = allocate_hop_id(store, conn)
+    header["hop_id"] = hop_id
     counts = _count_creates(blocks)
     committed = _commit_new_hop(
         store, conn, topic_id=topic_id, header=header, blocks=blocks, doc=rep.doc,
         rep_old=rep, old_head=row["head_hop"], old_row=_save_row_dict(row),
         payload_summary=str(payload.get("summary", "")), amend_meta=None,
+        knowledge_plan=knowledge_plan,
     )
     base_sha = sha256_text(committed["md_text"])
-    return {
+    result = {
         "status": "OK", "topic_id": topic_id, "head_hop": hop_id, "base_sha": base_sha,
         "amend": False, "degraded": False, "created": counts,
         "echo": _anchor_echo(
@@ -1489,6 +2677,11 @@ def _save_force_merge(store, conn, payload, topic_id, row, chain, rep, base_hop,
         ),
         "conflicts": [], "overwritten": overwritten,
     }
+    if committed["knowledge"]:
+        result["knowledge"] = committed["knowledge"]
+    if committed["deferred"]:
+        result["_deferred"] = list(committed["deferred"])
+    return result
 
 
 def cmd_save(args) -> tuple[dict, int]:
@@ -1507,6 +2700,7 @@ def cmd_save(args) -> tuple[dict, int]:
     deferred: list = []
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
         try:
             result = _save_locked(
                 store, conn, payload,
@@ -1544,6 +2738,693 @@ def _read_save_payload(args) -> dict:
         raise InvalidInput("载荷不是合法 JSON")
     if not isinstance(payload, dict):
         raise InvalidInput("载荷必须是 JSON 对象")
+    return payload
+
+
+# ---------- td k save（design §3.4.2 / C2） ----------
+
+
+def _k_save_locked(store, conn, payload, amend, force_merge):
+    """独立知识写路径：双因子 CAS + 章节增量 + 单调 rev_seq + 共享 undo。"""
+    _validate_knowledge_payload(payload)
+    actor = _normalize_actor(payload.get("actor"))
+    model = _normalize_model(payload.get("model"))
+    plan = _prepare_knowledge_plan(
+        store, conn, [payload], amend_default=bool(amend),
+        force_merge=bool(force_merge), actor=actor, model=model,
+    )
+    item = plan[0]
+    amend_effective = bool(payload.get("amend", amend))
+    deferred: list = []
+    pending_path = store.root / _AMEND_PENDING_NAME
+    if amend_effective:
+        atomic_write_text(
+            pending_path,
+            json.dumps(
+                {
+                    "hop_id": "",
+                    "expected_sha": "",
+                    "k_entries": [
+                        {
+                            "k_slug": item["k_slug"],
+                            "k_uid": item["k_uid"],
+                            "old_rev_oid": item["old_rev_oid"],
+                            "new_rev_oid": item["new_rev_oid"],
+                            "expected_md_sha": item["md_sha"],
+                        }
+                    ],
+                }
+            ),
+        )
+        deferred.append(pending_path)
+    fragment = _write_knowledge_plan(store, conn, plan)
+    deferred.extend(fragment["deferred"])
+    undo_payload = {
+        "pre_files": fragment["pre_files"],
+        "post_hashes": fragment["post_hashes"],
+        "created": fragment["created"],
+        "new_hop": "",
+        "amend": amend_effective,
+        "k_entries": fragment["k_entries"],
+        "new_krev_oid": fragment["new_krev_oid"],
+        "new_krev_oids": fragment["new_krev_oids"],
+    }
+    if fragment["tombstone_oids"]:
+        undo_payload["tombstone_oids"] = fragment["tombstone_oids"]
+    push_undo(
+        conn,
+        "k_amend" if amend_effective else "k_save",
+        f"知识 {item['k_slug']} rev_seq {item['rev_seq']}",
+        undo_payload,
+    )
+    result = {
+        "status": "OK",
+        "k_uid": item["k_uid"],
+        "k_slug": item["k_slug"],
+        "rev_seq": item["rev_seq"],
+        "head_rev_oid": item["new_rev_oid"],
+        "base_sha": item["md_sha"],
+        "amend": amend_effective,
+        "echo": (
+            f"⚓ TopicDock-K: {item['k_slug']} "
+            f"({item['new_rev_oid'][3:9]}@{item['md_sha'][:6]})"
+        ),
+    }
+    if item["old_rev_oid"] == "":
+        hint = _similar_knowledge_hint(conn, payload)
+        if hint:
+            result["similar_knowledge"] = hint
+    if deferred:
+        result["_deferred"] = deferred
+    return result
+
+
+def cmd_k_save(args) -> tuple[dict, int]:
+    """`td k save --stdin | --json-file [--amend] [--force-merge]`。"""
+    payload = _read_save_payload(args)
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
+        try:
+            result = _k_save_locked(
+                store, conn, payload,
+                bool(getattr(args, "amend", False)),
+                bool(getattr(args, "force_merge", False)),
+            )
+            deferred = result.pop("_deferred", [])
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        for path in deferred:
+            path.unlink(missing_ok=True)
+    return result, EXIT_OK
+
+
+# ---------- M5 读路径：知识命令集（td k list/use/view/match）与渐进披露 ----------
+
+_KNOWLEDGE_COLUMNS = (
+    "k_uid, k_slug, rev_seq, title, domain, aliases_json, summary, valid_for,"
+    " outline_json, head_rev_oid, updated_at, md_sha256"
+)
+_KNOWLEDGE_LIST_SQL = (
+    f"SELECT {_KNOWLEDGE_COLUMNS} FROM knowledge_docs"
+    " ORDER BY updated_at DESC, k_slug ASC"
+)
+_KNOWLEDGE_SELECTOR_RE = re.compile(r"^(\d+)(?:\.(\d+))?$")
+
+
+def _knowledge_json_list(text) -> list:
+    try:
+        value = json.loads(str(text or "[]"))
+    except ValueError:
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _knowledge_aliases(row) -> list:
+    return [str(item) for item in _knowledge_json_list(row["aliases_json"])]
+
+
+def _knowledge_outline(row) -> list:
+    return [
+        entry for entry in _knowledge_json_list(row["outline_json"])
+        if isinstance(entry, dict)
+    ]
+
+
+def _knowledge_indexed_rows(conn) -> list:
+    """全库稳定序号：`(1-based 全局连续编号, row)`（updated_at DESC, k_slug ASC）。"""
+    rows = conn.execute(_KNOWLEDGE_LIST_SQL).fetchall()
+    return list(enumerate(rows, 1))
+
+
+def _knowledge_list_rows(conn, domain=None, filter_kw=None) -> list:
+    """过滤后的 `(全局编号, row)`：编号在全库上计算，过滤不重排编号空间。"""
+    indexed = _knowledge_indexed_rows(conn)
+    if domain:
+        wanted = str(domain)
+        indexed = [
+            (index, row) for index, row in indexed
+            if str(row["domain"]) == wanted
+        ]
+    if filter_kw:
+        keyword = str(filter_kw).lower()
+
+        def _hit(row) -> bool:
+            for name in ("k_slug", "title", "domain", "summary"):
+                if keyword in str(row[name]).lower():
+                    return True
+            return keyword in " ".join(_knowledge_aliases(row)).lower()
+
+        indexed = [
+            (index, row) for index, row in indexed if _hit(row)
+        ]
+    return indexed
+
+
+def _knowledge_domain_counts(conn) -> dict:
+    return {
+        str(row["domain"]): int(row["count"])
+        for row in conn.execute(
+            "SELECT domain, COUNT(*) AS count FROM knowledge_docs"
+            " GROUP BY domain ORDER BY domain"
+        )
+    }
+
+
+def _knowledge_row_base(row) -> dict:
+    return {
+        "k_uid": str(row["k_uid"]),
+        "k_slug": str(row["k_slug"]),
+        "rev_seq": int(row["rev_seq"]),
+        "title": str(row["title"]),
+        "domain": str(row["domain"]),
+        "aliases": _knowledge_aliases(row),
+        "summary": str(row["summary"]),
+        "valid_for": str(row["valid_for"]),
+        "head_rev_oid": str(row["head_rev_oid"]),
+        "base_sha": str(row["md_sha256"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def _resolve_knowledge_selector(conn, selector):
+    """`<k_slug|index|index.sec>` → (row, 1-based section ordinal | None)。"""
+    text = str(selector or "").strip()
+    if not text:
+        raise InvalidInput("需要知识 selector（k_slug / 序号 / 序号.节号）")
+    matched = _KNOWLEDGE_SELECTOR_RE.fullmatch(text)
+    if matched is not None:
+        rows = conn.execute(_KNOWLEDGE_LIST_SQL).fetchall()
+        index = int(matched.group(1))
+        if index < 1 or index > len(rows):
+            raise InvalidInput(f"知识序号超出列表范围: {index}")
+        ordinal = int(matched.group(2)) if matched.group(2) else None
+        return rows[index - 1], ordinal
+    slug, ordinal = text, None
+    if "." in text:
+        prefix, _dot, suffix = text.rpartition(".")
+        if suffix.isdigit():
+            slug, ordinal = prefix, int(suffix)
+    row = conn.execute(
+        f"SELECT {_KNOWLEDGE_COLUMNS} FROM knowledge_docs WHERE k_slug=?",
+        (slug,),
+    ).fetchone()
+    if row is None:
+        raise ItemNotFoundError(f"知识不存在: {slug}")
+    return row, ordinal
+
+
+def _validate_knowledge_section_ids(row, section_ids) -> None:
+    """显式 sec_id 必须命中文档实际章节集；未知项 → InvalidInput(exit 7)。"""
+    if not section_ids:
+        return
+    known = {str(entry.get("sec_id", "")) for entry in _knowledge_outline(row)}
+    unknown = [sec_id for sec_id in section_ids if sec_id not in known]
+    if unknown:
+        raise InvalidInput(
+            f"未知章节 sec_id: {', '.join(str(item) for item in unknown)}"
+        )
+
+
+def _knowledge_section_ids(args, row, ordinal) -> list | None:
+    outline = _knowledge_outline(row)
+    ids: list = []
+    raw = getattr(args, "section", None)
+    if raw:
+        for part in str(raw).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if part.isdigit():
+                index = int(part)
+                if index < 1 or index > len(outline):
+                    raise InvalidInput(f"章节序号超出范围: {index}")
+                ids.append(str(outline[index - 1].get("sec_id", "")))
+            else:
+                ids.append(part.upper() if part.lower().startswith("s") else part)
+    if ordinal is not None:
+        if ordinal < 1 or ordinal > len(outline):
+            raise InvalidInput(f"章节序号超出范围: {ordinal}")
+        ids.append(str(outline[ordinal - 1].get("sec_id", "")))
+    deduped = list(dict.fromkeys(ids))
+    _validate_knowledge_section_ids(row, deduped)
+    return deduped or None
+
+
+def _load_knowledge_doc(store, k_slug: str):
+    path = store.knowledge_dir / f"{k_slug}.md"
+    if not path.is_file():
+        return None
+    try:
+        return parse_knowledge_md(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _render_knowledge_sections_text(doc, section_ids=None) -> str:
+    """按教程章节顺序渲染正文（可裁到指定 sec_id 集合）。"""
+    lines: list = []
+    for section in doc.sections:
+        if section_ids is not None and section.sec_id not in section_ids:
+            continue
+        lines.append(
+            f"### [{section.sec_id}] (role={section.role}) {section.title}"
+        )
+        lines.append(f"- 核心洞察: {section.insight}")
+        lines.append("")
+        lines.append(str(section.body))
+        for index, example in enumerate(section.examples, 1):
+            payload = _knowledge_example_payload(example)
+            lines.append(f"- 典型例证 {index}: {payload['title']}")
+            lines.append(f"  - 场景: {payload['scenario']}")
+            lines.append(f"  - 结论: {payload['takeaway']}")
+        lines.append("")
+    if not lines:
+        return ""
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _knowledge_relations(conn, k_uid: str) -> list:
+    rows = conn.execute(
+        "SELECT e.rel_type, e.dst_slug, e.dst_k_uid, e.note, d.title AS target_title"
+        " FROM knowledge_edges e"
+        " LEFT JOIN knowledge_docs d ON d.k_uid=e.dst_k_uid"
+        " WHERE e.src_k_uid=? ORDER BY e.rel_type, e.dst_slug",
+        (str(k_uid),),
+    ).fetchall()
+    return [
+        {
+            "type": str(row["rel_type"]),
+            "target_slug": str(row["dst_slug"]),
+            "target_uid": str(row["dst_k_uid"]),
+            "target_title": str(row["target_title"] or ""),
+            "note": str(row["note"]),
+        }
+        for row in rows
+    ]
+
+
+def _knowledge_active_topics(conn, k_uid: str) -> list:
+    rows = conn.execute(
+        "SELECT r.topic_id, t.title FROM topic_knowledge_refs r"
+        " JOIN topics t ON t.topic_id=r.topic_id"
+        " WHERE r.k_uid=? ORDER BY r.topic_id",
+        (str(k_uid),),
+    ).fetchall()
+    return [
+        {"topic_id": str(row["topic_id"]), "title": str(row["title"])}
+        for row in rows
+    ]
+
+
+def _knowledge_mount_payload(store, conn, row, *, section_ids=None) -> dict:
+    """单篇知识挂载载荷：元数据 + 教程正文（按章节顺序）+ 1 跳关系 + active_topics。"""
+    payload = _knowledge_row_base(row)
+    payload["status"] = "OK"
+    doc = _load_knowledge_doc(store, payload["k_slug"])
+    if doc is None:
+        raise ItemNotFoundError(f"知识文件缺失: {payload['k_slug']}")
+    payload["text"] = _render_knowledge_sections_text(doc, section_ids)
+    payload["relations"] = _knowledge_relations(conn, payload["k_uid"])
+    payload["active_topics"] = _knowledge_active_topics(conn, payload["k_uid"])
+    if section_ids is not None and len(section_ids) == 1:
+        wanted = section_ids[0]
+        for section in doc.sections:
+            if section.sec_id == wanted:
+                payload["section"] = {
+                    "sec_id": section.sec_id,
+                    "title": section.title,
+                    "role": section.role,
+                    "insight": section.insight,
+                    "body": section.body,
+                    "examples": [
+                        _knowledge_example_payload(example)
+                        for example in section.examples
+                    ],
+                }
+                break
+    return payload
+
+
+def _knowledge_outline_payload(conn, row) -> dict:
+    """`--outline`：标题/概念标签/适用边界 + k.1..k.n 章节目录与操作引导（0 open）。"""
+    payload = _knowledge_row_base(row)
+    rows = conn.execute(_KNOWLEDGE_LIST_SQL).fetchall()
+    position = next(
+        (offset for offset, entry in enumerate(rows, 1)
+         if str(entry["k_uid"]) == payload["k_uid"]),
+        1,
+    )
+    payload["status"] = "OK"
+    payload["outline"] = [
+        {
+            "index": f"{position}.{offset}",
+            "sec_id": str(entry.get("sec_id", "")),
+            "title": str(entry.get("title", "")),
+            "role": str(entry.get("role", "")),
+            "insight": str(entry.get("insight", "")),
+        }
+        for offset, entry in enumerate(_knowledge_outline(row), 1)
+    ]
+    payload["hint"] = (
+        f"看 {position}.1 精读单节；td k use {position} 挂载全文"
+    )
+    return payload
+
+
+def _knowledge_list_payload(conn, args) -> dict:
+    page = int(getattr(args, "page", None) or 1)
+    page_size = int(getattr(args, "page_size", None) or 10)
+    if page < 1:
+        page = 1
+    if page_size < 1:
+        page_size = 10
+    detail = getattr(args, "detail", None) or "compact"
+    rows = _knowledge_list_rows(
+        conn, getattr(args, "domain", None), getattr(args, "filter", None)
+    )
+    total = len(rows)
+    if getattr(args, "all", False):
+        page, page_size = 1, total
+    start = (page - 1) * page_size
+    items: list = []
+    outlines: dict = {}
+    for index, row in rows[start:start + page_size]:
+        outline = _knowledge_outline(row)
+        outlines[str(index)] = outline
+        item = {
+            "index": index,
+            "k_uid": str(row["k_uid"]),
+            "k_slug": str(row["k_slug"]),
+            "title": str(row["title"]),
+            "domain": str(row["domain"]),
+            "aliases": _knowledge_aliases(row),
+            "summary": str(row["summary"]),
+            "section_count": len(outline),
+            "updated_at": str(row["updated_at"]),
+        }
+        if detail == "expanded":
+            item["outline"] = outline
+        items.append(item)
+    payload = {
+        "status": "OK", "page": page, "page_size": page_size, "total": total,
+        "domains": _knowledge_domain_counts(conn), "items": items,
+        "_outlines": outlines, "_detail": detail,
+    }
+    library_total = conn.execute(
+        "SELECT COUNT(*) FROM knowledge_docs"
+    ).fetchone()[0]
+    if library_total == 0:
+        payload["hint"] = "知识库为空：先用 td k save 收录第一篇教程"
+    elif total == 0:
+        payload["hint"] = (
+            "无匹配知识：调整 --domain/--filter，或用 td k list 查看全部"
+        )
+    elif not items:
+        pages = max(1, (total + page_size - 1) // page_size) if page_size else 1
+        payload["hint"] = (
+            f"本页无数据：共 {pages} 页，请回第 1 页（--page 1）"
+        )
+    return payload
+
+
+def cmd_k_list_locked(store, conn, args) -> dict:
+    return _knowledge_list_payload(conn, args)
+
+
+def cmd_k_list(args) -> tuple[dict, int]:
+    """`td k list [--domain] [--filter] [--page] [--page-size] [--all] [--detail]`。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _reports = ensure_store_healthy(store)
+        try:
+            result = cmd_k_list_locked(store, conn, args)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return result, EXIT_OK
+
+
+def cmd_k_use_locked(store, conn, args) -> dict:
+    selector = getattr(args, "selector", None)
+    if selector is None or str(selector) == "":
+        total = conn.execute("SELECT COUNT(*) FROM knowledge_docs").fetchone()[0]
+        if total == 0:
+            return {
+                "status": "OK", "page": 1, "page_size": 10, "total": 0,
+                "domains": {}, "items": [],
+                "hint": "知识库为空：先用 td k save 收录第一篇教程",
+                "_outlines": {}, "_detail": "compact",
+            }
+        if total == 1:
+            row = conn.execute(_KNOWLEDGE_LIST_SQL).fetchone()
+            section_ids = _knowledge_section_ids(args, row, None)
+            return _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+        return _knowledge_list_payload(conn, args)
+    row, ordinal = _resolve_knowledge_selector(conn, selector)
+    section_ids = _knowledge_section_ids(args, row, ordinal)
+    return _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+
+
+def cmd_k_use(args) -> tuple[dict, int]:
+    """`td k use [<k_slug|index|index.sec>] [--section <S1,S2>]`。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _reports = ensure_store_healthy(store)
+        try:
+            result = cmd_k_use_locked(store, conn, args)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return result, EXIT_OK
+
+
+def cmd_k_view_locked(store, conn, args) -> dict:
+    row, ordinal = _resolve_knowledge_selector(
+        conn, getattr(args, "selector", None)
+    )
+    section_ids = _knowledge_section_ids(args, row, ordinal)
+    if getattr(args, "outline", False) and section_ids is None:
+        return _knowledge_outline_payload(conn, row)
+    return _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+
+
+def cmd_k_view(args) -> tuple[dict, int]:
+    """`td k view <k_slug|index|index.sec> [--outline] [--section]`。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _reports = ensure_store_healthy(store)
+        try:
+            result = cmd_k_view_locked(store, conn, args)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return result, EXIT_OK
+
+
+def _shrink_card_text(text: str) -> str:
+    body = text[:-1] if text.endswith("…") else text
+    if not body:
+        return ""  # 已无可截字符：返回空串让所有收缩循环必然终止
+    return body[:-1] + "…"
+
+
+def _card_size(card: dict) -> int:
+    return len(json.dumps(card, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _project_knowledge_match_card(row, limit: int = 1450) -> dict:
+    """自截断紧凑 L1 脉络卡：独立 indent=2 严格 ≤1450B（依次截 outline/valid_for/summary）。"""
+    outline = [
+        f"{str(entry.get('sec_id', ''))}: {str(entry.get('title', ''))}"
+        for entry in _knowledge_outline(row)
+    ]
+    card = {
+        "k_uid": str(row["k_uid"]),
+        "k_slug": str(row["k_slug"]),
+        "title": str(row["title"]),
+        "domain": str(row["domain"]),
+        "aliases": _knowledge_aliases(row),
+        "summary": str(row["summary"]),
+        "valid_for": str(row["valid_for"]),
+        "tier": str(row["tier"]),
+        "matched_terms": int(row["matched_terms"]),
+        "score": row["score"],
+        "head_rev_oid": str(row["head_rev_oid"]),
+        "outline": outline,
+    }
+    while _card_size(card) > limit and card["outline"]:
+        last = card["outline"][-1]
+        if len(last) <= 2:
+            card["outline"].pop()
+        else:
+            card["outline"][-1] = _shrink_card_text(last)
+    for field in ("valid_for", "summary"):
+        while _card_size(card) > limit and card[field]:
+            card[field] = _shrink_card_text(card[field])
+    while _card_size(card) > limit and card["aliases"]:
+        if len(card["aliases"]) > 1:
+            card["aliases"].pop()
+        else:
+            card["aliases"][0] = _shrink_card_text(card["aliases"][0])
+            if not card["aliases"][0]:
+                card["aliases"].pop()
+    for field in ("title", "domain", "k_slug"):
+        while _card_size(card) > limit and card[field]:
+            card[field] = _shrink_card_text(card[field])
+    return card
+
+
+def _knowledge_match_query(conn, queries, tier, domain=None):
+    """知识分栏分层召回复用：返回 (Top≤5 卡片, recall, hint)。"""
+    combined = match_knowledge(
+        conn, [str(query) for query in queries], tier="any", domain=domain
+    )
+    allowed = {
+        "all": {"all"}, "partial": {"all", "partial"},
+        "any": {"all", "partial", "any"},
+    }.get(tier or "all", {"all"})
+    selected = [entry for entry in combined if entry.get("tier") in allowed]
+    cards = [_project_knowledge_match_card(entry) for entry in selected[:5]]
+    total = conn.execute("SELECT COUNT(*) FROM knowledge_docs").fetchone()[0]
+    recall = {
+        "all_terms": sum(1 for entry in combined if entry["tier"] == "all"),
+        "partial": sum(1 for entry in combined if entry["tier"] == "partial"),
+        "any_term": len(combined),
+        "total": total,
+        "returned": len(selected),
+    }
+    return cards, recall, _match_hint(recall)
+
+
+def cmd_k_match_locked(store, conn, args) -> dict:
+    queries = [str(query) for query in (getattr(args, "query", None) or [])]
+    if not queries:
+        raise InvalidInput("k match 至少需要一个 --query 查询词")
+    tier = getattr(args, "tier", None) or "all"
+    cards, recall, hint = _knowledge_match_query(
+        conn, queries, tier, getattr(args, "domain", None)
+    )
+    payload = {"status": "OK", "knowledge": cards, "recall": recall}
+    if hint is not None:
+        payload["hint"] = hint
+    return payload
+
+
+def cmd_k_match(args) -> tuple[dict, int]:
+    """`td k match --query <kw> [...] [--domain <d>] [--tier all|partial|any]`。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _reports = ensure_store_healthy(store)
+        try:
+            result = cmd_k_match_locked(store, conn, args)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return result, EXIT_OK
+
+
+def _bound_knowledge_texts(store, conn, refs, *, section_ids=None) -> list:
+    """按绑定引用顺序内联知识正文（仅存活文档；0 写盘）。"""
+    entries: list = []
+    for ref in refs:
+        row = conn.execute(
+            f"SELECT {_KNOWLEDGE_COLUMNS} FROM knowledge_docs WHERE k_slug=?",
+            (str(ref.get("k_slug", "")),),
+        ).fetchone()
+        if row is None:
+            continue
+        entries.append(
+            _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+        )
+    return entries
+
+
+def _knowledge_outline_entry(conn, k_slug: str) -> dict | None:
+    row = conn.execute(
+        f"SELECT {_KNOWLEDGE_COLUMNS} FROM knowledge_docs WHERE k_slug=?",
+        (str(k_slug),),
+    ).fetchone()
+    if row is None:
+        return None
+    base = _knowledge_row_base(row)
+    base["outline"] = _knowledge_outline(row)
+    return base
+
+
+def _attach_knowledge_inline(store, conn, payload: dict, args) -> dict:
+    """`td use --knowledge <outline|full|none|k_slug[:sec_id],...>` 同轮内联。"""
+    spec = getattr(args, "knowledge", None)
+    if spec is None or str(spec).strip() in ("", "none"):
+        return payload
+    text = str(spec).strip()
+    refs = payload.get("bound_knowledge") or []
+    if text == "outline":
+        entries = []
+        for ref in refs:
+            entry = _knowledge_outline_entry(conn, ref.get("k_slug", ""))
+            if entry is not None:
+                entries.append(entry)
+        payload["knowledge"] = entries
+        return payload
+    if text == "full":
+        payload["knowledge"] = _bound_knowledge_texts(store, conn, refs)
+        return payload
+    entries = []
+    for chunk in text.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        slug, _sep, sec_id = chunk.partition(":")
+        section_ids = [sec_id.strip()] if sec_id.strip() else None
+        row = conn.execute(
+            f"SELECT {_KNOWLEDGE_COLUMNS} FROM knowledge_docs WHERE k_slug=?",
+            (slug,),
+        ).fetchone()
+        if row is None:
+            raise ItemNotFoundError(f"知识不存在: {slug}")
+        _validate_knowledge_section_ids(row, section_ids)
+        entries.append(
+            _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+        )
+    payload["knowledge"] = entries
     return payload
 
 
@@ -1638,6 +3519,13 @@ def _merge_payload(store, conn, args) -> dict:
             chain_src[-1].hop.header.get("artifacts") or [],
         ),
     }, actor, model)
+    _set_knowledge_refs_header(
+        header,
+        _merge_knowledge_ref_lists(
+            chain_dst[-1].hop.header.get("knowledge_refs"),
+            chain_src[-1].hop.header.get("knowledge_refs"),
+        ),
+    )
     _finalize_hop_merkle_header(
         store, conn, dst_id, header, inherit_blocks, chain_dst, rep_dst
     )
@@ -1658,6 +3546,7 @@ def _merge_payload(store, conn, args) -> dict:
     )
     # src 行删除（DB 同事务）；src 派生行保留（trace 递归依赖，复审 #8）
     conn.execute("DELETE FROM topics WHERE topic_id=?", (src_id,))
+    delete_topic_knowledge_refs(conn, [src_id])
     delete_match_index(conn, [src_id])
     refresh_ref_counts(conn, [hop_id, src_row["head_hop"]])
     return {
@@ -1669,7 +3558,7 @@ def _merge_payload(store, conn, args) -> dict:
             new_topic=False, amend=False, degraded_from=None,
             counts=_count_creates(inherit_blocks),
         ),
-        "_deferred": [src_md_path],
+        "_deferred": [src_md_path, *committed["deferred"]],
     }
 
 
@@ -1766,13 +3655,57 @@ def _delete_payload(store, conn, args) -> dict:
             "missing_hops": len(missing_hops),
         }
     apply_cascade(conn, plan)
-    push_undo(
-        conn, "delete", f"删除 {len(ids)} 个主题",
-        {
-            "pre_files": dict(plan.pre_files), "post_hashes": {},
-            "created": [], "topic_ids": ids,
-        },
-    )
+    pre_files = dict(plan.pre_files)
+    created: list = []
+    tombstone_oids: list = []
+    # 封板台账损坏不阻塞删除（D7a 保守写墓碑；undo 侧恒拦截）
+    published, published_corrupt = read_published_oids(store)
+    ledger = read_tombstone_ledger_strict(store)
+    expected_ledger_sha = file_sha256(store.tombstones_path)
+    if published or published_corrupt:
+        needs_ledger = False
+        for topic_id in ids:
+            head = plan.topic_heads.get(topic_id, "")
+            reachable = _reachable_hops(store, head) if head else None
+            if not reachable:
+                continue  # 收窄边界①：Topic 跳链不可达仍跳过写墓碑
+            covered: list = []
+            for loaded in reachable.values():
+                try:
+                    covered.append(compute_hop_oid(loaded.hop))
+                except ValueError:
+                    continue
+            if not published_corrupt and not any(oid in published for oid in covered):
+                continue
+            if not needs_ledger:
+                _snapshot_tombstone_ledger(store, pre_files, created)
+                needs_ledger = True
+            head_loaded = reachable.get(head)
+            head_oid = ""
+            if head_loaded is not None:
+                try:
+                    head_oid = compute_hop_oid(head_loaded.hop)
+                except ValueError:
+                    head_oid = ""
+            entry = {
+                "kind": "topic",
+                "slug": topic_id,
+                "deleted_at": _utc_now(),
+                "max_rev_seq": 0,
+                "last_rev_oid": head_oid,
+                "covered_oids": list(dict.fromkeys(covered)),
+                "absorbed_uids": [],
+                "merged_into_uid": "",
+            }
+            ledger[topic_id] = _merge_tombstone_entry(ledger.get(topic_id), entry)
+            upsert_tombstone_row(conn, topic_id, ledger[topic_id])
+            tombstone_oids.append(_tombstone_oid("topic", topic_id, head_oid))
+    undo_payload = {
+        "pre_files": pre_files, "post_hashes": {},
+        "created": created, "topic_ids": ids,
+    }
+    if tombstone_oids:
+        undo_payload["tombstone_oids"] = tombstone_oids
     deferred = []
     for topic_id in ids:
         md_path = store.topics_dir / f"{topic_id}.md"
@@ -1782,10 +3715,36 @@ def _delete_payload(store, conn, args) -> dict:
         hop_path = store.hops_dir / hop_file_name(hop_id)
         if hop_path.is_file():
             deferred.append(hop_path)
-    return {
+    pending = None
+    if tombstone_oids:
+        pending = {
+            "v": _TOMBSTONE_PENDING_VERSION,
+            "op": "delete",
+            "topic_ids": ids,
+            "ledger": ledger,
+            "expected_ledger_sha": expected_ledger_sha,
+            "target_ledger_sha": sha256_text(serialize_tombstones_ledger(ledger)),
+            "deferred": [
+                {
+                    "path": _pending_rel_path(store, path),
+                    "expected_sha": file_sha256(path),
+                }
+                for path in deferred
+            ],
+        }
+        write_tombstone_pending(store, pending)
+    push_undo(
+        conn, "delete", f"删除 {len(ids)} 个主题", undo_payload,
+    )
+    result = {
         "status": "OK", "deleted": ids, "exclusive_hops": len(plan.dead_hops),
-        "missing_hops": len(missing_hops), "_deferred": deferred,
+        "missing_hops": len(missing_hops),
     }
+    if pending is not None:
+        result["_pending"] = pending
+    else:
+        result["_deferred"] = deferred
+    return result
 
 
 def _undo_child_block_check(conn, hops_to_remove: set) -> None:
@@ -1810,10 +3769,39 @@ def _undo_published_block_check(store, payload: dict) -> None:
 
     台账损坏 → 一切 undo 恒拦截（含无 `new_hop` 的 delete 型栈项）；
     目标跳仍在且权威 `compute_hop_oid` 命中台账 → 恒拦截。
+    知识扩展：`new_krev_oid` / `new_krev_oids` / `k_entries[*].new_rev_oid`
+    或 `tombstone_oids` 任一命中封板台账 → 同样恒拦截。
+    墓碑台账损坏 → 写侧失败关闭（O6/N8a），undo 恒拦截 exit 7。
     """
+    _tombstones, tombstones_corrupt = read_tombstones_ledger(store)
+    if tombstones_corrupt:
+        raise InvalidInput(
+            "UNDO_BLOCKED: 墓碑台账损坏（失败关闭），请先修复或删除 tombstones/index.json"
+        )
     published_oids, ledger_corrupt = read_published_oids(store)
     if ledger_corrupt:
         raise InvalidInput("UNDO_BLOCKED: 已发布封板跳不可回滚")
+    candidates: list = []
+    value = payload.get("new_krev_oid")
+    if isinstance(value, str) and value:
+        candidates.append(value)
+    value = payload.get("new_krev_oids")
+    if isinstance(value, list):
+        candidates.extend(oid for oid in value if isinstance(oid, str) and oid)
+    value = payload.get("tombstone_oids")
+    if isinstance(value, list):
+        candidates.extend(oid for oid in value if isinstance(oid, str) and oid)
+    entries = payload.get("k_entries")
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            oid = entry.get("new_rev_oid")
+            if isinstance(oid, str) and oid:
+                candidates.append(oid)
+    for oid in candidates:
+        if oid in published_oids:
+            raise InvalidInput("UNDO_BLOCKED: 已发布封板记录不可回滚")
     new_hop = str(payload.get("new_hop") or "")
     if not new_hop:
         return
@@ -1880,6 +3868,12 @@ def _bump_restored_md_watermarks(store, per_topic_watermarks: dict, restored_pat
 
 def _undo_payload(store, conn, args) -> dict:
     """undo：D-P19 journal → 幂等绝对还原（恢复文件 + 删除新建 + rebuild 全库重算）。"""
+    # N8a 写侧失败关闭必须先于空栈返回：损坏的墓碑台账下即使栈为空也不得返回 OK。
+    _tombstones, tombstones_corrupt = read_tombstones_ledger(store)
+    if tombstones_corrupt:
+        raise InvalidInput(
+            "UNDO_BLOCKED: 墓碑台账损坏（失败关闭），请先修复或删除 tombstones/index.json"
+        )
     entry = pop_undo(conn)
     if entry is None:
         return {"status": "OK", "note": "回滚栈为空（LIMIT 3 已尽或从未写入）"}
@@ -2070,11 +4064,48 @@ def _match_index_doctor_report(conn) -> dict:
     }
 
 
+def _knowledge_index_doctor_report(conn) -> dict:
+    """无参 doctor 固定附加的 knowledge_index 巡检项；ok 时顺带 integrity-check。"""
+    if _K_FTS_AVAILABLE is False:
+        return {
+            "name": "knowledge_index",
+            "status": "unavailable",
+            "detail": "SQLite 未启用 FTS5；知识索引不可用",
+        }
+    try:
+        count = knowledge_index_health(conn)
+    except sqlite3.DatabaseError as exc:
+        return {
+            "name": "knowledge_index",
+            "status": "mismatch",
+            "detail": f"完整性校验失败: {exc}",
+        }
+    return {
+        "name": "knowledge_index",
+        "status": "ok",
+        "detail": f"{_KNOWLEDGE_INDEX_SCHEMA}，{count} 行，integrity-check 通过",
+    }
+
+
+def _tombstones_ledger_report(store) -> dict:
+    _ledger, is_corrupt = read_tombstones_ledger(store)
+    if is_corrupt:
+        return {
+            "name": "tombstones_ledger",
+            "status": "invalid",
+            "detail": "墓碑台账损坏，请修复或删除 tombstones/index.json",
+        }
+    return {"name": "tombstones_ledger", "status": "ok"}
+
+
 def _doctor_payload(store, conn_unused, args) -> dict:
-    """doctor [--rebuild]：无参 = 七步自愈巡检 + 封板台账/oid 漂移/匹配索引巡检；
-    --rebuild = 强制冷重建（保留既有封板台账）。"""
+    """doctor [--rebuild]：无参 = 七步自愈巡检 + 封板台账/oid 漂移/双索引巡检；
+    --rebuild = 强制冷重建（保留既有封板台账；存在日志时先尝试收敛）。"""
     if getattr(args, "rebuild", False):
         reports = rebuild_db_from_markdown(store)
+        names = {check.get("name") for check in reports}
+        if "tombstones_ledger" not in names:
+            reports.append(_tombstones_ledger_report(store))
         return {"status": "OK", "checks": reports}
     conn, reports = ensure_store_healthy(store)
     try:
@@ -2085,6 +4116,10 @@ def _doctor_payload(store, conn_unused, args) -> dict:
         reports.extend(legacy_entity_cleanup(store, conn))
         if not any(check.get("name") == "match_index" for check in reports):
             reports.append(_match_index_doctor_report(conn))
+        if not any(check.get("name") == "knowledge_index" for check in reports):
+            reports.append(_knowledge_index_doctor_report(conn))
+        if not any(check.get("name") == "tombstones_ledger" for check in reports):
+            reports.append(_tombstones_ledger_report(store))
         conn.commit()
     finally:
         conn.close()
@@ -2098,6 +4133,7 @@ def cmd_merge(args) -> tuple[dict, int]:
         return early
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
         try:
             result = _merge_payload(store, conn, args)
             deferred = result.pop("_deferred", [])
@@ -2117,17 +4153,20 @@ def cmd_delete(args) -> tuple[dict, int]:
         return early
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
         try:
             result = _delete_payload(store, conn, args)
-            deferred = []
-            if result.get("_deferred"):
-                deferred = result.pop("_deferred")
+            pending = result.pop("_pending", None)
+            deferred = result.pop("_deferred", [])
             conn.commit()
-            for path in deferred:
-                path.unlink(missing_ok=True)
         except BaseException:
             conn.rollback()
             raise
+        if pending is not None:
+            complete_tombstone_pending(store, pending)
+        else:
+            for path in deferred:
+                path.unlink(missing_ok=True)
     return result, EXIT_OK
 
 
@@ -2138,6 +4177,7 @@ def cmd_undo(args) -> tuple[dict, int]:
         return early
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
         try:
             result = _undo_payload(store, conn, args)
             try:
@@ -2154,12 +4194,25 @@ def cmd_undo(args) -> tuple[dict, int]:
 
 
 def cmd_doctor(args) -> tuple[dict, int]:
-    """`td doctor [--rebuild]`：五维自愈巡检 / 强制冷重建。"""
+    """`td doctor [--rebuild] [--pending status|forward|abort] [--yes]`（D6 脱困闭环）。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
+    pending = str(getattr(args, "pending", "") or "")
+    yes = bool(getattr(args, "yes", False))
+    rebuild = bool(getattr(args, "rebuild", False))
+    if pending and rebuild:
+        raise InvalidInput("--rebuild 与 --pending 互斥（两类恢复动作不可同时执行）")
+    if yes and pending != "abort":
+        raise InvalidInput("--yes 仅可与 --pending abort 组合")
     with store.exclusive_lock():
-        result = _doctor_payload(store, None, args)
+        if pending == "status":
+            # 零写盘：在 ensure_store_healthy 之前分支，跳过自愈写盘过程
+            result = doctor_pending_action(store, "status", yes)
+        elif pending in ("forward", "abort"):
+            result = doctor_pending_action(store, pending, yes)
+        else:
+            result = _doctor_payload(store, None, args)
     return result, EXIT_OK
 
 
@@ -2446,12 +4499,18 @@ def cmd_use_locked(store, conn, args) -> dict:
             }
         if len(rows) == 1:
             payload = _mount_topic(store, conn, rows[0]["topic_id"])
+            payload["bound_knowledge"] = probe_knowledge_refs(
+                conn, payload["topic_id"]
+            )
+            payload = _attach_knowledge_inline(store, conn, payload, args)
             return _attach_mount_traces(store, conn, payload, args, {})
         listing = _list_page(conn, page=1, page_size=10, filter_kw=None, show_all=False)
         listing["hint"] = "回复序号挂载对应主题；或用 --page 翻页 / --filter 过滤后再挂载"
         return listing
     row = _resolve_topic_selector(conn, selector)
     payload = _mount_topic(store, conn, row["topic_id"])
+    payload["bound_knowledge"] = probe_knowledge_refs(conn, payload["topic_id"])
+    payload = _attach_knowledge_inline(store, conn, payload, args)
     return _attach_mount_traces(store, conn, payload, args, {})
 
 
@@ -2504,10 +4563,17 @@ def cmd_view_locked(store, conn, args) -> dict:
     topic_id = row["topic_id"]
     if not getattr(args, "history", False):
         md_path = store.topics_dir / f"{topic_id}.md"
-        return {
-            "status": "OK", "topic_id": topic_id,
-            "text": md_path.read_text(encoding="utf-8"),
-        }
+        text = md_path.read_text(encoding="utf-8")
+        payload = {"status": "OK", "topic_id": topic_id, "text": text}
+        payload["artifacts"] = probe_artifact_links(
+            parse_topic_md(text), Path.cwd()
+        )
+        payload["bound_knowledge"] = probe_knowledge_refs(conn, topic_id)
+        if getattr(args, "knowledge", False):
+            payload["knowledge"] = _bound_knowledge_texts(
+                store, conn, payload["bound_knowledge"]
+            )
+        return payload
     chain, _missing, _invalid = _walk_origin_chain(store, row["head_hop"], topic_id)
     if chain is not None:
         history = [
@@ -2576,13 +4642,33 @@ def cmd_match_locked(store, conn, args) -> dict:
     queries = getattr(args, "topic", None) or []
     recent = bool(getattr(args, "recent", False))
     tier = getattr(args, "tier", None)
+    scope = getattr(args, "scope", None) or "all"
     if recent and tier is not None:
         raise InvalidInput("--recent 与 --tier 不能同时使用")
+    if recent and scope == "knowledge":
+        raise InvalidInput("--recent 仅适用于主题分栏，不能与 --scope knowledge 同用")
     if not queries and not recent:
         raise InvalidInput("match 至少需要一个 --topic 查询词，或使用 --recent")
     trace_spec = getattr(args, "trace", None)
     if trace_spec is not None:
         _validate_trace_spec(trace_spec)
+    if scope == "knowledge":
+        tokens = set()
+        for query in queries:
+            tokens |= tokenize(query)
+        if not tokens:
+            raise InvalidInput("查询词没有可索引的词元")
+        if len(tokens) > MAX_QUERY_TOKENS:
+            raise InvalidInput(
+                f"查询词元数 {len(tokens)} 超过上限 {MAX_QUERY_TOKENS}"
+            )
+        cards, recall, hint = _knowledge_match_query(
+            conn, queries, tier or "all"
+        )
+        payload = {"status": "OK", "knowledge": cards, "recall": recall}
+        if hint is not None:
+            payload["hint"] = hint
+        return payload
     if recent:
         results = match_topics(conn, [], recent=True)
         recall = None
@@ -2641,6 +4727,18 @@ def cmd_match_locked(store, conn, args) -> dict:
         payload["recall"] = recall
         if hint is not None:
             payload["hint"] = hint
+    if scope == "all":
+        if recent:
+            payload["knowledge"] = []
+        else:
+            try:
+                cards, _recall, _hint = _knowledge_match_query(
+                    conn, queries, tier or "all"
+                )
+                payload["knowledge"] = cards
+            except MatchIndexUnavailable:
+                payload["knowledge"] = []
+                payload["knowledge_unavailable"] = True
     return payload
 
 
@@ -2698,3 +4796,1598 @@ def cmd_trace_locked(store, conn, args) -> dict:
     }
 
 
+
+
+# ---------- M6：td k delete / td k merge / td export / td import（C4/C5、F3/F4、QS-K6） ----------
+
+_KNOWLEDGE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _snapshot_tombstone_ledger(store, pre_files: dict, created: list) -> bool:
+    """把当前墓碑台账全文记入 undo pre_files；首次创建记入 created。
+
+    必须在任何台账写入之前调用；返回台账此前是否已存在。
+    """
+    if store.tombstones_path.is_file():
+        pre_files[str(store.tombstones_path)] = store.tombstones_path.read_text(
+            encoding="utf-8"
+        )
+        return True
+    created.append(str(store.tombstones_path))
+    return False
+
+
+def _tombstone_oid(kind: str, uid: str, last_rev_oid: str) -> str:
+    return f"tombstone:{kind}:{uid}@{last_rev_oid}"
+
+
+def _covered_oids_for_doc(doc) -> list:
+    oids = [
+        str(doc.head_rev_oid),
+        *[str(oid) for oid in doc.ancestor_oids],
+        *[str(oid) for oid in doc.parent_oids],
+    ]
+    return [oid for oid in dict.fromkeys(oids) if oid]
+
+
+def _interleave_ordered(*lists) -> list:
+    """保序交错去重（K_loc/K_in 双亲血统合流用，绝不乱序）。"""
+    out: list = []
+    seen: set = set()
+    length = max((len(items) for items in lists), default=0)
+    for index in range(length):
+        for items in lists:
+            if index >= len(items):
+                continue
+            item = str(items[index])
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out
+
+
+def _krev_names_for_oids(store, oids) -> list:
+    names: list = []
+    wanted = {str(oid)[3:19] for oid in oids if str(oid)}
+    if not wanted or not store.k_revs_dir.is_dir():
+        return names
+    for path in sorted(store.k_revs_dir.iterdir()):
+        if not path.is_file() or not path.name.startswith("krev-"):
+            continue
+        if not path.name.endswith(".md"):
+            continue
+        if path.name[5:-3] in wanted:
+            names.append(path.name)
+    return names
+
+
+def _knowledge_row_full(conn, k_uid: str):
+    return conn.execute(
+        "SELECT * FROM knowledge_docs WHERE k_uid=?", (str(k_uid),)
+    ).fetchone()
+
+
+def _knowledge_delete_refs(conn, k_uid: str) -> tuple[list, list]:
+    topics = [
+        {"topic_id": str(row["topic_id"]), "title": str(row["title"])}
+        for row in conn.execute(
+            "SELECT r.topic_id, t.title FROM topic_knowledge_refs r"
+            " JOIN topics t ON t.topic_id=r.topic_id"
+            " WHERE r.k_uid=? ORDER BY r.topic_id",
+            (str(k_uid),),
+        ).fetchall()
+    ]
+    knowledge = [
+        {"k_slug": str(row["k_slug"]), "rel_type": str(row["rel_type"])}
+        for row in conn.execute(
+            "SELECT d.k_slug, e.rel_type FROM knowledge_edges e"
+            " JOIN knowledge_docs d ON d.k_uid=e.src_k_uid"
+            " WHERE e.dst_k_uid=? ORDER BY d.k_slug, e.rel_type",
+            (str(k_uid),),
+        ).fetchall()
+    ]
+    return topics, knowledge
+
+
+def _k_delete_parse_expression(conn, expr: str) -> list:
+    """`2,4~6` / `keep 1,3` → `[(全局编号, row)]`（与 td k list 同序号空间）。"""
+    rows = _knowledge_indexed_rows(conn)
+    total = len(rows)
+    raw = str(expr).strip()
+    keep_mode = raw.startswith("keep ")
+    body = raw[len("keep "):].strip() if keep_mode else raw
+    if not body:
+        raise InvalidInput("删除表达式为空")
+    indices: set = set()
+    for chunk in body.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        matched = re.fullmatch(r"(\d+)~(\d+)", chunk)
+        if matched is not None:
+            lo, hi = int(matched.group(1)), int(matched.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            indices.update(range(lo, hi + 1))
+        elif chunk.isdigit():
+            indices.add(int(chunk))
+        else:
+            raise InvalidInput(f"删除表达式序号非法: {chunk!r}")
+    for index in indices:
+        if index < 1 or index > total:
+            raise InvalidInput(f"序号超出知识列表范围: {index}")
+    if keep_mode:
+        selected = [
+            (index, row) for index, row in enumerate(rows, 1)
+            if index not in indices
+        ]
+    else:
+        selected = [rows[index - 1] for index in sorted(indices)]
+    if not selected:
+        raise InvalidInput("表达式解析结果为空知识集")
+    return selected
+
+
+def _k_delete_doc(store, row):
+    doc = _load_knowledge_doc(store, str(row["k_slug"]))
+    if doc is not None:
+        return doc
+    raw_ancestors = ""
+    if "ancestor_oids_json" in row.keys():
+        raw_ancestors = str(row["ancestor_oids_json"] or "[]")
+    try:
+        ancestor_oids = json.loads(raw_ancestors or "[]")
+    except (TypeError, ValueError):
+        ancestor_oids = []
+    return KnowledgeDoc(
+        k_uid=str(row["k_uid"]),
+        k_slug=str(row["k_slug"]),
+        rev_seq=int(row["rev_seq"]),
+        head_rev_oid=str(row["head_rev_oid"]),
+        ancestor_oids=[str(oid) for oid in ancestor_oids if isinstance(oid, str)],
+    )
+
+
+def _k_delete_item(
+    store, conn, index: int, row, published: set, published_corrupt: bool = False
+) -> dict:
+    doc = _k_delete_doc(store, row)
+    covered = _covered_oids_for_doc(doc)
+    exported = published_corrupt or any(oid in published for oid in covered)
+    topics, knowledge = _knowledge_delete_refs(conn, str(row["k_uid"]))
+    return {
+        "index": index,
+        "k_uid": str(row["k_uid"]),
+        "k_slug": str(row["k_slug"]),
+        "title": str(row["title"]),
+        "domain": str(row["domain"]),
+        "rev_seq": int(row["rev_seq"]),
+        "head_rev_oid": str(row["head_rev_oid"]),
+        "exported": exported,
+        "referenced_by_topics": topics,
+        "referenced_by_knowledge": knowledge,
+        "exclusive_revs": _krev_names_for_oids(store, [str(doc.head_rev_oid)]),
+    }
+
+
+def _k_delete_payload(store, conn, args) -> dict:
+    expr = str(getattr(args, "expr", "") or "")
+    explicit = bool(getattr(args, "yes", False))
+    execute = explicit and not bool(getattr(args, "dry_run", False))
+    # 封板台账损坏不阻塞删除预览/执行（D7a 保守写墓碑；undo 侧恒拦截）
+    published, published_corrupt = read_published_oids(store)
+    if explicit:
+        slugs = [part.strip() for part in expr.split(",") if part.strip()]
+        if not slugs:
+            raise InvalidInput("--yes 需要显式 k_slug 列表")
+        indexed = {
+            str(row["k_slug"]): (index, row)
+            for index, row in _knowledge_indexed_rows(conn)
+        }
+        selected = []
+        for slug in slugs:
+            if _KNOWLEDGE_SLUG_RE.fullmatch(slug) is None:
+                raise InvalidInput(f"k_slug 非法: {slug!r}")
+            if slug not in indexed:
+                raise ItemNotFoundError(f"知识不存在: {slug}")
+            selected.append(indexed[slug])
+    else:
+        selected = _k_delete_parse_expression(conn, expr)
+
+    if not execute:
+        items = [
+            _k_delete_item(store, conn, index, row, published, published_corrupt)
+            for index, row in selected
+        ]
+        return {
+            "status": "OK", "dry_run": True, "count": len(items), "items": items,
+        }
+
+    ledger = read_tombstone_ledger_strict(store)
+    docs = {str(row["k_uid"]): _k_delete_doc(store, row) for _, row in selected}
+
+    def _exported(doc) -> bool:
+        # D7a：封板台账损坏期保守视为已导出；否则逐条命中封板集合
+        return published_corrupt or any(
+            oid in published for oid in _covered_oids_for_doc(doc)
+        )
+
+    needs_ledger = any(doc is not None and _exported(doc) for doc in docs.values())
+    plan = plan_k_cascade(conn, store, list(docs))
+    pre_files = dict(plan.pre_files)
+    created: list = []
+    if needs_ledger:
+        _snapshot_tombstone_ledger(store, pre_files, created)
+    expected_ledger_sha = file_sha256(store.tombstones_path)
+    apply_k_cascade(conn, plan)
+
+    tombstone_oids: list = []
+    written: list = []
+    krev_names: set = set()
+    for _, row in selected:
+        uid = str(row["k_uid"])
+        slug = str(row["k_slug"])
+        doc = docs[uid]
+        covered = _covered_oids_for_doc(doc)
+        krev_names.update(_krev_names_for_oids(store, [str(doc.head_rev_oid)]))
+        if not _exported(doc):
+            continue
+        entry = {
+            "kind": "knowledge",
+            "slug": slug,
+            "deleted_at": _utc_now(),
+            "max_rev_seq": int(doc.rev_seq),
+            "last_rev_oid": str(doc.head_rev_oid),
+            "covered_oids": covered,
+            "absorbed_uids": [str(item) for item in doc.absorbed_uids],
+            "merged_into_uid": "",
+        }
+        ledger[uid] = _merge_tombstone_entry(ledger.get(uid), entry)
+        upsert_tombstone_row(conn, uid, ledger[uid])
+        tombstone_oids.append(
+            _tombstone_oid("knowledge", uid, entry["last_rev_oid"])
+        )
+        written.append(slug)
+
+    uids = [str(row["k_uid"]) for _, row in selected]
+    undo_payload = {
+        "pre_files": pre_files, "post_hashes": {}, "created": created,
+        "deleted_uids": uids,
+    }
+    if tombstone_oids:
+        undo_payload["tombstone_oids"] = tombstone_oids
+    deferred = [Path(path) for path in plan.md_paths]
+    for name in sorted(krev_names):
+        path = store.k_revs_dir / name
+        if path.is_file():
+            deferred.append(path)
+    pending = None
+    if written:
+        # commit 前落盘：台账写入与 deferred 删除延后到 commit 成功之后
+        pending = {
+            "v": _TOMBSTONE_PENDING_VERSION,
+            "op": "k_delete",
+            "deleted_uids": uids,
+            "ledger": ledger,
+            "expected_ledger_sha": expected_ledger_sha,
+            "target_ledger_sha": sha256_text(serialize_tombstones_ledger(ledger)),
+            "deferred": [
+                {
+                    "path": _pending_rel_path(store, path),
+                    "expected_sha": file_sha256(path),
+                }
+                for path in deferred
+            ],
+        }
+        write_tombstone_pending(store, pending)
+    push_undo(conn, "k_delete", f"删除 {len(uids)} 篇知识", undo_payload)
+    result = {
+        "status": "OK",
+        "deleted": [str(row["k_slug"]) for _, row in selected],
+        "k_uids": uids,
+        "tombstones_written": written,
+        "exclusive_revs": sorted(krev_names),
+    }
+    if pending is not None:
+        result["_pending"] = pending
+    else:
+        result["_deferred"] = deferred
+    return result
+
+
+def cmd_k_delete(args) -> tuple[dict, int]:
+    """`td k delete <expr> [--dry-run] [--yes]`（--yes 仅接受显式 k_slug 列表）。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
+        try:
+            result = _k_delete_payload(store, conn, args)
+            pending = result.pop("_pending", None)
+            deferred = result.pop("_deferred", [])
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        if pending is not None:
+            complete_tombstone_pending(store, pending)
+        else:
+            for path in deferred:
+                path.unlink(missing_ok=True)
+    return result, EXIT_OK
+
+
+def _k_merge_payload(store, conn, args) -> dict:
+    src_slug = str(getattr(args, "src", "") or "")
+    dst_slug = str(getattr(args, "dst", "") or "")
+    for slug in (src_slug, dst_slug):
+        if _KNOWLEDGE_SLUG_RE.fullmatch(slug) is None:
+            raise InvalidInput(f"k_slug 非法: {slug!r}")
+    if src_slug == dst_slug:
+        raise InvalidInput("merge 源与目标不能相同")
+    src_row = conn.execute(
+        "SELECT * FROM knowledge_docs WHERE k_slug=?", (src_slug,)
+    ).fetchone()
+    dst_row = conn.execute(
+        "SELECT * FROM knowledge_docs WHERE k_slug=?", (dst_slug,)
+    ).fetchone()
+    if src_row is None:
+        raise ItemNotFoundError(f"知识不存在: {src_slug}")
+    if dst_row is None:
+        raise ItemNotFoundError(f"知识不存在: {dst_slug}")
+    published, published_corrupt = read_published_oids(store)
+    ledger = read_tombstone_ledger_strict(store)
+
+    src_doc = _load_knowledge_md(store, src_row)
+    dst_doc = _load_knowledge_md(store, dst_row)
+    src_covered = _covered_oids_for_doc(src_doc)
+    src_exported = published_corrupt or any(
+        oid in published for oid in src_covered
+    )
+
+    rev_seq = max(int(dst_doc.rev_seq), int(src_doc.rev_seq)) + 1
+    parent_oids = [str(dst_doc.head_rev_oid)]
+    if str(src_doc.head_rev_oid) not in parent_oids:
+        parent_oids.append(str(src_doc.head_rev_oid))
+    ancestor_oids = list(
+        dict.fromkeys(
+            [
+                *parent_oids,
+                *_interleave_ordered(
+                    [str(dst_doc.head_rev_oid), *dst_doc.ancestor_oids],
+                    [str(src_doc.head_rev_oid), *src_doc.ancestor_oids],
+                ),
+            ]
+        )
+    )[:16]
+    absorbed: list = []
+    for uid in [
+        *dst_doc.absorbed_uids, str(src_doc.k_uid), *src_doc.absorbed_uids,
+    ]:
+        text = str(uid)
+        if text and text not in absorbed:
+            absorbed.append(text)
+
+    merged = KnowledgeDoc(
+        schema_version=dst_doc.schema_version,
+        k_uid=str(dst_doc.k_uid),
+        k_slug=str(dst_doc.k_slug),
+        rev_seq=rev_seq,
+        title=str(dst_doc.title),
+        domain=str(dst_doc.domain),
+        aliases=list(dst_doc.aliases),
+        summary=str(dst_doc.summary),
+        valid_for=str(dst_doc.valid_for),
+        parent_oids=parent_oids,
+        ancestor_oids=ancestor_oids,
+        absorbed_uids=absorbed,
+        sec_last_rev={},
+        updated_at=_utc_now(),
+        last_actor=_normalize_actor(getattr(args, "actor", None)),
+        last_model=_normalize_model(getattr(args, "model", None)),
+        relations=list(dst_doc.relations),
+        origin_topics=list(dst_doc.origin_topics),
+        sections=_clone_sections(dst_doc.sections),
+        frontmatter_extra=dict(dst_doc.frontmatter_extra),
+    )
+    merged.sec_last_rev = {
+        str(section.sec_id): dict(
+            dst_doc.sec_last_rev.get(section.sec_id)
+            or {"rev_oid": dst_doc.head_rev_oid, "rev_seq": dst_doc.rev_seq}
+        )
+        for section in merged.sections
+    }
+    normalized, md_text, krev_text, new_oid = _finalize_knowledge_doc(
+        merged, dst_doc, rev_seq=rev_seq
+    )
+
+    dst_md_path = store.knowledge_dir / f"{dst_slug}.md"
+    src_md_path = store.knowledge_dir / f"{src_slug}.md"
+    old_dst_md = dst_md_path.read_text(encoding="utf-8")
+    pre_files = {
+        str(dst_md_path): old_dst_md,
+        str(src_md_path): src_md_path.read_text(encoding="utf-8"),
+    }
+    created: list = []
+    if src_exported:
+        _snapshot_tombstone_ledger(store, pre_files, created)
+    krev_path = store.k_revs_dir / krev_file_name(new_oid)
+    created_krev = not krev_path.is_file()
+    if created_krev:
+        created.append(str(krev_path))
+    krev_path.parent.mkdir(parents=True, exist_ok=True)
+    old_dst_md_sha = file_sha256(dst_md_path)
+    expected_ledger_sha = file_sha256(store.tombstones_path)
+
+    written: list = []
+    tombstone_oids: list = []
+    if src_exported:
+        entry = {
+            "kind": "knowledge",
+            "slug": src_slug,
+            "deleted_at": _utc_now(),
+            "max_rev_seq": int(src_doc.rev_seq),
+            "last_rev_oid": str(src_doc.head_rev_oid),
+            "covered_oids": src_covered,
+            "absorbed_uids": [str(item) for item in src_doc.absorbed_uids],
+            "merged_into_uid": str(dst_doc.k_uid),
+        }
+        ledger[str(src_doc.k_uid)] = _merge_tombstone_entry(
+            ledger.get(str(src_doc.k_uid)), entry
+        )
+        written.append(src_slug)
+        tombstone_oids.append(
+            _tombstone_oid("knowledge", str(src_doc.k_uid), str(src_doc.head_rev_oid))
+        )
+
+    # 先落盘 v:2 journal（含 dst 恢复信息与双端指纹），再写 dst 文件——commit 可回滚
+    pending = {
+        "v": _TOMBSTONE_PENDING_VERSION,
+        "op": "k_merge",
+        "dst_k_uid": str(dst_doc.k_uid),
+        "dst_slug": dst_slug,
+        "new_rev_oid": new_oid,
+        "old_dst_md_path": _pending_rel_path(store, dst_md_path),
+        "old_dst_md": old_dst_md,
+        "old_dst_md_sha": old_dst_md_sha,
+        "new_dst_md_sha": sha256_text(md_text),
+        "new_krev_path": _pending_rel_path(store, krev_path),
+        "created_krev": created_krev,
+        "new_krev_sha": sha256_text(krev_text),
+        "deleted_uids": [str(src_doc.k_uid)],
+        "ledger": ledger if src_exported else {},
+        "deferred": [
+            {
+                "path": _pending_rel_path(store, src_md_path),
+                "expected_sha": file_sha256(src_md_path),
+            }
+        ],
+    }
+    if src_exported:
+        pending["expected_ledger_sha"] = expected_ledger_sha
+        pending["target_ledger_sha"] = sha256_text(
+            serialize_tombstones_ledger(ledger)
+        )
+    write_tombstone_pending(store, pending)
+
+    atomic_write_text(krev_path, krev_text)
+    atomic_write_text(dst_md_path, md_text)
+    stat = dst_md_path.stat()
+    upsert_knowledge_doc(
+        conn, normalized, sha256_text(md_text), stat.st_mtime_ns, stat.st_size
+    )
+    plan_src = plan_k_cascade(conn, store, [str(src_doc.k_uid)])
+    apply_k_cascade(conn, plan_src)
+    if src_exported:
+        upsert_tombstone_row(conn, str(src_doc.k_uid), ledger[str(src_doc.k_uid)])
+
+    summary = str(getattr(args, "summary", "") or f"并入 {dst_slug}")
+    undo_payload = {
+        "pre_files": pre_files,
+        "post_hashes": {str(dst_md_path): sha256_text(md_text)},
+        "created": created,
+        "new_krev_oid": new_oid,
+        "merged_from": src_slug,
+    }
+    if tombstone_oids:
+        undo_payload["tombstone_oids"] = tombstone_oids
+    push_undo(conn, "k_merge", summary, undo_payload)
+    return {
+        "status": "OK",
+        "src": src_slug,
+        "dst": dst_slug,
+        "dst_k_uid": str(dst_doc.k_uid),
+        "rev_seq": rev_seq,
+        "head_rev_oid": new_oid,
+        "base_sha": sha256_text(md_text),
+        "absorbed_uids": [str(item) for item in normalized.absorbed_uids],
+        "src_exported": src_exported,
+        "tombstones_written": written,
+        "echo": (
+            f"⚓ TopicDock-K: {dst_slug} "
+            f"({new_oid[3:9]}@{sha256_text(md_text)[:6]})"
+        ),
+        "_pending": pending,
+    }
+
+
+def cmd_k_merge(args) -> tuple[dict, int]:
+    """`td k merge <src_slug> <dst_slug> [--summary] [--actor] [--model]`。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
+        try:
+            result = _k_merge_payload(store, conn, args)
+            pending = result.pop("_pending", None)
+            deferred = result.pop("_deferred", [])
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        if pending is not None:
+            complete_tombstone_pending(store, pending)
+        else:
+            for path in deferred:
+                path.unlink(missing_ok=True)
+    return result, EXIT_OK
+
+
+# ---------- td export（graph / bagit） ----------
+
+
+def _collect_knowledge_export(store, conn, domain=None) -> list:
+    sql = f"SELECT {_KNOWLEDGE_COLUMNS} FROM knowledge_docs"
+    params: list = []
+    if domain:
+        sql += " WHERE domain=?"
+        params.append(str(domain))
+    sql += " ORDER BY k_slug"
+    out: list = []
+    for row in conn.execute(sql, params).fetchall():
+        path = store.knowledge_dir / f"{row['k_slug']}.md"
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        try:
+            doc = parse_knowledge_md(text)
+        except (ValueError, TypeError):
+            continue
+        out.append({"row": row, "doc": doc, "text": text})
+    return out
+
+
+def _collect_topic_export(store, conn) -> tuple[list, list]:
+    topics: list = []
+    hops: dict = {}
+    for row in conn.execute(
+        "SELECT topic_id, head_hop FROM topics ORDER BY topic_id"
+    ).fetchall():
+        topic_id = str(row["topic_id"])
+        md_path = store.topics_dir / f"{topic_id}.md"
+        if not md_path.is_file():
+            continue
+        topics.append((topic_id, md_path.read_text(encoding="utf-8")))
+        reachable = _reachable_hops(store, str(row["head_hop"]))
+        if reachable is None:
+            continue
+        for hop_id, loaded in reachable.items():
+            hops[str(hop_id)] = loaded
+    return topics, [
+        (hop_id, loaded) for hop_id, loaded in sorted(hops.items())
+    ]
+
+
+def _publish_exported_oids(store, knowledge, hop_entries, ledger) -> int:
+    oids: list = []
+    for item in knowledge:
+        oid = str(item["doc"].head_rev_oid)
+        if oid:
+            oids.append(oid)
+    for _hop_id, loaded in hop_entries:
+        try:
+            oids.append(compute_hop_oid(loaded.hop))
+        except ValueError:
+            continue
+    for uid, entry in ledger.items():
+        kind = str(entry.get("kind", ""))
+        last = str(entry.get("last_rev_oid", ""))
+        if kind and last:
+            oids.append(_tombstone_oid(kind, str(uid), last))
+    if not oids:
+        return 0
+    mark_published_oids(store, oids)
+    return len(set(oids))
+
+
+def _write_export_files(out: Path, files: dict) -> None:
+    for rel_path, text in files.items():
+        target = out / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, text)
+
+
+def _graph_manifest(files: dict) -> str:
+    lines = []
+    for rel_path in sorted(files):
+        digest = hashlib.sha256(files[rel_path].encode("utf-8")).hexdigest()
+        lines.append(f"{digest}  {rel_path}")
+    return "\n".join(lines) + "\n"
+
+
+def _moc_mermaid(entries, edges) -> str:
+    ids = {entry["k_uid"]: f"n{index}" for index, entry in enumerate(entries)}
+    lines = ["```mermaid", "graph LR"]
+    for entry in entries:
+        lines.append(f'  {ids[entry["k_uid"]]}["{entry["k_slug"]}"]')
+    for edge in edges:
+        if edge["source"] in ids and edge["target"] in ids:
+            lines.append(
+                f'  {ids[edge["source"]]} -->|{edge["rel_type"]}| '
+                f'{ids[edge["target"]]}'
+            )
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def _export_graph_payload(store, conn, args, out: Path) -> dict:
+    scope = str(getattr(args, "scope", None) or "all")
+    domain = getattr(args, "domain", None)
+    wikilinks = bool(getattr(args, "wikilinks", False))
+    knowledge = (
+        _collect_knowledge_export(store, conn, domain)
+        if scope in ("all", "knowledge") else []
+    )
+    topic_entries, hop_entries = (
+        _collect_topic_export(store, conn) if scope in ("all", "topic") else ([], [])
+    )
+
+    files: dict = {}
+    for item in knowledge:
+        files[f"knowledge/{item['doc'].k_slug}.md"] = item["text"]
+    for topic_id, text in topic_entries:
+        files[f"topics/{topic_id}.md"] = text
+    for hop_id, loaded in hop_entries:
+        files[f"hops/{hop_file_name(str(hop_id))}"] = loaded.path.read_text(
+            encoding="utf-8"
+        )
+    ledger = read_tombstone_ledger_strict(store)
+    if ledger:
+        files["tombstones/index.json"] = serialize_tombstones_ledger(ledger)
+
+    nodes: list = []
+    edges: list = []
+    by_domain: dict = {}
+    for item in knowledge:
+        doc = item["doc"]
+        nodes.append({
+            "id": str(doc.k_uid), "kind": "knowledge", "slug": str(doc.k_slug),
+            "title": str(doc.title), "domain": str(doc.domain),
+        })
+        by_domain.setdefault(str(doc.domain), []).append(doc)
+        for relation in doc.relations:
+            edges.append({
+                "source": str(doc.k_uid),
+                "target": str(relation.get("target_uid", "")),
+                "rel_type": str(relation.get("type", "")),
+            })
+    for topic_id, _text in topic_entries:
+        nodes.append({"id": topic_id, "kind": "topic", "slug": topic_id})
+    files["graph.json"] = json.dumps(
+        {"nodes": nodes, "edges": edges}, ensure_ascii=False, indent=2
+    ) + "\n"
+
+    for domain_name, docs in by_domain.items():
+        entries = [
+            {
+                "k_uid": str(doc.k_uid), "k_slug": str(doc.k_slug),
+                "title": str(doc.title), "summary": str(doc.summary),
+            }
+            for doc in docs
+        ]
+        lines = [f"# {domain_name} 知识地图 (MOC)", ""]
+        for entry in entries:
+            link = (
+                f"[[{entry['k_slug']}]]" if wikilinks
+                else f"[{entry['title']}](knowledge/{entry['k_slug']}.md)"
+            )
+            lines.append(f"- {link} — {entry['summary']}")
+        lines.append("")
+        lines.append(_moc_mermaid(entries, edges))
+        files[f"_MOC-{domain_name}.md"] = "\n".join(lines) + "\n"
+        files[f"mermaid/{domain_name}.mmd"] = _moc_mermaid(entries, edges) + "\n"
+
+    files["manifest-sha256.txt"] = _graph_manifest(files)
+    _write_export_files(out, files)
+    return {
+        "status": "OK", "format": "graph", "out": str(out), "scope": scope,
+        "knowledge": len(knowledge), "topics": len(topic_entries),
+        "hops": len(hop_entries), "graph": True,
+    }
+
+
+def _export_bagit_payload(store, conn, args, out: Path) -> dict:
+    scope = str(getattr(args, "scope", None) or "all")
+    domain = getattr(args, "domain", None)
+    knowledge = (
+        _collect_knowledge_export(store, conn, domain)
+        if scope in ("all", "knowledge") else []
+    )
+    topic_entries, hop_entries = (
+        _collect_topic_export(store, conn) if scope in ("all", "topic") else ([], [])
+    )
+    ledger = read_tombstone_ledger_strict(store)
+
+    payload_files: dict = {}
+    for item in knowledge:
+        payload_files[f"knowledge/{item['doc'].k_slug}.md"] = item["text"]
+    for topic_id, text in topic_entries:
+        payload_files[f"topics/{topic_id}.md"] = text
+    for hop_id, loaded in hop_entries:
+        payload_files[f"hops/{hop_file_name(str(hop_id))}"] = loaded.path.read_text(
+            encoding="utf-8"
+        )
+    payload_files["tombstones/index.json"] = serialize_tombstones_ledger(ledger)
+
+    manifest_lines = []
+    payload_bytes = 0
+    for rel_path in sorted(payload_files):
+        text = payload_files[rel_path]
+        payload_bytes += len(text.encode("utf-8"))
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        manifest_lines.append(f"{digest}  data/{rel_path}")
+        target = out / "data" / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, text)
+
+    bagit_txt = "BagIt-Version: 1.0\nTag-File-Character-Encoding: UTF-8\n"
+    bag_info = (
+        "Bag-Software-Agent: topicdock\n"
+        f"Bagging-Date: {_utc_now()[:10]}\n"
+        f"Payload-Oxum: {payload_bytes}.{len(payload_files)}\n"
+    )
+    manifest_text = "\n".join(manifest_lines) + "\n"
+    out.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out / "bagit.txt", bagit_txt)
+    atomic_write_text(out / "bag-info.txt", bag_info)
+    atomic_write_text(out / "manifest-sha256.txt", manifest_text)
+    tag_lines = []
+    for name, text in (
+        ("bagit.txt", bagit_txt),
+        ("bag-info.txt", bag_info),
+        ("manifest-sha256.txt", manifest_text),
+    ):
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        tag_lines.append(f"{digest}  {name}")
+    atomic_write_text(out / "tagmanifest-sha256.txt", "\n".join(tag_lines) + "\n")
+
+    sealed = _publish_exported_oids(store, knowledge, hop_entries, ledger)
+    return {
+        "status": "OK", "format": "bagit", "out": str(out), "scope": scope,
+        "knowledge": len(knowledge), "topics": len(topic_entries),
+        "hops": len(hop_entries), "sealed_oids": sealed, "graph": False,
+    }
+
+
+def _export_payload(store, conn, args) -> dict:
+    out = Path(str(getattr(args, "out", "") or "")).expanduser().resolve()
+    fmt = str(getattr(args, "format", None) or "graph")
+    if fmt not in ("graph", "bagit"):
+        raise InvalidInput(f"未知导出格式: {fmt!r}")
+    # 旧文件不得混入新导出包：要求目标目录不存在或为空
+    if out.exists():
+        if not out.is_dir():
+            raise InvalidInput(f"导出目标不是目录: {out}")
+        if any(out.iterdir()):
+            raise InvalidInput(f"导出目录非空：{out}（请使用空目录）")
+    out.mkdir(parents=True, exist_ok=True)
+    if fmt == "graph":
+        return _export_graph_payload(store, conn, args, out)
+    return _export_bagit_payload(store, conn, args, out)
+
+
+def cmd_export(args) -> tuple[dict, int]:
+    """`td export --out <dir> [--scope] [--domain] [--format graph|bagit] [--wikilinks]`。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
+        try:
+            result = _export_payload(store, conn, args)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return result, EXIT_OK
+
+
+# ---------- td import（manifest 校验 → A 墓碑合并传播 → B 过滤 → C 合流） ----------
+
+
+def _verify_import_manifest(base_dir: Path) -> set:
+    """校验 manifest 并返回已验证文件的绝对路径集（RFC 8493 允许任意空白分隔）。"""
+    manifest = base_dir / "manifest-sha256.txt"
+    if not manifest.is_file():
+        raise InvalidInput("导入包缺少 manifest-sha256.txt")
+    root = base_dir.resolve()
+    verified: set = set()
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[1].strip():
+            raise InvalidInput(f"manifest 行非法: {line!r}")
+        digest, rel_path = parts[0], parts[1].strip()
+        if len(digest) != 64 or any(
+            char not in "0123456789abcdefABCDEF" for char in digest
+        ):
+            raise InvalidInput(f"manifest 摘要非法: {line!r}")
+        target = (base_dir / rel_path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            raise InvalidInput(f"manifest 路径越界: {rel_path}")
+        if not target.is_file():
+            raise InvalidInput(f"manifest 指向缺失文件: {rel_path}")
+        actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual != digest.lower():
+            raise InvalidInput(f"manifest 校验失败: {rel_path}")
+        verified.add(target)
+    if not verified:
+        raise InvalidInput("manifest 为空")
+    return verified
+
+
+def _reject_unlisted_payload(base_dir: Path, root: Path, verified: set) -> None:
+    """全量对账：bagit 递归校验 `data/`，graph 递归校验 payload root。
+
+    拒绝任何未列入 manifest 的文件（防额外/stale 文件免 digest 生效，满足
+    RFC 8493 §2.1.3/§3 完整 bag）；graph 仅豁免 manifest 自身。
+    """
+    base = base_dir.resolve()
+    if root.resolve() != base:
+        for path in root.rglob("*"):
+            if path.is_file() and path.resolve() not in verified:
+                raise InvalidInput(
+                    f"导入包含未列入 manifest 的文件: "
+                    f"{path.relative_to(root)}"
+                )
+        return
+    allowed = {(base_dir / "manifest-sha256.txt").resolve()}
+    for path in base_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved in verified or resolved in allowed:
+            continue
+        raise InvalidInput(
+            f"导入包含未列入 manifest 的文件: {path.relative_to(base_dir)}"
+        )
+
+
+def _import_payload_root(base_dir: Path) -> Path:
+    data_dir = base_dir / "data"
+    return data_dir if data_dir.is_dir() else base_dir
+
+
+def _read_import_ledger(root: Path) -> dict:
+    """严格读取导入包墓碑台账：与本地 `read_tombstones_ledger` 同口径失败关闭。
+
+    版本必须是 `int` 且严格 `== 1`（`True == 1` 被拒绝），每条 entry 必须是对象；
+    任何非法条目都不得被静默过滤后继续导入。
+    """
+    path = root / "tombstones" / "index.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise InvalidInput(f"导入包墓碑台账损坏: {exc}")
+    if not isinstance(data, dict):
+        raise InvalidInput("导入包墓碑台账结构非法")
+    version = data.get("v")
+    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+        raise InvalidInput("导入包墓碑台账版本非法")
+    raw = data.get("tombstones", {})
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise InvalidInput("导入包墓碑台账结构非法")
+    out: dict = {}
+    for uid, entry in raw.items():
+        if not isinstance(entry, dict):
+            raise InvalidInput(f"导入包墓碑条目非对象: {uid}")
+        out[str(uid)] = entry
+    return out
+
+
+def _read_import_knowledge(root: Path, verified: set) -> list:
+    directory = root / "knowledge"
+    if not directory.is_dir():
+        return []
+    out: list = []
+    for path in sorted(directory.glob("*.md")):
+        if path.resolve() not in verified:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+            doc = parse_knowledge_md(text)
+        except (OSError, ValueError, TypeError):
+            continue
+        if compute_krev_oid(doc) != str(doc.head_rev_oid):
+            continue
+        out.append(doc)
+    return out
+
+
+def _read_import_topics(root: Path, verified: set) -> tuple[list, dict]:
+    topics: list = []
+    hops: dict = {}
+    hops_dir = root / "hops"
+    if hops_dir.is_dir():
+        for path in sorted(hops_dir.glob("*.md")):
+            if path.resolve() not in verified:
+                continue
+            try:
+                hops[path.name] = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+    for path in sorted((root / "topics").glob("*.md")) if (root / "topics").is_dir() else []:
+        if path.resolve() not in verified:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+            doc = parse_topic_md(text)
+        except (OSError, ValueError, TypeError):
+            continue
+        topics.append((str(doc.topic_id), text, str(doc.head_hop)))
+    return topics, hops
+
+
+def _head_hop_oid(hops: dict, head_hop: str):
+    if not head_hop:
+        return None
+    text = hops.get(hop_file_name(str(head_hop)))
+    if text is None:
+        return None
+    try:
+        return compute_hop_oid(parse_hop_md(text))
+    except (ValueError, TypeError):
+        return None
+
+
+def _union_relations(left, right) -> list:
+    out: list = []
+    seen: set = set()
+    for relation in [*left, *right]:
+        key = (str(relation.get("type", "")), str(relation.get("target_uid", "")))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(relation))
+    return out
+
+
+def _union_origins(left, right) -> list:
+    out: list = []
+    seen: set = set()
+    for origin in [*left, *right]:
+        key = str(origin.get("topic_uid", "")) or str(origin.get("topic_id", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(origin))
+    return out
+
+
+def _append_review_note(section) -> KnowledgeSection:
+    note = "--- [并发修订待合流] ---\n（另一侧已删除本节的并发修订已保留，请人工复核）"
+    body = section.body + ("\n" if section.body else "") + note
+    return KnowledgeSection(
+        sec_id=str(section.sec_id),
+        title=str(section.title),
+        role=str(section.role),
+        insight=str(section.insight),
+        body=body,
+        examples=[dict(example) for example in section.examples],
+    )
+
+
+def _fold_section_examples(section) -> str:
+    lines = []
+    for example in section.examples:
+        lines.append(
+            "典型例证 (并入): "
+            f"{example.get('title', '')} — {example.get('scenario', '')} / "
+            f"{example.get('takeaway', '')}"
+        )
+    return "\n".join(lines)
+
+
+def _merge_imported_doc(loc, inc):
+    """并发分叉文档/章节级确定性合流（N5/N5a/N5b）。返回 (doc, md_text)。"""
+    def order_key(doc):
+        return (int(doc.rev_seq), str(doc.updated_at), str(doc.head_rev_oid))
+
+    winner, loser = (loc, inc) if order_key(loc) >= order_key(inc) else (inc, loc)
+    merge_rev_seq = max(int(loc.rev_seq), int(inc.rev_seq)) + 1
+    parent_oids = [str(loc.head_rev_oid), str(inc.head_rev_oid)]
+    ancestor_oids = list(
+        dict.fromkeys(
+            [
+                *parent_oids,
+                *_interleave_ordered(
+                    [str(winner.head_rev_oid), *winner.ancestor_oids],
+                    [str(loser.head_rev_oid), *loser.ancestor_oids],
+                ),
+            ]
+        )
+    )[:16]
+    aliases: list = []
+    for alias in [*winner.aliases, *loser.aliases]:
+        if alias not in aliases:
+            aliases.append(alias)
+    aliases = aliases[:6]
+    absorbed: list = []
+    for uid in [*winner.absorbed_uids, *loser.absorbed_uids]:
+        if uid not in absorbed:
+            absorbed.append(uid)
+
+    loc_by = {section.sec_id: section for section in loc.sections}
+    inc_by = {section.sec_id: section for section in inc.sections}
+    loc_anc = set(loc.ancestor_oids) | set(loc.parent_oids) | {loc.head_rev_oid}
+    inc_anc = set(inc.ancestor_oids) | set(inc.parent_oids) | {inc.head_rev_oid}
+    order = list(
+        dict.fromkeys(
+            [section.sec_id for section in loc.sections]
+            + [section.sec_id for section in inc.sections]
+        )
+    )
+
+    sections: list = []
+    sec_revs: dict = {}
+    conflicts: set = set()
+
+    def loc_sec_rev(sec_id):
+        return str((loc.sec_last_rev.get(sec_id) or {}).get("rev_oid", ""))
+
+    def inc_sec_rev(sec_id):
+        return str((inc.sec_last_rev.get(sec_id) or {}).get("rev_oid", ""))
+
+    def section_key(doc, sec_id):
+        """N5a 章节级胜负键：sec_last_rev.rev_seq → updated_at → rev_oid。"""
+        entry = doc.sec_last_rev.get(sec_id) or {}
+        try:
+            seq = int(entry.get("rev_seq", doc.rev_seq) or doc.rev_seq)
+        except (TypeError, ValueError):
+            seq = int(doc.rev_seq)
+        return (
+            seq,
+            str(doc.updated_at),
+            str(entry.get("rev_oid", "")),
+            str(doc.head_rev_oid),
+        )
+
+    for sec_id in order:
+        loc_sec = loc_by.get(sec_id)
+        inc_sec = inc_by.get(sec_id)
+        if loc_sec is not None and inc_sec is not None:
+            l_rev, i_rev = loc_sec_rev(sec_id), inc_sec_rev(sec_id)
+            if l_rev == i_rev:
+                sections.append(loc_sec)
+                sec_revs[sec_id] = dict(
+                    loc.sec_last_rev.get(sec_id)
+                    or {"rev_oid": l_rev, "rev_seq": int(loc.rev_seq)}
+                )
+            elif l_rev and l_rev in inc_anc:
+                sections.append(inc_sec)
+                sec_revs[sec_id] = dict(
+                    inc.sec_last_rev.get(sec_id)
+                    or {"rev_oid": i_rev, "rev_seq": int(inc.rev_seq)}
+                )
+            elif i_rev and i_rev in loc_anc:
+                sections.append(loc_sec)
+                sec_revs[sec_id] = dict(
+                    loc.sec_last_rev.get(sec_id)
+                    or {"rev_oid": l_rev, "rev_seq": int(loc.rev_seq)}
+                )
+            else:
+                w_sec, l_sec = (
+                    (loc_sec, inc_sec)
+                    if section_key(loc, sec_id) >= section_key(inc, sec_id)
+                    else (inc_sec, loc_sec)
+                )
+                extra = [l_sec.body] if l_sec.body else []
+                for example in l_sec.examples:
+                    extra.append(
+                        "典型例证 (并发并入): "
+                        f"{example.get('title', '')} — "
+                        f"{example.get('scenario', '')} / "
+                        f"{example.get('takeaway', '')}"
+                    )
+                body = w_sec.body
+                if extra:
+                    body = body + "\n--- [并发修订待合流] ---\n" + "\n".join(extra)
+                sections.append(
+                    KnowledgeSection(
+                        sec_id=str(w_sec.sec_id),
+                        title=str(w_sec.title),
+                        role=str(w_sec.role),
+                        insight=str(w_sec.insight),
+                        body=body,
+                        examples=[dict(example) for example in w_sec.examples],
+                    )
+                )
+                conflicts.add(sec_id)
+        elif inc_sec is None:
+            l_rev = loc_sec_rev(sec_id)
+            if l_rev and l_rev in inc_anc:
+                continue  # 对端已见该节修订后删除 → 采纳删除
+            if str(inc.head_rev_oid) in loc_anc:
+                # 本地是对端的后代：对端从未拥有该节 → 单侧新增，保留且不附冲突注记
+                sections.append(loc_sec)
+                sec_revs[sec_id] = dict(
+                    loc.sec_last_rev.get(sec_id)
+                    or {"rev_oid": l_rev, "rev_seq": int(loc.rev_seq)}
+                )
+            else:
+                sections.append(_append_review_note(loc_sec))
+                conflicts.add(sec_id)
+        else:  # loc_sec is None
+            i_rev = inc_sec_rev(sec_id)
+            if i_rev and i_rev in loc_anc:
+                continue  # 本地已见该节修订后删除 → 采纳删除
+            if str(loc.head_rev_oid) in inc_anc:
+                sections.append(inc_sec)
+                sec_revs[sec_id] = dict(
+                    inc.sec_last_rev.get(sec_id)
+                    or {"rev_oid": i_rev, "rev_seq": int(inc.rev_seq)}
+                )
+            else:
+                sections.append(_append_review_note(inc_sec))
+                conflicts.add(sec_id)
+
+    if len(sections) > 8:
+        keep = sections[:8]
+        overflow = sections[8:]
+        tail_lines: list = []
+        for section in overflow:
+            tail_lines.append("")
+            tail_lines.append(f"## {section.title} (并入)")
+            if section.body:
+                tail_lines.append(section.body)
+            extra = _fold_section_examples(section)
+            if extra:
+                tail_lines.append(extra)
+        last = keep[7]
+        keep[7] = KnowledgeSection(
+            sec_id=str(last.sec_id),
+            title=str(last.title),
+            role=str(last.role),
+            insight=str(last.insight),
+            body=last.body + "\n" + "\n".join(tail_lines),
+            examples=[dict(example) for example in last.examples],
+        )
+        sections = keep
+        # N5b：第 8 节承载折叠内容后必须标记为本次合流修订，否则其旧 rev 会被
+        # 后代分支误判为祖先并整节替换，导致折叠内容静默丢失。
+        conflicts.add(str(keep[7].sec_id))
+
+    doc = KnowledgeDoc(
+        schema_version=winner.schema_version,
+        k_uid=str(loc.k_uid),
+        k_slug=str(loc.k_slug),
+        rev_seq=merge_rev_seq,
+        title=str(winner.title),
+        domain=str(winner.domain),
+        aliases=aliases,
+        summary=str(winner.summary),
+        valid_for=str(winner.valid_for),
+        parent_oids=parent_oids,
+        ancestor_oids=ancestor_oids,
+        absorbed_uids=absorbed,
+        sec_last_rev={},
+        updated_at=_utc_now(),
+        last_actor=str(winner.last_actor),
+        last_model=str(winner.last_model),
+        relations=_union_relations(winner.relations, loser.relations),
+        origin_topics=_union_origins(winner.origin_topics, loser.origin_topics),
+        sections=sections,
+        frontmatter_extra=dict(winner.frontmatter_extra),
+    )
+    for section in doc.sections:
+        if section.sec_id in conflicts or section.sec_id not in sec_revs:
+            doc.sec_last_rev[section.sec_id] = {
+                "rev_oid": "", "rev_seq": merge_rev_seq,
+            }
+        else:
+            doc.sec_last_rev[section.sec_id] = sec_revs[section.sec_id]
+    validate_knowledge_doc(doc)
+    oid = compute_krev_oid(doc)
+    doc.head_rev_oid = oid
+    for sec_id in conflicts:
+        if sec_id in doc.sec_last_rev:
+            doc.sec_last_rev[sec_id] = {"rev_oid": oid, "rev_seq": merge_rev_seq}
+    normalized = parse_knowledge_md(render_knowledge_md(doc))
+    if str(normalized.head_rev_oid) != oid:
+        raise InvalidInput("导入合流 17 键回合恒等校验失败")
+    return normalized, render_knowledge_md(normalized)
+
+
+def _unique_k_slug(conn, slug: str, k_uid: str) -> str:
+    """撞名消歧：`<slug>-<uid[:6]>`（必要时加长），保证 ≤64 且全局唯一。"""
+    base = re.sub(r"[^a-z0-9-]", "-", str(slug)).strip("-") or "knowledge"
+    if conn.execute(
+        "SELECT 1 FROM knowledge_docs WHERE k_slug=?", (base,)
+    ).fetchone() is None:
+        return base
+    row = conn.execute(
+        "SELECT k_uid FROM knowledge_docs WHERE k_slug=?", (base,)
+    ).fetchone()
+    if row is not None and str(row["k_uid"]) == str(k_uid):
+        return base
+    for length in (6, 8, 10, 12, 16):
+        candidate = f"{base[: 63 - length - 1]}-{str(k_uid)[:length]}"
+        row = conn.execute(
+            "SELECT k_uid FROM knowledge_docs WHERE k_slug=?", (candidate,)
+        ).fetchone()
+        if row is None or str(row["k_uid"]) == str(k_uid):
+            return candidate
+    return f"{base[:40]}-{str(k_uid)[:16]}"
+
+
+def _with_slug(doc, new_slug: str):
+    if str(doc.k_slug) == new_slug:
+        return doc, render_knowledge_md(doc)
+    clone = KnowledgeDoc(
+        schema_version=doc.schema_version, k_uid=str(doc.k_uid),
+        k_slug=new_slug, rev_seq=int(doc.rev_seq), title=str(doc.title),
+        domain=str(doc.domain), aliases=list(doc.aliases),
+        summary=str(doc.summary), valid_for=str(doc.valid_for),
+        parent_oids=list(doc.parent_oids), ancestor_oids=list(doc.ancestor_oids),
+        absorbed_uids=list(doc.absorbed_uids), sec_last_rev=dict(doc.sec_last_rev),
+        updated_at=str(doc.updated_at), last_actor=str(doc.last_actor),
+        last_model=str(doc.last_model), relations=list(doc.relations),
+        origin_topics=list(doc.origin_topics),
+        sections=_clone_sections(doc.sections),
+        frontmatter_extra=dict(doc.frontmatter_extra),
+    )
+    clone.head_rev_oid = str(doc.head_rev_oid)
+    return clone, render_knowledge_md(clone)
+
+
+def _write_imported_doc(store, conn, doc, md_text: str) -> None:
+    path = store.knowledge_dir / f"{doc.k_slug}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, md_text)
+    stat = path.stat()
+    upsert_knowledge_doc(
+        conn, doc, sha256_text(md_text), stat.st_mtime_ns, stat.st_size
+    )
+
+
+def _write_quarantine_copy(store, doc, md_text: str, reports: list) -> str:
+    """冲突安全的传入隔离稿写入：唯一名 + 不覆盖既有 `.corrupt`，I/O 失败关闭。"""
+    base = f"{doc.k_slug}-{str(doc.k_uid)[:8]}"
+    target = store.knowledge_dir / f"{base}.md.corrupt"
+    counter = 1
+    while target.exists():
+        target = store.knowledge_dir / f"{base}-{counter}.md.corrupt"
+        counter += 1
+    store.ensure_gitignore()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        atomic_write_text(target, md_text)
+    except OSError as exc:
+        raise InvalidInput(f"隔离稿写入失败（失败关闭）: {target.name}: {exc}")
+    reports.append(
+        {
+            "name": "knowledge_quarantined",
+            "status": "quarantined",
+            "detail": f"{doc.k_slug} -> {target.name}（导入墓碑拦截）",
+        }
+    )
+    return target.name
+
+
+def _build_propagation_plan(store, conn, ledger: dict) -> list:
+    """步骤 A 计划：合并后墓碑覆盖的本地存活知识/Topic 的确定性传播清单。"""
+    plan: list = []
+    for row in conn.execute(
+        "SELECT k_uid, k_slug FROM knowledge_docs"
+    ).fetchall():
+        uid = str(row["k_uid"])
+        slug = str(row["k_slug"])
+        entry = ledger.get(uid)
+        if not isinstance(entry, dict):
+            continue
+        doc = _load_knowledge_doc(store, slug)
+        if doc is None:
+            continue
+        if not _tombstone_covers_knowledge(entry, doc):
+            continue
+        action = (
+            "unlink"
+            if doc.head_rev_oid == str(entry.get("last_rev_oid", ""))
+            else "quarantine"
+        )
+        md_path = store.knowledge_dir / f"{slug}.md"
+        plan.append(
+            {
+                "kind": "knowledge", "uid": uid, "slug": slug, "action": action,
+                "md_path": _pending_rel_path(store, md_path),
+                "expected_md_sha": file_sha256(md_path),
+            }
+        )
+    # Topic 传播：head hop_oid 命中任一墓碑 covered_oids → 级联删除
+    for row in conn.execute(
+        "SELECT topic_id, head_hop FROM topics"
+    ).fetchall():
+        topic_id = str(row["topic_id"])
+        reachable = _reachable_hops(store, str(row["head_hop"]))
+        if reachable is None:
+            continue
+        head_loaded = reachable.get(str(row["head_hop"]))
+        head_oid = None
+        if head_loaded is not None:
+            try:
+                head_oid = compute_hop_oid(head_loaded.hop)
+            except ValueError:
+                head_oid = None
+        if not _tombstone_blocks_topic(ledger, head_oid):
+            continue
+        cascade = plan_cascade(conn, store, [topic_id])
+        dead_hops = []
+        for hop_id in cascade.dead_hops:
+            hop_path = store.hops_dir / hop_file_name(hop_id)
+            dead_hops.append(
+                {
+                    "path": _pending_rel_path(store, hop_path),
+                    "expected_sha": file_sha256(hop_path),
+                }
+            )
+        md_path = store.topics_dir / f"{topic_id}.md"
+        plan.append(
+            {
+                "kind": "topic", "topic_id": topic_id, "action": "delete_topic",
+                "md_path": _pending_rel_path(store, md_path),
+                "expected_md_sha": file_sha256(md_path),
+                "dead_hops": dead_hops,
+            }
+        )
+    return plan
+
+
+def _cleanup_stale_uid_md(store, conn, doc, keep_slug: str) -> None:
+    """清理同一 k_uid 因历史误导入遗留的旧 slug `.md`（仅当无 DB 行且 uid 相同）。"""
+    if str(doc.k_slug) == keep_slug:
+        return
+    stale = store.knowledge_dir / f"{doc.k_slug}.md"
+    if not stale.is_file():
+        return
+    if conn.execute(
+        "SELECT 1 FROM knowledge_docs WHERE k_slug=?", (str(doc.k_slug),)
+    ).fetchone() is not None:
+        return
+    try:
+        stale_doc = parse_knowledge_md(stale.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    if str(stale_doc.k_uid) != str(doc.k_uid):
+        return
+    try:
+        stale.unlink()
+    except OSError as exc:
+        raise InvalidInput(
+            f"旧同名知识文件清理失败（失败关闭）: {stale.name}: {exc}"
+        )
+
+
+def _import_same_uid(store, conn, doc, local_row, imported, fast_forwarded,
+                     merged, skipped) -> None:
+    """同 k_uid 合流：先用 UID 命中本地行，再按 ancestry 决定 fast-forward/合流。"""
+    local_slug = str(local_row["k_slug"])
+    _cleanup_stale_uid_md(store, conn, doc, local_slug)
+    local_doc = _load_knowledge_doc(store, local_slug)
+    if local_doc is None:
+        renamed, md_text = _with_slug(doc, local_slug)
+        _write_imported_doc(store, conn, renamed, md_text)
+        fast_forwarded.append(local_slug)
+        return
+    if (
+        str(doc.head_rev_oid) == str(local_doc.head_rev_oid)
+        or str(doc.head_rev_oid) in set(local_doc.ancestor_oids)
+    ):
+        skipped.append(local_slug)
+        return
+    if str(local_doc.head_rev_oid) in set(doc.ancestor_oids):
+        renamed, md_text = _with_slug(doc, local_slug)
+        _write_imported_doc(store, conn, renamed, md_text)
+        fast_forwarded.append(local_slug)
+        return
+    merged_doc, md_text = _merge_imported_doc(local_doc, doc)
+    _write_imported_doc(store, conn, merged_doc, md_text)
+    merged.append(str(merged_doc.k_slug))
+
+
+def _import_knowledge_step(store, conn, incoming, ledger, reports) -> dict:
+    """步骤 B（墓碑拦截）+ 步骤 C（撞名消歧与确定性合流，UID 优先）。"""
+    imported: list = []
+    fast_forwarded: list = []
+    merged: list = []
+    skipped: list = []
+    blocked: list = []
+    for doc in incoming:
+        entry = ledger.get(str(doc.k_uid))
+        if isinstance(entry, dict) and _tombstone_covers_knowledge(entry, doc):
+            head = str(doc.head_rev_oid)
+            covered = {str(oid) for oid in (entry.get("covered_oids") or [])}
+            if head in covered:
+                skipped.append(str(doc.k_slug))
+            else:
+                _write_quarantine_copy(
+                    store, doc, render_knowledge_md(doc), reports
+                )
+                blocked.append(str(doc.k_slug))
+            continue
+        uid_row = conn.execute(
+            "SELECT * FROM knowledge_docs WHERE k_uid=?", (str(doc.k_uid),)
+        ).fetchone()
+        if uid_row is not None:
+            _import_same_uid(
+                store, conn, doc, uid_row,
+                imported, fast_forwarded, merged, skipped,
+            )
+            continue
+        slug_row = conn.execute(
+            "SELECT * FROM knowledge_docs WHERE k_slug=?", (str(doc.k_slug),)
+        ).fetchone()
+        if slug_row is not None:
+            new_slug = _unique_k_slug(conn, doc.k_slug, doc.k_uid)
+            renamed, md_text = _with_slug(doc, new_slug)
+            _write_imported_doc(store, conn, renamed, md_text)
+            imported.append(new_slug)
+            continue
+        new_slug = _unique_k_slug(conn, doc.k_slug, doc.k_uid)
+        renamed, md_text = _with_slug(doc, new_slug)
+        _write_imported_doc(store, conn, renamed, md_text)
+        imported.append(new_slug)
+    return {
+        "imported": imported, "fast_forwarded": fast_forwarded,
+        "merged": merged, "skipped": skipped, "blocked_by_tombstone": blocked,
+    }
+
+
+def _import_payload(store, conn, args) -> dict:
+    base_dir = Path(str(getattr(args, "from_dir", "") or "")).expanduser().resolve()
+    if not base_dir.is_dir():
+        raise InvalidInput(f"导入源目录不存在: {base_dir}")
+    dry_run = bool(getattr(args, "dry_run", False))
+    verified = _verify_import_manifest(base_dir)
+    manifest_verified = len(verified)
+    root = _import_payload_root(base_dir)
+    _reject_unlisted_payload(base_dir, root, verified)
+    incoming_ledger = _read_import_ledger(root)
+    incoming_docs = _read_import_knowledge(root, verified)
+    incoming_topics, incoming_hops = _read_import_topics(root, verified)
+
+    local_ledger = read_tombstone_ledger_strict(store)
+    merged_ledger = dict(local_ledger)
+    for uid, entry in incoming_ledger.items():
+        merged_ledger[uid] = _merge_tombstone_entry(merged_ledger.get(uid), entry)
+
+    if dry_run:
+        return {
+            "status": "OK", "from": str(base_dir), "dry_run": True,
+            "manifest_verified": manifest_verified,
+            "tombstones_merged": len(merged_ledger),
+            "incoming_knowledge": [str(doc.k_slug) for doc in incoming_docs],
+            "incoming_topics": [topic_id for topic_id, _t, _h in incoming_topics],
+        }
+
+    store.ensure_gitignore()
+    propagation_plan = _build_propagation_plan(store, conn, merged_ledger)
+    if propagation_plan:
+        # 台账与文件传播的可重放边界：commit 前落盘 v:2 计划，失败后由统一恢复收敛
+        write_tombstone_pending(
+            store,
+            {
+                "v": _TOMBSTONE_PENDING_VERSION,
+                "op": "import_propagate",
+                "ledger": merged_ledger,
+                "expected_ledger_sha": file_sha256(store.tombstones_path),
+                "target_ledger_sha": sha256_text(
+                    serialize_tombstones_ledger(merged_ledger)
+                ),
+                "plan": propagation_plan,
+            },
+        )
+    ledger_changed = merged_ledger != local_ledger
+    if ledger_changed:
+        write_tombstone_ledger(store, merged_ledger)
+    for uid, entry in merged_ledger.items():
+        upsert_tombstone_row(conn, uid, entry)
+
+    quarantine_reports: list = []
+    (
+        deleted_locally,
+        quarantined_locally,
+        local_blocked,
+        local_reports,
+    ) = execute_propagation_plan(store, conn, propagation_plan)
+    quarantine_reports.extend(local_reports)
+    # 步骤 A 已删除的本地行此刻仍在旧 DB 快照中；步骤 B 先按 ledger 拦截传入实体，
+    # 因而不存在“已删本地文档被同批传入文件重新写回”的窗口。
+    result = _import_knowledge_step(
+        store, conn, incoming_docs, merged_ledger, quarantine_reports
+    )
+    blocked_by_tombstone = list(
+        dict.fromkeys(
+            [*local_blocked, *result.get("blocked_by_tombstone", [])]
+        )
+    )
+
+    topics_imported: list = []
+    topics_skipped: list = []
+    for topic_id, text, head_hop in incoming_topics:
+        head_oid = _head_hop_oid(incoming_hops, head_hop)
+        if _tombstone_blocks_topic(merged_ledger, head_oid):
+            topics_skipped.append(topic_id)
+            continue
+        if conn.execute(
+            "SELECT 1 FROM topics WHERE topic_id=?", (topic_id,)
+        ).fetchone() is not None:
+            topics_skipped.append(topic_id)
+            continue
+        topic_path = store.topics_dir / f"{topic_id}.md"
+        topic_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(topic_path, text)
+        for name, hop_text in incoming_hops.items():
+            hop_path = store.hops_dir / name
+            if not hop_path.is_file():
+                hop_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(hop_path, hop_text)
+        topics_imported.append(topic_id)
+
+    result.update({
+        "status": "OK", "from": str(base_dir), "dry_run": False,
+        "manifest_verified": manifest_verified,
+        "tombstones_merged": len(merged_ledger),
+        "deleted_locally": deleted_locally,
+        "quarantined_locally": quarantined_locally,
+        "blocked_by_tombstone": blocked_by_tombstone,
+        "quarantine_reports": quarantine_reports,
+        "topics_imported": topics_imported,
+        "topics_skipped": topics_skipped,
+    })
+    return result
+
+
+def cmd_import(args) -> tuple[dict, int]:
+    """`td import --from <dir> [--dry-run]`：校验 → 墓碑合并传播 → 过滤 → 确定性合流。"""
+    store, early = _read_command_common(args)
+    if early is not None:
+        return early
+    with store.exclusive_lock():
+        conn, _heal = ensure_store_healthy(store)
+        assert_no_stuck_tombstone_pending(store)
+        try:
+            result = _import_payload(store, conn, args)
+            changed = not result.get("dry_run")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if changed:
+            rebuild_db_from_markdown(store, _skip_pending=True)
+            (store.root / _TOMBSTONE_PENDING_NAME).unlink(missing_ok=True)
+            result["rebuilt"] = True
+    return result, EXIT_OK

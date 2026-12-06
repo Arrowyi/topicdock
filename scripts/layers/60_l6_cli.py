@@ -144,18 +144,78 @@ def _fold_lines(lines: list) -> list:
     return folded
 
 
-def render_output(result: dict, as_json: bool) -> str:
+def _visible_items(mapping: dict) -> list:
+    """内部键（`_` 前缀，如 `_outlines`/`_detail`）不参与任何输出。"""
+    return [(key, value) for key, value in mapping.items() if not str(key).startswith("_")]
+
+
+def _short_knowledge_summary(text: str, limit: int = 48) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _render_k_list_human(result: dict) -> list:
+    """D4 两层渐进披露：页码/domains 速览条 → 领域 → 2 行紧凑专题（可选第 3 层章节）。"""
+    total = int(result.get("total", 0) or 0)
+    page = int(result.get("page", 1) or 1)
+    page_size = int(result.get("page_size", 10) or 0)
+    pages = max(1, (total + page_size - 1) // page_size) if page_size else 1
+    lines = [f"知识库 · 第 {page}/{pages} 页 · 共 {total} 篇"]
+    domains = result.get("domains") or {}
+    if domains:
+        lines.append(
+            "领域速览: " + " · ".join(f"{name} {count}" for name, count in domains.items())
+        )
+    hint = result.get("hint")
+    if hint:
+        lines.append(str(hint))
+    items = result.get("items") or []
+    outlines = result.get("_outlines") or {}
+    expand = total <= 3 or result.get("_detail") == "expanded"
+    groups: dict = {}
+    for item in items:
+        groups.setdefault(str(item.get("domain", "")), []).append(item)
+    for domain, entries in groups.items():
+        lines.append("")
+        lines.append(f"### {domain or '(未分类)'}")
+        for item in entries:
+            index = int(item.get("index", 0))
+            lines.append(
+                f"- [{index}] {item.get('title', '')} · {item.get('section_count', 0)}节"
+            )
+            tags = " · ".join(str(alias) for alias in item.get("aliases") or [])
+            summary = _short_knowledge_summary(item.get("summary", ""))
+            second = f"  概念标签 — {tags}" if tags else "  概念标签 —"
+            if summary:
+                second += f" — {summary}"
+            lines.append(second)
+            if expand:
+                for offset, chapter in enumerate(outlines.get(str(index), []), 1):
+                    lines.append(
+                        f"  - {index}.{offset} [{chapter.get('sec_id', '')}] "
+                        f"{chapter.get('title', '')}"
+                    )
+    if total > 0:
+        # 有数据即保留有效导航：页码越界时全局编号的「看 1」依然可达，避免死胡同。
+        lines.append("")
+        lines.append("操作: 看 1 / 目录 1 / 看 1.2 / 下一页 / 只看 <领域> / 删 1")
+    return lines
+
+
+def render_output(result: dict, as_json: bool, kind: str | None = None) -> str:
     """--json 时输出缩进 JSON（改前后逐字节一致）；否则输出多行人类可读文本。
 
     人类模式：dict 逐键行、list 逐元素行（非空嵌套 list 同样逐元素递归）、嵌套字符串
-    逐行 verbatim 且内容行恒在第 0 列；match 的 `results` 按命中分块呈现；最终拼接的
-    每个物理行超过 1200 字节即按码点边界折叠（续行以 `↪ ` 起头），硬保证任一物理行
-    UTF-8 字节长度 <= 1500。
+    逐行 verbatim 且内容行恒在第 0 列；match 的 `results` 按命中分块呈现；k list/use
+    目录视图走 D4 两层渐进披露；最终拼接的每个物理行超过 1200 字节即按码点边界折叠
+    （续行以 `↪ ` 起头），硬保证任一物理行 UTF-8 字节长度 <= 1500。
     """
     if as_json:
-        return json.dumps(result, ensure_ascii=False, indent=2)
+        return json.dumps(dict(_visible_items(result)), ensure_ascii=False, indent=2)
+    if kind == "k_list":
+        return "\n".join(_fold_lines(_render_k_list_human(result)))
     rendered: list = []
-    for key, value in result.items():
+    for key, value in _visible_items(result):
         if key == "results" and isinstance(value, list):
             if not value:
                 rendered.append((_STRUCTURE, "results: []"))
@@ -216,6 +276,94 @@ def _build_parser() -> argparse.ArgumentParser:
     save_parser.add_argument("--force-merge", action="store_true", help="replay on top of the current head (last write wins)")
     save_parser.set_defaults(handler=cmd_save)
 
+    k_parser = subparsers.add_parser(
+        "k", parents=[_global_option_parser()],
+        help="knowledge dimension commands (td k <subcommand>)",
+    )
+    k_subparsers = k_parser.add_subparsers(dest="k_command", required=True, metavar="subcommand")
+    k_save_parser = k_subparsers.add_parser(
+        "save", parents=[_global_option_parser()],
+        help="knowledge save (dual-factor CAS + section mutations)",
+    )
+    k_save_source = k_save_parser.add_mutually_exclusive_group(required=True)
+    k_save_source.add_argument("--stdin", action="store_true", help="read the JSON payload from stdin")
+    k_save_source.add_argument("--json-file", dest="json_file", default=None, help="read the payload from a JSON file")
+    k_save_parser.add_argument("--amend", action="store_true", help="keep rev_seq and amend the current revision in place")
+    k_save_parser.add_argument("--force-merge", action="store_true", help="replay on top of the current head (last write wins)")
+    k_save_parser.set_defaults(handler=cmd_k_save)
+
+    k_list_parser = k_subparsers.add_parser(
+        "list", parents=[_global_option_parser()],
+        help="knowledge list (two-layer paged view)",
+    )
+    k_list_parser.add_argument("--domain", default=None, help="filter by exact domain")
+    k_list_parser.add_argument("--filter", dest="filter", default=None, help="case-insensitive substring filter")
+    k_list_parser.add_argument("--page", type=int, default=None, help="page number (default 1)")
+    k_list_parser.add_argument("--page-size", dest="page_size", type=int, default=None, help="items per page (default 10)")
+    k_list_parser.add_argument("--all", action="store_true", help="list everything (ignores --page/--page-size)")
+    k_list_parser.add_argument(
+        "--detail", choices=("compact", "expanded"), default=None,
+        help="compact (default; section menu folds unless total<=3) or expanded",
+    )
+    k_list_parser.set_defaults(handler=cmd_k_list)
+
+    k_use_parser = k_subparsers.add_parser(
+        "use", parents=[_global_option_parser()],
+        help="mount a knowledge tutorial (list when no selector is given)",
+    )
+    k_use_parser.add_argument("selector", nargs="?", default=None, help="k_slug / index / index.sec")
+    k_use_parser.add_argument("--section", default=None, metavar="<S1,S2>", help="inline only the given sections")
+    k_use_parser.set_defaults(handler=cmd_k_use)
+
+    k_view_parser = k_subparsers.add_parser(
+        "view", parents=[_global_option_parser()],
+        help="read-only knowledge view (index.sec point access / --outline directory)",
+    )
+    k_view_parser.add_argument("selector", help="k_slug / index / index.sec")
+    k_view_parser.add_argument("--outline", action="store_true", help="output the chapter directory only")
+    k_view_parser.add_argument("--section", default=None, metavar="<S1,S2>", help="inline only the given sections")
+    k_view_parser.set_defaults(handler=cmd_k_view)
+
+    k_match_parser = k_subparsers.add_parser(
+        "match", parents=[_global_option_parser()],
+        help="recall knowledge by keywords (layered BM25)",
+    )
+    k_match_parser.add_argument("--query", action="append", default=None, help="query keyword (repeatable)")
+    k_match_parser.add_argument("--domain", default=None, help="restrict to an exact domain")
+    k_match_parser.add_argument(
+        "--tier", choices=("all", "partial", "any"), default=None,
+        help="cumulative recall floor: all (default) / partial / any",
+    )
+    k_match_parser.set_defaults(handler=cmd_k_match)
+
+    k_delete_parser = k_subparsers.add_parser(
+        "delete", parents=[_global_option_parser()],
+        help="delete knowledge (index preview / explicit slugs with --yes)",
+    )
+    k_delete_parser.add_argument(
+        "expr", help="index expression (2,4~6 or keep 1,3), or a k_slug list with --yes"
+    )
+    k_delete_parser.add_argument(
+        "--dry-run", dest="dry_run", action="store_true",
+        help="preview only (the default without --yes)",
+    )
+    k_delete_parser.add_argument(
+        "--yes", action="store_true",
+        help="execute deletion (accepts explicit k_slug lists only)",
+    )
+    k_delete_parser.set_defaults(handler=cmd_k_delete)
+
+    k_merge_parser = k_subparsers.add_parser(
+        "merge", parents=[_global_option_parser()],
+        help="merge src knowledge into dst (absorbed_uids + tombstone)",
+    )
+    k_merge_parser.add_argument("src", help="source k_slug")
+    k_merge_parser.add_argument("dst", help="destination k_slug")
+    k_merge_parser.add_argument("--summary", default="", help="merge summary")
+    k_merge_parser.add_argument("--actor", default="", help="acting principal")
+    k_merge_parser.add_argument("--model", default="", help="model identifier")
+    k_merge_parser.set_defaults(handler=cmd_k_merge)
+
     use_parser = subparsers.add_parser(
         "use", parents=[_global_option_parser()],
         help="mount a topic (list candidates when no selector is given)",
@@ -225,6 +373,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--trace", default=None, metavar="<auto|items>",
         help="Inline traces after mounting: 'auto' (unresolved [Q] + breakpoint [~][A]) "
              "or comma-separated item ids (e.g. C1,C2)",
+    )
+    use_parser.add_argument(
+        "--knowledge", default=None, metavar="<outline|full|none|k_slug[:sec_id],...>",
+        help="inline bound knowledge (outline/full/none) or explicit k_slug[:sec_id] picks",
     )
     use_parser.set_defaults(handler=cmd_use)
 
@@ -242,6 +394,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     view_parser.add_argument("topic", help="topic_id or list index")
     view_parser.add_argument("--history", action="store_true", help="output the reverse-topological hop summary chain")
+    view_parser.add_argument("--knowledge", action="store_true", help="inline bound knowledge tutorials in chapter order")
     view_parser.set_defaults(handler=cmd_view)
 
     match_parser = subparsers.add_parser(
@@ -251,6 +404,10 @@ def _build_parser() -> argparse.ArgumentParser:
     match_parser.add_argument(
         "--tier", choices=("all", "partial", "any"), default=None,
         help="cumulative recall floor: all (default) / partial (all+partial) / any (all three)",
+    )
+    match_parser.add_argument(
+        "--scope", choices=("all", "topic", "knowledge"), default=None,
+        help="column scope: all (default; results + knowledge) / topic / knowledge",
     )
     match_parser.add_argument("--recent", action="store_true", help="take the <=5 most recent topics directly (no --topic needed)")
     match_parser.add_argument(
@@ -291,6 +448,37 @@ def _build_parser() -> argparse.ArgumentParser:
     delete_parser.add_argument("--yes", action="store_true", help="execute deletion (accepts explicit topic_ids only)")
     delete_parser.set_defaults(handler=cmd_delete)
 
+    export_parser = subparsers.add_parser(
+        "export", parents=[_global_option_parser()],
+        help="export a portable package (relative-link graph or RFC 8493 bagit)",
+    )
+    export_parser.add_argument("--out", required=True, help="output directory")
+    export_parser.add_argument(
+        "--scope", choices=("all", "knowledge", "topic"), default=None,
+        help="export scope (default all)",
+    )
+    export_parser.add_argument("--domain", default=None, help="restrict knowledge to an exact domain")
+    export_parser.add_argument(
+        "--format", choices=("graph", "bagit"), default=None,
+        help="graph (Markdown + MOC + Mermaid + graph.json) or bagit (RFC 8493)",
+    )
+    export_parser.add_argument(
+        "--wikilinks", action="store_true", help="use [[slug]] wiki links in the MOC",
+    )
+    export_parser.set_defaults(handler=cmd_export)
+
+    import_parser = subparsers.add_parser(
+        "import", parents=[_global_option_parser()],
+        help="import a package (manifest verify + tombstone merge + deterministic merge)",
+    )
+    import_parser.add_argument(
+        "--from", dest="from_dir", required=True, help="package directory"
+    )
+    import_parser.add_argument(
+        "--dry-run", dest="dry_run", action="store_true", help="validate and preview only",
+    )
+    import_parser.set_defaults(handler=cmd_import)
+
     undo_parser = subparsers.add_parser(
         "undo", parents=[_global_option_parser()], help="roll back the most recent step (LIMIT 3)"
     )
@@ -301,6 +489,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "doctor", parents=[_global_option_parser()], help="self-heal inspection"
     )
     doctor_parser.add_argument("--rebuild", action="store_true", help="force a cold rebuild of the SQLite graph")
+    doctor_parser.add_argument(
+        "--pending", choices=("status", "forward", "abort"), default=None,
+        help="inspect/converge a stuck .topicdock-tombstone-pending.json "
+             "(status: read-only diagnosis; forward: converge; abort: archive to .corrupt)",
+    )
+    doctor_parser.add_argument(
+        "--yes", action="store_true",
+        help="confirm --pending abort (archive the journal instead of deleting it)",
+    )
     doctor_parser.set_defaults(handler=cmd_doctor)
 
     for name in PLACEHOLDER_COMMANDS:
@@ -362,7 +559,17 @@ def main(argv: list[str] | None = None) -> int:
                     "error": f"{type(exc).__name__}: {exc}",
                 }
                 code = EXIT_ERROR
-    sys.stdout.write(render_output(result, as_json) + "\n")
+    kind = None
+    if isinstance(result, dict):
+        if args.command == "k" and getattr(args, "k_command", None) == "list":
+            kind = "k_list"
+        elif (
+            args.command == "k"
+            and getattr(args, "k_command", None) == "use"
+            and "items" in result
+        ):
+            kind = "k_list"
+    sys.stdout.write(render_output(result, as_json, kind) + "\n")
     return code
 
 

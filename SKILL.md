@@ -6,7 +6,7 @@ description: "零依赖跨客户端主题记忆 Skill——以「主题」替代
 # TopicDock (`td`) — Cross-Client Topic Memory
 
 Zero dependencies (Python >= 3.9, standard library only). The only distributable executable form is the single-file `scripts/topicdock.py` (alias `td`).
-Syntax specification: `references/markdown-spec.md`; the 11 subcommands and their JSON payload/output contracts: `references/cli-contract.md`.
+Syntax specification: `references/markdown-spec.md`; the subcommand set (14 top-level + 7 `td k` subcommands) and their JSON payload/output contracts: `references/cli-contract.md`.
 
 ## Resident Wakeup Rules (3 lines, valid for the whole session, still binding after context compaction)
 
@@ -51,6 +51,28 @@ Syntax specification: `references/markdown-spec.md`; the 11 subcommands and thei
 3. No in-session micro-execution steps (`todowrite` details, unit-test/lint fix loops, and Subagent internals must never enter `[A]`);
 4. No full-body copies of external long documents (long texts already stored in `design.md / plan.md` are referenced by path via `artifacts` only).
 
+### Knowledge dimension (`td k`): admission gates, save discipline, and commands
+
+The store carries a second first-class dimension — reusable tutorials under `knowledge/<k_slug>.md` with their own revision lineage, bound into topics via hop-header `knowledge_refs`. Topic ledger and knowledge library serve different jobs: the ledger is the session/action memory; the knowledge library is curated, decontextualized, durable teaching material.
+
+**Three admission classes (only these enter `knowledge/`)**:
+1. **Generic technical concepts and underlying mechanisms** (e.g. BM25/FTS5/CAS): a mechanism must teach through at least one concrete worked example (`role: "mechanism"` with ≥1 example is a hard write gate, not a style wish).
+2. **Cross-stack architecture principles and trade-off frameworks** — reusable decision shapes, not one project's choices.
+3. **Highly reproducible engineering pitfalls with an explicit `valid_for` boundary** — each pitfall states the platform/version window it holds in.
+
+**On-demand saving iron rule (anti-over-engineering)**: material serving the current 70%–85% action planning (concrete project steps, session-specific state, one-off repo details) belongs only in the Topic ledger — never in the knowledge dimension; a topic save costs 0 knowledge overhead by default. Never force-save into `knowledge/`: if a candidate does not fit the three classes above, keep it as a `[C]` in the topic.
+
+**Granularity: one cohesive concept cluster per doc** (anti-fragmentation, anti-hodgepodge): 3–6 sections is the working target (hard limits 1–8; over 8 → split into separate docs); one doc covers one teachable cluster, not a domain dump.
+
+**Feynman writing standard (enforced by `td k save` validation)**: every section = one-line insight (≤80 chars) + body + 0–2 worked examples (≤800 chars per section, title/scenario/takeaway); doc-level `title` ≤60, `summary` ≤120, `valid_for` ≤120, aliases ≤6 (each ≤20); exact section syntax in `references/markdown-spec.md` §4, payload contract in `references/cli-contract.md` §2a.
+
+**Command surface (all contract details in `references/cli-contract.md`)**:
+- Write: `td k save --stdin|--json-file [--amend|--force-merge]` (dual-factor CAS `base_rev_oid`+`base_sha`, section mutations, `recover_uid` revival); joint distillation = `td save` payload `knowledge_mutations` (each entry a full k save payload, written in the same hop transaction and auto-bound via `knowledge_refs`); `td k merge <src> <dst>` absorbs one doc into another (tombstone + `absorbed_uids`); `td k delete` (index-expression preview / explicit k_slug list with `--yes`).
+- Read: `td k list` (two-layer paged view, global numbering), `td k use [<k_slug|index|index.sec>]` (mount tutorial), `td k view <sel> [--outline]` (point access / chapter directory), `td k match --query <kw> ...` (layered BM25 outline cards); topic-side integration: `td match --scope all|topic|knowledge` (default `all` returns topic results + Top≤5 knowledge cards), `td use <id> --knowledge <outline|full|none|k_slug[:sec_id],...>` (same-turn inline), `td view <id> [--knowledge]` (fixed `bound_knowledge` probe + optional full inline).
+- Store hygiene & portability: `td export --out <dir> [--format graph|bagit]` / `td import --from <dir>` (tombstone-aware cross-store sync; export seals oids in bagit mode), `td doctor --pending status|forward|abort [--yes]` for a stuck deletion journal (write commands freeze with exit 7 until then).
+- After a successful `td k save` / `td k merge`, echo the ⚓-K line from the response `echo` field: `⚓ TopicDock-K: <k_slug> (<rev_oid[3:9]>@<base_sha[:6]>)`.
+
+
 ### Topic granularity: three-way balance (anti-fragmentation & anti-topic-sticking)
 1. **Cohesive evolution within the same topic (default main path: `td save [--amend]`)**: sub-problems, boundary fixes, implementation details, or incidental related increments that share the same final deliverable or the same system-change loop always stay inside the current topic (evolve via new/resolved `[Q]`, appended `[C]/[A]`). **Anti-fragmentation iron rule**: never create or fork a topic for a single sub-problem, a one-off bug fix, or a small local increment.
 2. **Same-origin branch split (rare heavy operation: `td save --fork-as <new_id>`)**: both hard gates must hold — (1) strong background dependency (the branch must build on the current topic's settled `[C]/[R]` base); (2) an independent lifecycle (the branch becomes a phase-2 standalone project or a long-running parallel exploration, no longer accepted together with the main line; keeping it on the main line would block its closure or defocus `[Q]/[A]`). `--fork-as` copies the source `base_hop`'s four-track items (`op=inherit`) and seals the source hop, representing a one-way split that evolves independently (in the same hop's `mutations` you may `retract` original main-line open `[Q]/[A]` that do not belong to the branch; because `td merge` does not deduplicate shared ancestors by `origin`, forked branches never merge back via `td merge`).
@@ -76,6 +98,7 @@ Syntax specification: `references/markdown-spec.md`; the 11 subcommands and thei
 - When neither the upward bubble search nor the global directory finds a store (all commands except `td init`), the primary Agent **asks the user once**: build the global unified store `~/.topicdock/` (default), a local store `<cwd>/.topicdock/`, or a custom path via `--path <dir>`; then call `td init --scope global|local [--path <dir>]` to initialize.
 
 ### Self-heal (heal) automatic handling summary
-- Every command startup runs the seven-step self-heal under an exclusive lock (missing DB → cold rebuild → meta repair → crash adoption → wild-file cleanup → top-level md repair → referenced-hop classification → orphan-hop cleanup): repair when possible; unrepairable corruptions or a changed ID trigger cascade deletion — corrupted topics never block healthy ones.
-- A missing `hop-NNN.md` = broken-link skip, no cascade (trace / view --history / delete annotate the missing hop); a missing external artifact file → same-name probing or a `[⚠️ 外部文件不存在，跳过读取]` warning, and save/doctor prunes dead links automatically.
+- Every command startup runs the seven-step self-heal under an exclusive lock (missing DB → cold rebuild → meta repair → crash adoption → wild-file cleanup → top-level md repair → referenced-hop classification → orphan-hop cleanup; the same pass adopts `knowledge/*.md`, sweeps wild/corrupt knowledge files to `.corrupt` quarantine, and compacts old `k_revs/` shards): repair when possible; unrepairable corruptions or a changed ID trigger cascade deletion — corrupted topics never block healthy ones.
+- A missing `hop-NNN.md` = broken-link skip, no cascade (trace / view --history / delete annotate the missing hop); a missing external artifact file → same-name probing or a `[⚠️ 外部文件不存在，跳过读取]` warning; an explicit `artifacts` list on save replaces the snapshot verbatim (nothing is pruned), and liveness is reported on read (`artifacts[].status` ok/moved/missing); a deleted knowledge doc resurfacing from a file is intercepted by its `tombstones/index.json` tombstone.
+- While a stuck `.topicdock-tombstone-pending.json` deletion journal exists, write commands fail closed (exit 7) until converged or archived: diagnose with `td doctor --pending status` (read-only), then `--pending forward` (converge an already-committed journal) or `--pending abort --yes` (archive to `.corrupt` and re-run the deletions to restore tombstones).
 - Inspection details and forced cold rebuild: `td doctor [--rebuild]`.

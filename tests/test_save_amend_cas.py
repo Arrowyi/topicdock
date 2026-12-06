@@ -1048,7 +1048,7 @@ class TestOpsMatrix(TopicDockTestCase):
 
 
 class TestArtifactsFlow(TopicDockTestCase):
-    def test_inherit_null_clear_and_prune(self):
+    def test_inherit_null_keep_explicit_and_probe_missing(self):
         store = make_store()
         real = self.tmp_root / "real-artifact.md"
         real.write_text("真实关联文件", encoding="utf-8")
@@ -1069,7 +1069,7 @@ class TestArtifactsFlow(TopicDockTestCase):
             "session_id": "s", "artifacts": None, "mutations": []}, self.tmp_root)
         md = (Path(store) / "topics" / "alpha.md").read_text(encoding="utf-8")
         self.assertIn("- 首个关联: ", md)
-        # 新列表 → 更新并剔除死链（死路径不在 md）
+        # 新列表 → 显式条目一律保留（死链不再被静默删除）
         code, data = run_save(store, {
             "topic_id": "alpha", "base_hop": "H003", "base_sha": data["base_sha"],
             "session_id": "s", "artifacts": [
@@ -1077,14 +1077,24 @@ class TestArtifactsFlow(TopicDockTestCase):
                 {"name": "活链", "path": str(real), "note": "仍在"},
             ], "mutations": []}, self.tmp_root)
         md = (Path(store) / "topics" / "alpha.md").read_text(encoding="utf-8")
-        self.assertNotIn("死链", md)
+        self.assertIn("- 死链: ", md)
         self.assertIn("- 活链: ", md)
+        code, mount = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        statuses = {
+            entry["name"]: entry["status"] for entry in mount["artifacts"]
+        }
+        self.assertEqual(statuses["死链"], "missing")
+        self.assertEqual(statuses["活链"], "ok")
         # [] → 清空
         code, data = run_save(store, {
             "topic_id": "alpha", "base_hop": "H004", "base_sha": data["base_sha"],
             "session_id": "s", "artifacts": [], "mutations": []}, self.tmp_root)
         md = (Path(store) / "topics" / "alpha.md").read_text(encoding="utf-8")
         self.assertNotIn("活链", md)
+        self.assertNotIn("死链", md)
 
     def test_amend_title_change_and_rebuild_identity(self):
         store = make_store()
