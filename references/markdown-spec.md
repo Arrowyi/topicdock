@@ -288,6 +288,14 @@ Unknown frontmatter keys are preserved verbatim on parse and passed through on r
 - **Ledger-corrupt tolerance**: a corrupt `tombstones/index.json` freezes regular self-heal's knowledge adoption/quarantine (protecting against resurrection), while cold rebuild adopts the surviving files normally and reports `tombstones_ledger: invalid`; write-side commands fail closed (`INVALID_INPUT` exit 7).
 - **Known boundaries**: (1) the untouched-file quick screen keys on `st_mtime_ns` + file size — a file whose content is tampered with without mtime/size change is not re-opened (accepted boundary; healthy-store read commands open no `knowledge/*.md` at all); (2) body-continuation escaping is decided by each raw line's leading characters, so a continuation line that itself begins with whitespace and contains structural markers is recorded as-is (same render/parse asymmetry family as the topic §1.3 note); (3) `sec_last_rev` is rewritten wholesale on `td k merge` (per-section history restarts at the merge revision).
 
+### 4.6 Content placement: `body` vs `examples` vs `extends` companion (editorial guidance)
+
+Engine-enforced caps stay exactly as specified in §4.2 (`examples` ≤2 per section, ≤800 total chars per section; `body` has NO length cap) — this subsection is the write-time editorial routing between the three content tiers, not new disk syntax:
+
+- **`examples` — punchy single-line intuition cards**: `title` / `scenario` / `takeaway` are flattened to single lines, so keep them short and self-contained; anything needing multi-line structure does not belong here.
+- **`section.body` — multi-line depth inside the section**: math derivations, tables, code blocks, and multi-paragraph prose go here (2-space indented continuation lines per §4.2, no char cap).
+- **`extends` companion doc — standalone depth that outgrows the main doc**: a deep derivation, benchmark write-up, or standalone reference becomes a single-owner companion whose one outgoing `extends` edge points at the main doc; the main doc is never double-written. Readers aggregate 1-hop incoming companions via `td k view <sel> --with-extensions` (4-state fuse, see `references/cli-contract.md`); companion graphs must not form 2-hop chains (write-side guard) while read-side tolerance covers legacy/imported anomalies.
+
 ---
 
 ## 5. Numbering watermarks (monotonic no-reuse invariants)

@@ -21,6 +21,7 @@ PLACEHOLDER_COMMANDS = ()  # 11 子命令全部实装（M7 收口）
 # 折叠后任一物理行 UTF-8 字节长度 <= 1500（TRIGGER 1200 + 标记字节数 << 1500）。
 _FOLD_TRIGGER_BYTES = 1200
 _FOLD_MARKER = "↪ "  # cli-contract §3 钉死的续接标记字面量（无 md 协议字面量冲突）
+_FOLD_EXEMPT_PREFIX = "临时阅读文档: "  # 单物理行、永不带续接标记
 
 _MATCH_META_ORDER = ("topic_id", "title", "tier", "matched_terms", "score", "head_hop", "full", "updated_at")
 _MATCH_TAIL_ORDER = ("base_sha", "artifacts", "text")
@@ -140,6 +141,9 @@ def _fold_line(line: str) -> list:
 def _fold_lines(lines: list) -> list:
     folded: list = []
     for line in lines:
+        if line.startswith(_FOLD_EXEMPT_PREFIX):
+            folded.append(line)  # 临时阅读文档路径行豁免折行
+            continue
         folded.extend(_fold_line(line))
     return folded
 
@@ -205,67 +209,8 @@ def _render_k_list_human(result: dict) -> list:
 
 
 def _render_k_view_human(result: dict) -> list:
-    """td k view 整篇连贯渲染：教程全文一篇式输出，不暴露机器凭证。"""
-    lines = [f"# {result.get('title', '')}"]
-    aliases = [str(alias) for alias in result.get("aliases") or [] if str(alias)]
-    updated = str(result.get("updated_at", "") or "")
-    domain = str(result.get("domain", "") or "")
-    meta_parts = []
-    if domain:
-        meta_parts.append(f"领域: {domain}")
-    if aliases:
-        meta_parts.append(f"概念标签: {' · '.join(aliases)}")
-    if updated[:10]:
-        meta_parts.append(f"更新: {updated[:10]}")
-    if meta_parts:
-        lines.append(" · ".join(meta_parts))
-    summary = str(result.get("summary", "") or "")
-    if summary:
-        lines.append(f"> {summary}")
-    valid_for = str(result.get("valid_for", "") or "")
-    if valid_for:
-        lines.append(f"适用边界: {valid_for}")
-    sections = result.get("_sections")
-    if sections is None:
-        # 兜底：无结构化正文时按 text 逐行原样呈现
-        lines.append("")
-        lines.extend(str(result.get("text", "") or "").splitlines())
-    else:
-        for section in sections:
-            lines.append("")
-            lines.append(f"## {section.get('title', '')}")
-            insight = str(section.get("insight", "") or "")
-            if insight:
-                lines.append(f"核心要点: {insight}")
-            lines.extend(str(section.get("body", "") or "").splitlines())
-            for example in section.get("examples") or []:
-                lines.append("")
-                lines.append(f"例：{example.get('title', '')}")
-                lines.append(f"场景: {example.get('scenario', '')}")
-                lines.append(f"结论: {example.get('takeaway', '')}")
-    relations = result.get("relations") or []
-    if relations:
-        lines.append("")
-        lines.append("关联知识:")
-        for relation in relations:
-            slug = str(relation.get("target_slug", "") or "")
-            title = str(relation.get("target_title", "") or "")
-            note = str(relation.get("note", "") or "")
-            line = f"- {slug}（{title}）" if title else f"- {slug}"
-            if note:
-                line = f"{line}: {note}"
-            lines.append(line)
-    active_topics = result.get("active_topics") or []
-    if active_topics:
-        lines.append("")
-        lines.append("绑定主题:")
-        for topic in active_topics:
-            topic_id = str(topic.get("topic_id", "") or "")
-            title = str(topic.get("title", "") or "")
-            lines.append(
-                f"- {topic_id}（{title}）" if title else f"- {topic_id}"
-            )
-    return lines
+    """td k view 整篇连贯渲染：行构建委托 L5 共享渲染器，本层仅终端折行。"""
+    return _build_k_view_lines(result)
 
 
 def render_output(result: dict, as_json: bool, kind: str | None = None) -> str:
@@ -390,6 +335,22 @@ def _build_parser() -> argparse.ArgumentParser:
     k_view_parser.add_argument("selector", help="k_slug / index / index.sec")
     k_view_parser.add_argument("--outline", action="store_true", help="output the chapter directory only")
     k_view_parser.add_argument("--section", default=None, metavar="<S1,S2>", help="inline only the given sections")
+    k_view_parser.add_argument(
+        "--with-extensions", dest="with_extensions", action="store_true",
+        help="aggregate 1-hop incoming extends companions with deterministic fusing",
+    )
+    k_view_parser.add_argument(
+        "--max-chars", dest="max_chars", type=int, default=None,
+        help="fuse threshold for --with-extensions (effective default 12000)",
+    )
+    k_view_parser.add_argument(
+        "--export-reader", dest="export_reader", action="store_true",
+        help="export a read-only temporary Markdown reader copy",
+    )
+    k_view_parser.add_argument(
+        "--export-reader-auto", dest="export_reader_auto", action="store_true",
+        help="export only when --with-extensions fuses (fused)",
+    )
     k_view_parser.set_defaults(handler=cmd_k_view)
 
     k_match_parser = k_subparsers.add_parser(

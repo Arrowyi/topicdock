@@ -8584,3 +8584,1527 @@ class TestKnowledgeSecIdRoleHardValidation(TopicDockTestCase):
         payload.pop("role")
         with self.assertRaises(topicdock.InvalidInput):
             topicdock._knowledge_section_from_payload(payload)
+
+
+# ---------- M1：写路径关系护栏、merge 自环清理与 --amend 封板降级（C1 + C1a） ----------
+
+_M1_DEAD_UID = "9" * 32
+
+
+def _m1_relation(rel_type, target_uid, *, slug="", note=""):
+    return {
+        "type": rel_type,
+        "target_slug": slug,
+        "target_uid": target_uid,
+        "note": note,
+    }
+
+
+def _m1_doc(slug, uid, *, relations=None, rev_seq=2):
+    """直接落盘的存量文档（配合 `td doctor --rebuild` 模拟跨端导入/老文档）。"""
+    doc = _example_doc()
+    doc.k_uid = uid
+    doc.k_slug = slug
+    doc.rev_seq = rev_seq
+    doc.absorbed_uids = []
+    doc.relations = [dict(relation) for relation in (relations or [])]
+    doc.head_rev_oid = topicdock.compute_krev_oid(doc)
+    return doc
+
+
+class TestM1WriteHygieneAndSealDegradation(TopicDockTestCase):
+    """M1：写时关系护栏六查（C1）、merge 自环清理/链拒、--amend 封板降级（C1a）。"""
+
+    def _create(self, store, slug, **overrides):
+        code, data = _run_k_save(
+            store, _k_save_payload(slug=slug, **overrides), self.tmp_root
+        )
+        self.assertEqual(code, 0, data)
+        return data
+
+    def _current(self, store, slug):
+        text = _knowledge_md_path(store, slug).read_text(encoding="utf-8")
+        return topicdock.parse_knowledge_md(text), topicdock.sha256_text(text)
+
+    def _revise(self, store, slug, *, relations=None, summary="M1 修订", amend=False):
+        doc, sha = self._current(store, slug)
+        patch = {"summary": summary}
+        if relations is not None:
+            patch["relations"] = list(relations)
+        payload = _k_revision_payload(
+            slug, doc.k_uid, doc.head_rev_oid, sha, amend=amend, patch_meta=patch
+        )
+        flags = ("--amend",) if amend else ()
+        return _run_k_save(store, payload, self.tmp_root, *flags)
+
+    def _seal(self, store, oids):
+        (Path(store) / ".topicdock-published.json").write_text(
+            json.dumps({"v": 1, "published_oids": sorted(oids)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def _merge(self, store, src, dst):
+        return run_cli_json(
+            ["k", "merge", src, dst, "--store-dir", str(store), "--json"]
+        )
+
+    # ---- 验收 1：L3 只读闭包辅助 ----
+
+    def test_knowledge_target_uids_chain_cycle_and_baseline(self):
+        store = make_store()
+        live = self._create(store, "m1-closure-live")
+        live_uid = live["k_uid"]
+        conn = _connect(store)
+        try:
+            self.assertEqual(
+                topicdock.knowledge_target_uids(conn, live_uid), [live_uid]
+            )
+            a, b = "a1" * 16, "b2" * 16
+            conn.executemany(
+                "INSERT OR REPLACE INTO knowledge_absorbed(absorbed_uid, target_k_uid)"
+                " VALUES(?,?)",
+                [(a, b), (b, live_uid)],
+            )
+            conn.commit()
+            targets = topicdock.knowledge_target_uids(conn, live_uid)
+            self.assertEqual(targets[0], live_uid)
+            self.assertEqual(set(targets), {live_uid, a, b})
+            # 闭包链的中间节点自身不是存活目标
+            self.assertEqual(topicdock.knowledge_target_uids(conn, a), [a])
+
+            # 含环 knowledge_absorbed 图：环内成员均不存活 → 各自只返回自己
+            d, e = "d4" * 16, "e5" * 16
+            conn.executemany(
+                "INSERT OR REPLACE INTO knowledge_absorbed(absorbed_uid, target_k_uid)"
+                " VALUES(?,?)",
+                [(d, e), (e, d)],
+            )
+            conn.commit()
+            self.assertEqual(topicdock.knowledge_target_uids(conn, d), [d])
+            self.assertEqual(topicdock.knowledge_target_uids(conn, e), [e])
+            self.assertEqual(
+                set(topicdock.knowledge_target_uids(conn, live_uid)),
+                {live_uid, a, b},
+            )
+        finally:
+            conn.close()
+
+    # ---- 验收 6 + Q2：merge 后闭包保留伴生、删除预览穿透闭包 ----
+
+    def test_merge_preserves_absorbed_companion_and_delete_preview_sees_it(self):
+        store = make_store()
+        main = self._create(store, "m1-keep-main")
+        src = self._create(store, "m1-keep-src")
+        companion = self._create(
+            store,
+            "m1-keep-companion",
+            relations=[
+                _m1_relation(
+                    "extends", src["k_uid"], slug="m1-keep-src", note="伴生"
+                )
+            ],
+        )
+        code, merged = self._merge(store, "m1-keep-src", "m1-keep-main")
+        self.assertEqual(code, 0, merged)
+        self.assertIn(src["k_uid"], merged["absorbed_uids"])
+
+        conn = _connect(store)
+        try:
+            edge = conn.execute(
+                "SELECT rel_type FROM knowledge_edges WHERE src_k_uid=?"
+                " AND dst_k_uid=?",
+                (companion["k_uid"], src["k_uid"]),
+            ).fetchone()
+            self.assertIsNotNone(edge)
+            self.assertEqual(edge["rel_type"], "extends")
+            targets = topicdock.knowledge_target_uids(conn, main["k_uid"])
+            self.assertIn(main["k_uid"], targets)
+            self.assertIn(src["k_uid"], targets)
+        finally:
+            conn.close()
+
+        code, preview = run_cli_json(
+            ["k", "delete", "1~2", "--dry-run",
+             "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, preview)
+        main_item = next(
+            entry for entry in preview["items"]
+            if entry["k_slug"] == "m1-keep-main"
+        )
+        refs = main_item["referenced_by_knowledge"]
+        self.assertEqual(
+            [entry["k_slug"] for entry in refs], ["m1-keep-companion"]
+        )
+
+    # ---- 验收 5：`td k merge M C` 自环清理 ----
+
+    def test_k_merge_clears_survivor_self_relations(self):
+        store = make_store()
+        src = self._create(store, "m1-loop-src")
+        dst = self._create(
+            store,
+            "m1-loop-dst",
+            relations=[
+                _m1_relation(
+                    "extends", src["k_uid"], slug="m1-loop-src", note="自指伴生"
+                )
+            ],
+        )
+        code, merged = self._merge(store, "m1-loop-src", "m1-loop-dst")
+        self.assertEqual(code, 0, merged)
+        doc, _sha = self._current(store, "m1-loop-dst")
+        self.assertEqual(doc.relations, [])
+        self.assertIn(src["k_uid"], doc.absorbed_uids)
+        conn = _connect(store)
+        try:
+            rows = conn.execute(
+                "SELECT dst_k_uid FROM knowledge_edges WHERE src_k_uid=?",
+                (dst["k_uid"],),
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(rows, [])
+
+    # ---- 验收 5：merge 链拒（双向：转挂伴生触发拒绝 / 合法合并不误拒） ----
+
+    def test_k_merge_rejects_two_hop_chain_and_allows_legal_merge(self):
+        store = make_store()
+        base = self._create(store, "m1-chain-base")
+        dst = self._create(
+            store,
+            "m1-chain-dst",
+            relations=[
+                _m1_relation(
+                    "extends", base["k_uid"], slug="m1-chain-base", note="伴生"
+                )
+            ],
+        )
+        src = self._create(store, "m1-chain-src")
+        self._create(
+            store,
+            "m1-chain-companion",
+            relations=[
+                _m1_relation(
+                    "extends", src["k_uid"], slug="m1-chain-src", note="转挂伴生"
+                )
+            ],
+        )
+        dst_md = _knowledge_md_path(store, "m1-chain-dst").read_text(
+            encoding="utf-8"
+        )
+        code, rejected = self._merge(store, "m1-chain-src", "m1-chain-dst")
+        self.assertEqual(code, 7, rejected)
+        self.assertEqual(rejected["status"], "INVALID_INPUT")
+        self.assertIn("extends", rejected["error"])
+        self.assertEqual(
+            _knowledge_md_path(store, "m1-chain-dst").read_text(encoding="utf-8"),
+            dst_md,
+        )
+        self.assertTrue(_knowledge_md_path(store, "m1-chain-src").is_file())
+        self.assertFalse(
+            (Path(store) / ".topicdock-tombstone-pending.json").exists()
+        )
+
+        self._create(store, "m1-plain-src")
+        code, merged = self._merge(store, "m1-plain-src", "m1-chain-dst")
+        self.assertEqual(code, 0, merged)
+        doc, _sha = self._current(store, "m1-chain-dst")
+        self.assertEqual(
+            [(item["type"], item["target_uid"]) for item in doc.relations],
+            [("extends", base["k_uid"])],
+        )
+
+    # ---- 验收 2/3：diff-only（存量/孤儿文档不砖化，新键才查） ----
+
+    def test_diff_only_passes_legacy_pairs_and_rejects_new_bad_ones(self):
+        store = make_store()
+        legacy_pairs = [
+            _m1_relation(
+                "depends_on", "6" * 32, slug="gone-doc", note="老类型关系"
+            ),
+            _m1_relation(
+                "extends", _M1_DEAD_UID, slug="orphan-target", note="孤儿 extends"
+            ),
+        ]
+        _write_knowledge_doc(store, _m1_doc("m1-legacy", "1a" * 16, relations=legacy_pairs))
+        code, _ = run_cli_json(
+            ["doctor", "--rebuild", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+
+        code, data = self._revise(
+            store,
+            "m1-legacy",
+            relations=[
+                _m1_relation(
+                    "depends_on", "6" * 32, slug="gone-doc", note="仅改 note 的老类型说明"
+                ),
+                _m1_relation(
+                    "extends", _M1_DEAD_UID, slug="orphan-target", note="仅改 note 的孤儿说明"
+                ),
+            ],
+            summary="存量文档仅改 note",
+        )
+        self.assertEqual(code, 0, data)
+        doc, sha = self._current(store, "m1-legacy")
+        self.assertEqual(doc.rev_seq, 3)
+        self.assertEqual(
+            [(item["type"], item["target_uid"], item["note"]) for item in doc.relations],
+            [
+                ("depends_on", "6" * 32, "仅改 note 的老类型说明"),
+                ("extends", _M1_DEAD_UID, "仅改 note 的孤儿说明"),
+            ],
+        )
+
+        frozen = _knowledge_md_path(store, "m1-legacy").read_text(encoding="utf-8")
+        code, rejected = self._revise(
+            store,
+            "m1-legacy",
+            relations=[
+                _m1_relation("depends_on", "6" * 32, slug="gone-doc", note="老"),
+                _m1_relation("extends", _M1_DEAD_UID, slug="orphan", note="老"),
+                _m1_relation("depends_on", "7" * 32, slug="new-bad", note="新增非法类型"),
+            ],
+            summary="新增非法类型关系",
+        )
+        self.assertEqual(code, 7, rejected)
+        self.assertEqual(rejected["status"], "INVALID_INPUT")
+        self.assertEqual(
+            _knowledge_md_path(store, "m1-legacy").read_text(encoding="utf-8"),
+            frozen,
+        )
+        self.assertEqual(self._current(store, "m1-legacy")[1], sha)
+
+    # ---- 验收 3：六查（类型白名单/自指/extends 数量/可解析） ----
+
+    def test_added_relation_pairs_reject_type_self_loop_and_extends_overreach(self):
+        store = make_store()
+        target = self._create(store, "m1-guard-target")
+        other = self._create(store, "m1-guard-other")
+        cases = {
+            "m1-guard-bad-type": [
+                _m1_relation("depends_on", target["k_uid"], slug="m1-guard-target")
+            ],
+            "m1-guard-self": [
+                _m1_relation(
+                    "related", _k_uid_for("m1-guard-self"), slug="m1-guard-self"
+                )
+            ],
+            "m1-guard-two-extends": [
+                _m1_relation("extends", target["k_uid"], slug="m1-guard-target"),
+                _m1_relation("extends", other["k_uid"], slug="m1-guard-other"),
+            ],
+            "m1-guard-dangling": [
+                _m1_relation("extends", _M1_DEAD_UID, slug="gone")
+            ],
+        }
+        for slug, relations in cases.items():
+            with self.subTest(slug=slug):
+                code, data = _run_k_save(
+                    store,
+                    _k_save_payload(slug=slug, relations=relations),
+                    self.tmp_root,
+                )
+                self.assertEqual(code, 7, data)
+                self.assertEqual(data["status"], "INVALID_INPUT")
+                self.assertFalse(_knowledge_md_path(store, slug).exists())
+
+    def test_extends_target_chain_and_incoming_companion_guards(self):
+        store = make_store()
+        anchor = self._create(store, "m1-link-anchor")
+        companion = self._create(
+            store,
+            "m1-link-companion",
+            relations=[
+                _m1_relation("extends", anchor["k_uid"], slug="m1-link-anchor")
+            ],
+        )
+        leaf = self._create(store, "m1-link-leaf")
+
+        # (5) extends 目标自身已持有外出 extends → 拒绝 2 跳链
+        code, data = _run_k_save(
+            store,
+            _k_save_payload(
+                slug="m1-link-grandchild",
+                relations=[
+                    _m1_relation(
+                        "extends", companion["k_uid"], slug="m1-link-companion"
+                    )
+                ],
+            ),
+            self.tmp_root,
+        )
+        self.assertEqual(code, 7, data)
+        self.assertEqual(data["status"], "INVALID_INPUT")
+        self.assertFalse(_knowledge_md_path(store, "m1-link-grandchild").exists())
+
+        # (6) 被存文档已有入向 extends 伴生 → 拒绝新增外出 extends
+        before = _knowledge_md_path(store, "m1-link-anchor").read_text(
+            encoding="utf-8"
+        )
+        code, data = self._revise(
+            store,
+            "m1-link-anchor",
+            relations=[_m1_relation("extends", leaf["k_uid"], slug="m1-link-leaf")],
+        )
+        self.assertEqual(code, 7, data)
+        self.assertEqual(data["status"], "INVALID_INPUT")
+        self.assertEqual(
+            _knowledge_md_path(store, "m1-link-anchor").read_text(encoding="utf-8"),
+            before,
+        )
+
+    # ---- 验收 3：乱序批内联建（两种顺序）+ 批内环拒绝 ----
+
+    def test_batch_extends_create_is_order_independent(self):
+        store = make_store()
+        for suffix, order in (("ab", "cm"), ("ba", "mc")):
+            c_slug = f"m1-batch-{suffix}-c"
+            m_slug = f"m1-batch-{suffix}-m"
+            c_payload = _k_save_payload(
+                slug=c_slug,
+                relations=[
+                    _m1_relation(
+                        "extends", _k_uid_for(m_slug), slug=m_slug, note="批内伴生"
+                    )
+                ],
+            )
+            m_payload = _k_save_payload(slug=m_slug)
+            entries = (
+                [c_payload, m_payload] if order == "cm" else [m_payload, c_payload]
+            )
+            code, data = run_save(
+                store,
+                _join_topic_payload(
+                    topic_id=f"m1-batch-{suffix}", knowledge_mutations=entries
+                ),
+                self.tmp_root,
+            )
+            self.assertEqual(code, 0, data)
+            self.assertEqual(len(data["knowledge"]), 2)
+            conn = _connect(store)
+            try:
+                edge = conn.execute(
+                    "SELECT 1 FROM knowledge_edges WHERE src_k_uid=?"
+                    " AND dst_k_uid=? AND rel_type='extends'",
+                    (_k_uid_for(c_slug), _k_uid_for(m_slug)),
+                ).fetchone()
+                reverse = conn.execute(
+                    "SELECT 1 FROM knowledge_edges WHERE src_k_uid=?",
+                    (_k_uid_for(m_slug),),
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertIsNotNone(edge)
+            self.assertIsNone(reverse)
+
+    def test_batch_extends_cycle_rejected(self):
+        store = make_store()
+        a_slug, b_slug = "m1-cyc-a", "m1-cyc-b"
+        a_payload = _k_save_payload(
+            slug=a_slug,
+            relations=[
+                _m1_relation("extends", _k_uid_for(b_slug), slug=b_slug)
+            ],
+        )
+        b_payload = _k_save_payload(
+            slug=b_slug,
+            relations=[
+                _m1_relation("extends", _k_uid_for(a_slug), slug=a_slug)
+            ],
+        )
+        code, data = run_save(
+            store,
+            _join_topic_payload(
+                topic_id="m1-cyc", knowledge_mutations=[a_payload, b_payload]
+            ),
+            self.tmp_root,
+        )
+        self.assertEqual(code, 7, data)
+        self.assertEqual(data["status"], "INVALID_INPUT")
+        self.assertFalse(_knowledge_md_path(store, a_slug).exists())
+        self.assertFalse(_knowledge_md_path(store, b_slug).exists())
+
+    # ---- 验收 4：封板 `k save --amend` 降级 + undo 还原 ----
+
+    def test_sealed_k_save_amend_degrades_to_new_revision(self):
+        store = make_store()
+        first = self._create(store, "m1-seal-doc")
+        self._seal(store, [first["head_rev_oid"]])
+        code, data = self._revise(
+            store, "m1-seal-doc", summary="封板后的降级 amend", amend=True
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["rev_seq"], 2)
+        self.assertFalse(data["amend"])
+        self.assertTrue(data["degraded"])
+        self.assertFalse(
+            (Path(store) / ".topicdock-amend-pending.json").exists()
+        )
+        doc, _sha = self._current(store, "m1-seal-doc")
+        self.assertEqual(doc.rev_seq, 2)
+        self.assertEqual(doc.summary, "封板后的降级 amend")
+        self.assertEqual(doc.parent_oids, [first["head_rev_oid"]])
+
+        conn = _connect(store)
+        try:
+            row = conn.execute(
+                "SELECT op_type FROM undo_stack ORDER BY undo_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["op_type"], "k_save")
+
+        code, undone = run_cli_json(
+            ["undo", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, undone)
+        restored, _sha = self._current(store, "m1-seal-doc")
+        self.assertEqual(restored.head_rev_oid, first["head_rev_oid"])
+        self.assertEqual(restored.rev_seq, 1)
+
+    # ---- 验收 4：未封板 amend 契约零变化（回归） ----
+
+    def test_unsealed_amend_response_contract_unchanged(self):
+        store = make_store()
+        first = self._create(store, "m1-live-doc")
+        code, data = self._revise(
+            store, "m1-live-doc", summary="未封板原地 amend", amend=True
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(
+            set(data),
+            {
+                "status", "k_uid", "k_slug", "rev_seq", "head_rev_oid",
+                "base_sha", "amend", "echo",
+            },
+        )
+        self.assertTrue(data["amend"])
+        self.assertEqual(data["rev_seq"], 1)
+        self.assertNotEqual(data["head_rev_oid"], first["head_rev_oid"])
+        doc, _sha = self._current(store, "m1-live-doc")
+        self.assertEqual(doc.rev_seq, 1)
+        self.assertEqual(doc.parent_oids, [])
+        conn = _connect(store)
+        try:
+            row = conn.execute(
+                "SELECT op_type FROM undo_stack ORDER BY undo_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["op_type"], "k_amend")
+
+    # ---- 验收 4：联合路径（Topic `td save --amend`）同享降级 ----
+
+    def _joint_sealed_setup(self, store):
+        code, first = run_save(
+            store,
+            _join_topic_payload(knowledge_mutations=[_k_save_payload()]),
+            self.tmp_root,
+        )
+        self.assertEqual(code, 0, first)
+        entry = first["knowledge"][0]
+        self._seal(store, [entry["rev_oid"]])
+        md_sha = topicdock.sha256_text(
+            _knowledge_md_path(store, entry["k_slug"]).read_text(encoding="utf-8")
+        )
+        amend_payload = _join_topic_payload(
+            topic_id="joint-topic",
+            base_hop=first["head_hop"],
+            base_sha=first["base_sha"],
+            mutations=[],
+            summary="联合封板降级 amend",
+            knowledge_mutations=[
+                _k_revision_payload(
+                    entry["k_slug"], entry["k_uid"], entry["rev_oid"], md_sha,
+                    amend=True, patch_meta={"summary": "封板知识条目降级"},
+                )
+            ],
+        )
+        return first, entry, amend_payload
+
+    def test_joint_save_amend_degrades_sealed_knowledge_entry(self):
+        store = make_store()
+        first, entry, amend_payload = self._joint_sealed_setup(store)
+        code, data = run_save(store, amend_payload, self.tmp_root, "--amend")
+        self.assertEqual(code, 0, data)
+        written = data["knowledge"][0]
+        self.assertEqual(written["rev_seq"], 2)
+        doc, _sha = self._current(store, entry["k_slug"])
+        self.assertEqual(doc.rev_seq, 2)
+        self.assertEqual(doc.summary, "封板知识条目降级")
+        self.assertEqual(doc.parent_oids, [entry["rev_oid"]])
+
+        code, undone = run_cli_json(
+            ["undo", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, undone)
+        restored, _sha = self._current(store, entry["k_slug"])
+        self.assertEqual(restored.rev_seq, 1)
+        self.assertEqual(restored.head_rev_oid, entry["rev_oid"])
+        topic_md = topicdock.parse_topic_md(
+            (Path(store) / "topics" / "joint-topic.md").read_text(encoding="utf-8")
+        )
+        self.assertEqual(topic_md.latest.summary, "联合蒸馏首轮")
+
+    def test_joint_amend_journal_records_degraded_knowledge_entry(self):
+        store = make_store()
+        _first, entry, amend_payload = self._joint_sealed_setup(store)
+        with mock.patch.object(
+            topicdock, "push_undo", side_effect=RuntimeError("injected crash")
+        ):
+            code, _data = run_save(store, amend_payload, self.tmp_root, "--amend")
+        self.assertEqual(code, 1)
+        pending_path = Path(store) / ".topicdock-amend-pending.json"
+        self.assertTrue(pending_path.is_file())
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        k_entry = pending["k_entries"][0]
+        self.assertEqual(k_entry["k_slug"], entry["k_slug"])
+        self.assertEqual(k_entry["old_rev_oid"], entry["rev_oid"])
+        disk, _sha = self._current(store, entry["k_slug"])
+        self.assertEqual(disk.rev_seq, 2)
+        self.assertEqual(k_entry["new_rev_oid"], disk.head_rev_oid)
+        self.assertNotEqual(k_entry["new_rev_oid"], entry["rev_oid"])
+        self.assertEqual(
+            k_entry["expected_md_sha"],
+            topicdock.sha256_text(
+                _knowledge_md_path(store, entry["k_slug"]).read_text(
+                    encoding="utf-8"
+                )
+            ),
+        )
+
+        code, _report = run_cli_json(
+            ["doctor", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(pending_path.exists())
+        conn = _connect(store)
+        try:
+            row = conn.execute(
+                "SELECT rev_seq, head_rev_oid FROM knowledge_docs WHERE k_uid=?",
+                (entry["k_uid"],),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["rev_seq"], 2)
+        self.assertEqual(row["head_rev_oid"], disk.head_rev_oid)
+
+    # ---- 修复轮 R1：非白名单/不可回读的关系类型必须在写盘前失败 ----
+
+    def test_unrenderable_relation_types_fail_before_any_write(self):
+        store = make_store()
+        self._create(store, "m1-bad-base")
+        knowledge_dir = Path(store) / "knowledge"
+        krevs_dir = Path(store) / "k_revs"
+        before_knowledge = sorted(path.name for path in knowledge_dir.iterdir())
+        before_krevs = sorted(path.name for path in krevs_dir.iterdir())
+        conn = _connect(store)
+        try:
+            before_counts = tuple(
+                conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("knowledge_docs", "knowledge_edges", "knowledge_fts")
+            )
+        finally:
+            conn.close()
+        target_uid = _k_uid_for("m1-bad-target")
+        cases = {
+            "m1-bad-upper": "Depends",
+            "m1-bad-hyphen": "depends-on",
+            "m1-bad-space": "extends ",
+        }
+        for slug, rel_type in cases.items():
+            with self.subTest(rel_type=rel_type):
+                code, data = _run_k_save(
+                    store,
+                    _k_save_payload(
+                        slug=slug,
+                        relations=[
+                            _m1_relation(
+                                rel_type, target_uid, slug="m1-bad-target"
+                            )
+                        ],
+                    ),
+                    self.tmp_root,
+                )
+                self.assertEqual(data["status"], "INVALID_INPUT", data)
+                self.assertEqual(code, 7, data)
+                self.assertFalse(_knowledge_md_path(store, slug).exists())
+
+        # 零写入：知识目录 / krev 分片 / DB 派生行 / 无 .corrupt 产物
+        self.assertEqual(
+            sorted(path.name for path in knowledge_dir.iterdir()), before_knowledge
+        )
+        self.assertEqual(
+            sorted(path.name for path in krevs_dir.iterdir()), before_krevs
+        )
+        self.assertEqual(list(Path(store).rglob("*.corrupt")), [])
+        conn = _connect(store)
+        try:
+            after_counts = tuple(
+                conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("knowledge_docs", "knowledge_edges", "knowledge_fts")
+            )
+        finally:
+            conn.close()
+        self.assertEqual(after_counts, before_counts)
+
+        # 白名单内的同类目标关系仍可正常落盘（护栏不过宽）
+        code, ok = _run_k_save(
+            store,
+            _k_save_payload(
+                slug="m1-bad-ok",
+                relations=[
+                    _m1_relation("related", target_uid, slug="m1-bad-target")
+                ],
+            ),
+            self.tmp_root,
+        )
+        self.assertEqual(code, 0, ok)
+
+    # ---- 修复轮 R2：新建文档 / recover_uid 的 amend 保持请求语义（零变化） ----
+
+    def test_new_doc_save_amend_keeps_requested_semantics(self):
+        store = make_store()
+        code, data = _run_k_save(
+            store, _k_save_payload(slug="m1-new-amend"), self.tmp_root, "--amend"
+        )
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data["amend"])
+        self.assertNotIn("degraded", data)
+        self.assertEqual(data["rev_seq"], 1)
+        conn = _connect(store)
+        try:
+            row = conn.execute(
+                "SELECT op_type FROM undo_stack ORDER BY undo_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["op_type"], "k_amend")
+
+        code, undone = run_cli_json(["undo", "--store-dir", str(store), "--json"])
+        self.assertEqual(code, 0, undone)
+        self.assertFalse(_knowledge_md_path(store, "m1-new-amend").exists())
+        conn = _connect(store)
+        try:
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM knowledge_docs WHERE k_uid=?",
+                (_k_uid_for("m1-new-amend"),),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(remaining, 0)
+
+    def test_new_doc_save_amend_opens_journal_window(self):
+        store = make_store()
+        with mock.patch.object(
+            topicdock, "push_undo", side_effect=RuntimeError("injected crash")
+        ):
+            code, _data = _run_k_save(
+                store,
+                _k_save_payload(slug="m1-new-amend-crash"),
+                self.tmp_root,
+                "--amend",
+            )
+        self.assertEqual(code, 1)
+        pending_path = Path(store) / ".topicdock-amend-pending.json"
+        self.assertTrue(pending_path.is_file())
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        self.assertEqual(pending["hop_id"], "")
+        self.assertEqual(pending["expected_sha"], "")
+        self.assertEqual(
+            pending["k_entries"][0]["k_slug"], "m1-new-amend-crash"
+        )
+        self.assertEqual(pending["k_entries"][0]["old_rev_oid"], "")
+
+        code, _report = run_cli_json(
+            ["doctor", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(pending_path.exists())
+
+    def test_recover_uid_save_amend_keeps_requested_semantics(self):
+        store = make_store()
+        uid = "5e" * 16
+        _write_tombstone(store, uid, "m1-revived", 2, "v1:" + "ab" * 32)
+        payload = _k_save_payload(slug="m1-revived", uid=uid)
+        payload["recover_uid"] = uid
+        code, data = _run_k_save(store, payload, self.tmp_root, "--amend")
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data["amend"])
+        self.assertNotIn("degraded", data)
+        self.assertEqual(data["rev_seq"], 3)
+        conn = _connect(store)
+        try:
+            row = conn.execute(
+                "SELECT op_type FROM undo_stack ORDER BY undo_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["op_type"], "k_amend")
+
+        code, undone = run_cli_json(["undo", "--store-dir", str(store), "--json"])
+        self.assertEqual(code, 0, undone)
+        self.assertFalse(_knowledge_md_path(store, "m1-revived").exists())
+        ledger = json.loads(
+            (Path(store) / "tombstones" / "index.json").read_text(encoding="utf-8")
+        )
+        self.assertIn(uid, ledger["tombstones"])
+
+    # ---- 修复轮补测：封板台账损坏时既有文档 amend fail-closed 降级 ----
+
+    def test_corrupt_publish_ledger_degrades_existing_doc_amend(self):
+        store = make_store()
+        first = self._create(store, "m1-corrupt-seal")
+        ledger_path = Path(store) / ".topicdock-published.json"
+        ledger_path.write_text("{not-json", encoding="utf-8")
+
+        code, data = self._revise(
+            store, "m1-corrupt-seal", summary="台账损坏期降级 amend", amend=True
+        )
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data["degraded"])
+        self.assertFalse(data["amend"])
+        self.assertEqual(data["rev_seq"], 2)
+        doc, _sha = self._current(store, "m1-corrupt-seal")
+        self.assertEqual(doc.rev_seq, 2)
+        self.assertEqual(doc.parent_oids, [first["head_rev_oid"]])
+        conn = _connect(store)
+        try:
+            row = conn.execute(
+                "SELECT op_type FROM undo_stack ORDER BY undo_id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["op_type"], "k_save")
+
+        # 台账损坏期 undo 失败关闭（§6.2）；修复台账后同一栈项可还原
+        code, blocked = run_cli_json(["undo", "--store-dir", str(store), "--json"])
+        self.assertEqual(code, 7)
+        self.assertIn("UNDO_BLOCKED", blocked["error"])
+        ledger_path.write_text(
+            json.dumps({"v": 1, "published_oids": []}), encoding="utf-8"
+        )
+        code, undone = run_cli_json(["undo", "--store-dir", str(store), "--json"])
+        self.assertEqual(code, 0, undone)
+        restored, _sha = self._current(store, "m1-corrupt-seal")
+        self.assertEqual(restored.rev_seq, 1)
+        self.assertEqual(restored.head_rev_oid, first["head_rev_oid"])
+
+
+# ---------- M3：读路径 1 跳 extends 伴生聚合 / 4 态熔断 / 锁外安全导出（C3+C4+C5） ----------
+
+_READER_SENTINEL = (
+    "<!-- topicdock-reader-export: read-only human copy; "
+    "do not ingest into td k save -->"
+)
+
+
+class TestM3ReadExtensionsAndReaderExport(TopicDockTestCase):
+    """M3：C3 聚合熔断、C4 单调用安全导出、C5 match 伴生标记。"""
+
+    # ---------- 夹具 ----------
+
+    def _create(self, store, slug, **overrides):
+        code, data = _run_k_save(
+            store, _k_save_payload(slug=slug, **overrides), self.tmp_root
+        )
+        self.assertEqual(code, 0, data)
+        return data
+
+    def _extend(self, store, slug, main_slug, *, note="伴生扩展", **overrides):
+        relations = [{
+            "type": "extends",
+            "target_slug": main_slug,
+            "target_uid": _k_uid_for(main_slug),
+            "note": note,
+        }]
+        return self._create(store, slug, relations=relations, **overrides)
+
+    def _view_json(self, store, *argv):
+        return run_cli_json(
+            ["k", "view", *argv, "--store-dir", str(store), "--json"]
+        )
+
+    def _redirect_tmpdir(self, tag="tmp"):
+        import tempfile
+
+        real_tmp = Path(tempfile.gettempdir())
+        real_reader = real_tmp / "topicdock-reader"
+        before = (
+            sorted(path.name for path in real_reader.iterdir())
+            if real_reader.exists() else None
+        )
+        redirect = self.tmp_root / f"redirect-{tag}"
+        redirect.mkdir()
+        original = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = str(redirect)
+
+        def restore():
+            if original is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = original
+            if before is None:
+                self.assertFalse(
+                    real_reader.exists(),
+                    "阅读导出泄漏到真实系统临时根",
+                )
+            else:
+                self.assertEqual(
+                    sorted(path.name for path in real_reader.iterdir()), before
+                )
+
+        self.addCleanup(restore)
+        return redirect
+
+    def _reader_path(self, redirect, store, slug):
+        hash8 = hashlib.sha256(
+            os.path.realpath(str(store)).encode("utf-8")
+        ).hexdigest()[:8]
+        return redirect / "topicdock-reader" / f"{hash8}-{slug}.md"
+
+    def _measured_extension_total(self, store, main_slug, comp_slug):
+        """主文档 + 单个 ok 伴生的引擎侧连贯文本字符总量。"""
+        ctx = topicdock.StoreContext(Path(store))
+        conn = _connect(store)
+        try:
+            main_row = conn.execute(
+                "SELECT * FROM knowledge_docs WHERE k_slug=?", (main_slug,)
+            ).fetchone()
+            comp_row = conn.execute(
+                "SELECT * FROM knowledge_docs WHERE k_slug=?", (comp_slug,)
+            ).fetchone()
+            return (
+                topicdock._knowledge_rendered_chars(
+                    topicdock._knowledge_mount_payload(ctx, conn, main_row)
+                )
+                + topicdock._knowledge_rendered_chars(
+                    topicdock._knowledge_mount_payload(ctx, conn, comp_row)
+                )
+            )
+        finally:
+            conn.close()
+
+    def _revise_main_body(self, store, slug, body):
+        text = _knowledge_md_path(store, slug).read_text(encoding="utf-8")
+        doc = topicdock.parse_knowledge_md(text)
+        payload = _k_revision_payload(
+            slug, doc.k_uid, doc.head_rev_oid, topicdock.sha256_text(text),
+            upsert_section=_k_section_payload(sec_id="S1", body=body),
+        )
+        code, data = _run_k_save(store, payload, self.tmp_root)
+        self.assertEqual(code, 0, data)
+        return data
+
+    # ---------- C3 聚合 + 4 态 ----------
+
+    def test_extensions_none_state_and_default_payload_untouched(self):
+        store = make_store()
+        self._create(store, "m3-none")
+
+        code, data = self._view_json(store, "m3-none", "--with-extensions")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["extensions"], [])
+        self.assertEqual(data["extensions_mode"], "none")
+        self.assertEqual(data["warnings"], [])
+        self.assertNotIn("extension_docs", data)
+        self.assertNotIn("exported_reader_path", data)
+
+        base_keys = {
+            "status", "k_uid", "k_slug", "rev_seq", "title", "domain",
+            "aliases", "summary", "valid_for", "head_rev_oid", "base_sha",
+            "updated_at", "text", "relations", "active_topics",
+        }
+        code, plain = self._view_json(store, "m3-none")
+        self.assertEqual(code, 0, plain)
+        self.assertEqual(set(plain), base_keys)
+        self.assertNotIn("extensions_mode", plain)
+        self.assertNotIn("warnings", plain)
+
+    def test_extensions_degraded_on_corrupt_companion_under_pending_stuck(self):
+        store = make_store()
+        self._create(store, "m3-deg-main")
+        self._extend(store, "m3-deg-comp", "m3-deg-main")
+        # 卡住的 pending 日志：写入冻结但读命令照常运行（§8）
+        (Path(store) / ".topicdock-tombstone-pending.json").write_text(
+            "{not-json", encoding="utf-8"
+        )
+        companion_md = _knowledge_md_path(store, "m3-deg-comp")
+        os.chmod(companion_md, 0o000)
+
+        code, data = self._view_json(store, "m3-deg-main", "--with-extensions")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["extensions_mode"], "degraded")
+        self.assertEqual(len(data["extensions"]), 1)
+        entry = data["extensions"][0]
+        self.assertEqual(entry["k_slug"], "m3-deg-comp")
+        self.assertEqual(entry["status"], "corrupt")
+        self.assertEqual(entry["rendered_chars"], 0)
+        self.assertTrue(data["warnings"])
+        self.assertNotIn("extension_docs", data)
+
+    def test_extensions_inline_with_two_companions(self):
+        store = make_store()
+        self._create(store, "m3-in-main")
+        with mock.patch.object(
+            topicdock, "_utc_now", lambda: "2026-12-04T08:00:01Z"
+        ):
+            self._extend(store, "m3-in-z", "m3-in-main", title="伴生 Z 标题")
+        with mock.patch.object(
+            topicdock, "_utc_now", lambda: "2026-12-04T08:00:02Z"
+        ):
+            self._extend(store, "m3-in-a", "m3-in-main", title="伴生 A 标题")
+
+        code, data = self._view_json(store, "m3-in-main", "--with-extensions")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["extensions_mode"], "inline")
+        # 原始返回序按 (updated_at ASC, k_slug ASC)：先 z 后 a，而非 slug 排序。
+        self.assertEqual(
+            [entry["k_slug"] for entry in data["extensions"]],
+            ["m3-in-z", "m3-in-a"],
+        )
+        self.assertEqual(
+            [doc["k_slug"] for doc in data["extension_docs"]],
+            ["m3-in-z", "m3-in-a"],
+        )
+        for entry in data["extensions"]:
+            self.assertEqual(entry["status"], "ok")
+            self.assertGreater(entry["rendered_chars"], 0)
+            self.assertIn("section_count", entry)
+            self.assertIn("note", entry)
+        self.assertEqual(len(data["extension_docs"]), 2)
+        for doc in data["extension_docs"]:
+            self.assertNotIn("_sections", doc)
+            self.assertTrue(doc["text"])
+
+    def test_extensions_dedup_same_src_multiple_incoming_edges(self):
+        store = make_store()
+        self._create(store, "m3-dd-main")
+        self._extend(store, "m3-dd-comp", "m3-dd-main")
+        absorbed = "ab" * 16
+        conn = _connect(store)
+        try:
+            # 跨端导入图：同一 src 经吸收谱系上的另一入向目标再挂一条 extends 边。
+            conn.execute(
+                "INSERT OR REPLACE INTO knowledge_absorbed(absorbed_uid, target_k_uid)"
+                " VALUES(?,?)",
+                (absorbed, _k_uid_for("m3-dd-main")),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO knowledge_edges(src_k_uid, dst_k_uid,"
+                " dst_slug, rel_type, note) VALUES(?,?,?,?,?)",
+                (
+                    _k_uid_for("m3-dd-comp"),
+                    absorbed,
+                    "m3-dd-alias",
+                    "extends",
+                    "第二条入向边",
+                ),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM knowledge_docs WHERE k_slug='m3-dd-main'"
+            ).fetchone()
+            entries, docs, warnings = topicdock._knowledge_extensions(
+                topicdock.StoreContext(Path(store)), conn, row
+            )
+        finally:
+            conn.close()
+        self.assertEqual([entry["k_slug"] for entry in entries], ["m3-dd-comp"])
+        self.assertEqual(len(docs), 1)
+        self.assertEqual(warnings, [])
+
+    def test_extensions_fused_when_more_than_two_companions(self):
+        store = make_store()
+        self._create(store, "m3-fused-main")
+        for name in ("a", "b", "c"):
+            self._extend(store, f"m3-fused-{name}", "m3-fused-main")
+
+        code, data = self._view_json(store, "m3-fused-main", "--with-extensions")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["extensions_mode"], "fused")
+        self.assertEqual(len(data["extensions"]), 3)
+        self.assertNotIn("extension_docs", data)
+
+    def test_fuse_respects_explicit_max_chars_threshold(self):
+        store = make_store()
+        self._create(
+            store, "m3-th-main",
+            sections=[_k_section_payload(sec_id="S1", body="长" * 4000)],
+        )
+        self._extend(store, "m3-th-comp", "m3-th-main")
+
+        code, fused = self._view_json(
+            store, "m3-th-main", "--with-extensions", "--max-chars", "1000"
+        )
+        self.assertEqual(code, 0, fused)
+        self.assertEqual(fused["extensions_mode"], "fused")
+
+        code, inline = self._view_json(
+            store, "m3-th-main", "--with-extensions", "--max-chars", "100000"
+        )
+        self.assertEqual(code, 0, inline)
+        self.assertEqual(inline["extensions_mode"], "inline")
+
+    def test_fuse_equality_boundary_and_effective_default_12000(self):
+        store = make_store()
+        self._create(
+            store, "m3-eq-main",
+            sections=[_k_section_payload(sec_id="S1", body="边" * 1600)],
+        )
+        self._extend(store, "m3-eq-comp", "m3-eq-main")
+
+        ctx = topicdock.StoreContext(Path(store))
+        conn = _connect(store)
+        try:
+            main_row = conn.execute(
+                "SELECT * FROM knowledge_docs WHERE k_slug='m3-eq-main'"
+            ).fetchone()
+            comp_row = conn.execute(
+                "SELECT * FROM knowledge_docs WHERE k_slug='m3-eq-comp'"
+            ).fetchone()
+            total = (
+                topicdock._knowledge_rendered_chars(
+                    topicdock._knowledge_mount_payload(ctx, conn, main_row)
+                )
+                + topicdock._knowledge_rendered_chars(
+                    topicdock._knowledge_mount_payload(ctx, conn, comp_row)
+                )
+            )
+        finally:
+            conn.close()
+        self.assertGreater(total, 1000)
+        self.assertLess(total, 12000)
+
+        # 恰等上限 → inline；上限 - 1 → fused（确定性边界）。
+        code, equal = self._view_json(
+            store, "m3-eq-main", "--with-extensions", "--max-chars", str(total)
+        )
+        self.assertEqual(code, 0, equal)
+        self.assertEqual(equal["extensions_mode"], "inline")
+        code, over = self._view_json(
+            store, "m3-eq-main", "--with-extensions", "--max-chars", str(total - 1)
+        )
+        self.assertEqual(code, 0, over)
+        self.assertEqual(over["extensions_mode"], "fused")
+
+        # 不传 --max-chars：有效默认 12000，总量明显小于上限 → inline。
+        code, defaulted = self._view_json(
+            store, "m3-eq-main", "--with-extensions"
+        )
+        self.assertEqual(code, 0, defaulted)
+        self.assertEqual(defaulted["extensions_mode"], "inline")
+
+    def test_effective_default_12000_exact_boundary(self):
+        store = make_store()
+        self._create(
+            store, "m3-def-main",
+            sections=[_k_section_payload(sec_id="S1", body="校" * 1000)],
+        )
+        self._extend(store, "m3-def-comp", "m3-def-main")
+
+        initial = self._measured_extension_total(
+            store, "m3-def-main", "m3-def-comp"
+        )
+        self.assertLess(initial, 12000)
+        # 校准正文长度，使主+伴生连贯文本恰为 12000 字符。
+        self._revise_main_body(store, "m3-def-main", "校" * (1000 + 12000 - initial))
+        self.assertEqual(
+            self._measured_extension_total(store, "m3-def-main", "m3-def-comp"),
+            12000,
+        )
+        code, equal = self._view_json(
+            store, "m3-def-main", "--with-extensions"
+        )
+        self.assertEqual(code, 0, equal)
+        self.assertEqual(equal["extensions_mode"], "inline")
+
+        # 再 +1 字符 → 12001，超过有效默认 12000 → fused。
+        self._revise_main_body(
+            store, "m3-def-main", "校" * (1000 + 12000 - initial + 1)
+        )
+        self.assertEqual(
+            self._measured_extension_total(store, "m3-def-main", "m3-def-comp"),
+            12001,
+        )
+        code, over = self._view_json(
+            store, "m3-def-main", "--with-extensions"
+        )
+        self.assertEqual(code, 0, over)
+        self.assertEqual(over["extensions_mode"], "fused")
+
+    def test_knowledge_extensions_missing_and_corrupt_fail_soft(self):
+        store = make_store()
+        self._create(store, "m3-x-main")
+        self._extend(store, "m3-x-missing", "m3-x-main")
+        self._extend(store, "m3-x-corrupt", "m3-x-main")
+        ctx = topicdock.StoreContext(Path(store))
+        conn = _connect(store)
+        try:
+            _knowledge_md_path(store, "m3-x-missing").unlink()
+            _knowledge_md_path(store, "m3-x-corrupt").write_text(
+                "@@@ 不可解析的伴生文档", encoding="utf-8"
+            )
+            row = conn.execute(
+                "SELECT * FROM knowledge_docs WHERE k_slug='m3-x-main'"
+            ).fetchone()
+            entries, docs, warnings = topicdock._knowledge_extensions(
+                ctx, conn, row
+            )
+        finally:
+            conn.close()
+        by_slug = {entry["k_slug"]: entry for entry in entries}
+        self.assertEqual(by_slug["m3-x-missing"]["status"], "missing")
+        self.assertEqual(by_slug["m3-x-missing"]["rendered_chars"], 0)
+        self.assertEqual(by_slug["m3-x-corrupt"]["status"], "corrupt")
+        self.assertEqual(by_slug["m3-x-corrupt"]["rendered_chars"], 0)
+        self.assertEqual(docs, [])
+        self.assertTrue(any("m3-x-missing" in warning for warning in warnings))
+        self.assertTrue(any("m3-x-corrupt" in warning for warning in warnings))
+
+    def test_imported_two_hop_and_cycle_graph_read_tolerated(self):
+        store = make_store()
+        docs = {
+            "m3-hop-a": ["m3-hop-b"],
+            "m3-hop-b": ["m3-hop-c"],
+            "m3-hop-c": [],
+            "m3-cyc-a": ["m3-cyc-b"],
+            "m3-cyc-b": ["m3-cyc-a"],
+            "m3-self": ["m3-self"],
+        }
+        for slug, targets in docs.items():
+            relations = [
+                {
+                    "type": "extends",
+                    "target_slug": target,
+                    "target_uid": _k_uid_for(target),
+                    "note": "跨端导入图",
+                }
+                for target in targets
+            ]
+            _write_knowledge_doc(
+                store, _m1_doc(slug, _k_uid_for(slug), relations=relations)
+            )
+        code, _ = run_cli_json(
+            ["doctor", "--rebuild", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+
+        # 读侧永不递归超过 1 跳：读 C 只看到直接伴生 B，不含 A。
+        code, data = self._view_json(store, "m3-hop-c", "--with-extensions")
+        self.assertEqual(code, 0, data)
+        self.assertEqual([e["k_slug"] for e in data["extensions"]], ["m3-hop-b"])
+        # 成环：A/B 互为直接伴生，不无限递归。
+        code, data = self._view_json(store, "m3-cyc-a", "--with-extensions")
+        self.assertEqual(code, 0, data)
+        self.assertEqual([e["k_slug"] for e in data["extensions"]], ["m3-cyc-b"])
+        # 自边忽略：文档不作为自己的伴生。
+        code, data = self._view_json(store, "m3-self", "--with-extensions")
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["extensions"], [])
+        self.assertEqual(data["extensions_mode"], "none")
+
+    # ---------- C4 导出 ----------
+
+    def test_export_reader_auto_only_exports_on_fused_and_is_safe(self):
+        redirect = self._redirect_tmpdir("auto")
+        store = make_store()
+        self._create(store, "m3-auto-main")
+        self._extend(store, "m3-auto-one", "m3-auto-main")
+
+        code, inline = self._view_json(
+            store, "m3-auto-main", "--with-extensions", "--export-reader-auto"
+        )
+        self.assertEqual(code, 0, inline)
+        self.assertEqual(inline["extensions_mode"], "inline")
+        self.assertNotIn("exported_reader_path", inline)
+        self.assertFalse((redirect / "topicdock-reader").exists())
+
+        self._extend(store, "m3-auto-two", "m3-auto-main", title="伴生二")
+        self._extend(store, "m3-auto-three", "m3-auto-main", title="伴生三")
+        code, fused = self._view_json(
+            store, "m3-auto-main", "--with-extensions", "--export-reader-auto"
+        )
+        self.assertEqual(code, 0, fused)
+        self.assertEqual(fused["extensions_mode"], "fused")
+        exported = Path(fused["exported_reader_path"])
+        expected = self._reader_path(redirect, store, "m3-auto-main")
+        self.assertEqual(os.path.realpath(str(exported)), os.path.realpath(str(expected)))
+        self.assertTrue(exported.is_file())
+        reader_dir = exported.parent
+        self.assertEqual(reader_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(exported.stat().st_mode & 0o777, 0o600)
+        text = exported.read_text(encoding="utf-8")
+        self.assertTrue(text.splitlines()[0] == _READER_SENTINEL)
+        self.assertNotIn("↪ ", text)
+        self.assertIn("m3-auto-main 教程标题", text)
+        self.assertIn("伴生二", text)
+        self.assertIn("伴生三", text)
+
+    def test_export_reader_always_exports_single_doc_and_with_extensions(self):
+        redirect = self._redirect_tmpdir("always")
+        store = make_store()
+        self._create(store, "m3-always-main")
+
+        code, plain = self._view_json(store, "m3-always-main", "--export-reader")
+        self.assertEqual(code, 0, plain)
+        self.assertIn("exported_reader_path", plain)
+        self.assertEqual(plain["extensions"], []) if "extensions" in plain else None
+        self.assertNotIn("extensions_mode", plain)
+        plain_path = Path(plain["exported_reader_path"])
+        self.assertTrue(plain_path.is_file())
+        self.assertEqual(plain_path.stat().st_mode & 0o777, 0o600)
+        self.assertIn("m3-always-main 教程标题", plain_path.read_text(encoding="utf-8"))
+
+        self._extend(store, "m3-always-comp", "m3-always-main")
+        for flag in ("--export-reader", "--export-reader-auto"):
+            code, data = self._view_json(
+                store, "m3-always-main", "--with-extensions", flag
+            )
+            self.assertEqual(code, 0, data)
+            self.assertEqual(data["extensions_mode"], "inline")
+            # --export-reader 恒导出；--export-reader-auto 在 inline 不导出
+            if flag == "--export-reader":
+                self.assertIn("exported_reader_path", data)
+                content = Path(data["exported_reader_path"]).read_text(
+                    encoding="utf-8"
+                )
+                self.assertTrue(Path(data["exported_reader_path"]).is_file())
+                # inline 态 reader 全文只出现一次伴生正文（不重复拼接）
+                self.assertEqual(content.count("m3-always-comp 教程标题"), 1)
+                self.assertNotIn("伴生扩展:", content)
+            else:
+                self.assertNotIn("exported_reader_path", data)
+
+    def test_export_reader_single_doc_human_prints_path(self):
+        redirect = self._redirect_tmpdir("human-single")
+        store = make_store()
+        self._create(store, "m3-hs-main")
+
+        code, out = run_cli(
+            ["k", "view", "m3-hs-main", "--export-reader",
+             "--store-dir", str(store)]
+        )
+        self.assertEqual(code, 0, out)
+        expected = self._reader_path(redirect, store, "m3-hs-main")
+        self.assertTrue(expected.is_file())
+        path_lines = [
+            line for line in out.splitlines()
+            if line.startswith("临时阅读文档: ")
+        ]
+        self.assertEqual(len(path_lines), 1)
+        self.assertEqual(path_lines[0], f"临时阅读文档: {expected}")
+        self.assertFalse(path_lines[0].startswith("↪ "))
+
+    def test_export_reader_auto_omits_key_on_none_and_degraded(self):
+        redirect = self._redirect_tmpdir("auto-skip")
+        store = make_store()
+        self._create(store, "m3-skip-none")
+        code, data = self._view_json(
+            store, "m3-skip-none", "--with-extensions", "--export-reader-auto"
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["extensions_mode"], "none")
+        self.assertNotIn("exported_reader_path", data)
+        self.assertFalse((redirect / "topicdock-reader").exists())
+
+        self._create(store, "m3-skip-deg")
+        self._extend(store, "m3-skip-comp", "m3-skip-deg")
+        (Path(store) / ".topicdock-tombstone-pending.json").write_text(
+            "{bad", encoding="utf-8"
+        )
+        os.chmod(_knowledge_md_path(store, "m3-skip-comp"), 0o000)
+        code, data = self._view_json(
+            store, "m3-skip-deg", "--with-extensions", "--export-reader-auto"
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["extensions_mode"], "degraded")
+        self.assertNotIn("exported_reader_path", data)
+        self.assertFalse((redirect / "topicdock-reader").exists())
+
+    def test_export_reader_selector_after_flag_parses(self):
+        redirect = self._redirect_tmpdir("order")
+        store = make_store()
+        self._create(store, "m3-ord-a")
+        self._create(store, "m3-ord-b")
+
+        code, data = run_cli_json(
+            ["k", "view", "--export-reader", "2",
+             "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, data)
+        self.assertIn("exported_reader_path", data)
+        self.assertEqual(data["k_slug"], "m3-ord-b")
+        expected = self._reader_path(redirect, store, "m3-ord-b")
+        self.assertTrue(expected.is_file())
+
+    def test_reader_export_dir_symlink_fails_soft(self):
+        redirect = self._redirect_tmpdir("symlink")
+        outside = self.tmp_root / "outside-reader"
+        outside.mkdir()
+        (redirect / "topicdock-reader").symlink_to(
+            outside, target_is_directory=True
+        )
+        store = make_store()
+        self._create(store, "m3-sym")
+
+        code, data = self._view_json(store, "m3-sym", "--export-reader")
+        self.assertEqual(code, 0, data)
+        self.assertIsNone(data.get("exported_reader_path"))
+        self.assertTrue(data.get("warnings"))
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_reader_export_foreign_owner_and_wrong_mode_fail_soft(self):
+        redirect = self._redirect_tmpdir("owner")
+        reader_dir = redirect / "topicdock-reader"
+        reader_dir.mkdir(mode=0o700)
+        store = make_store()
+        self._create(store, "m3-owner")
+
+        real_euid = os.geteuid()
+        with mock.patch.object(topicdock.os, "geteuid", lambda: real_euid + 1):
+            code, data = self._view_json(store, "m3-owner", "--export-reader")
+        self.assertEqual(code, 0, data)
+        self.assertIsNone(data.get("exported_reader_path"))
+        self.assertTrue(data.get("warnings"))
+        self.assertEqual(list(reader_dir.iterdir()), [])
+
+        os.chmod(reader_dir, 0o755)
+        code, data = self._view_json(store, "m3-owner", "--export-reader")
+        self.assertEqual(code, 0, data)
+        self.assertIsNone(data.get("exported_reader_path"))
+        self.assertTrue(data.get("warnings"))
+        self.assertEqual(list(reader_dir.iterdir()), [])
+
+    def test_reader_path_human_line_is_fold_exempt(self):
+        redirect = self._redirect_tmpdir("human")
+        store = make_store()
+        self._create(store, "m3-human-main")
+        for name in ("a", "b", "c"):
+            self._extend(store, f"m3-human-{name}", "m3-human-main")
+
+        code, out = run_cli(
+            ["k", "view", "m3-human-main", "--with-extensions",
+             "--export-reader-auto", "--store-dir", str(store)]
+        )
+        self.assertEqual(code, 0, out)
+        path_lines = [
+            line for line in out.splitlines()
+            if line.startswith("临时阅读文档: ")
+        ]
+        self.assertEqual(len(path_lines), 1)
+        self.assertFalse(path_lines[0].startswith("↪ "))
+
+        long_line = "临时阅读文档: " + "a" * 2000
+        folded = topicdock._fold_lines([long_line, "b" * 2000])
+        self.assertEqual(folded[0], long_line)
+        self.assertTrue(any(line.startswith("↪ ") for line in folded[1:]))
+
+    def test_k_view_flag_combination_guards_exit_7(self):
+        self._redirect_tmpdir("guard")
+        store = make_store()
+        self._create(store, "m3-guard")
+        cases = (
+            ("m3-guard", "--with-extensions", "--outline"),
+            ("1.2", "--with-extensions"),
+            ("m3-guard", "--with-extensions", "--section", "S1"),
+            ("m3-guard", "--max-chars", "12000"),
+            ("m3-guard", "--with-extensions", "--max-chars", "999"),
+            ("m3-guard", "--export-reader-auto"),
+            ("m3-guard", "--export-reader", "--outline"),
+            ("m3-guard", "--with-extensions", "--export-reader-auto", "--outline"),
+        )
+        for argv in cases:
+            code, _data = self._view_json(store, *argv)
+            self.assertEqual(code, 7, argv)
+
+    # ---------- C5 match 伴生标记 ----------
+
+    def test_match_card_extends_slug_marker(self):
+        store = make_store()
+        self._create(store, "m3-m-main", title="主文档 BM25 主题",
+                     summary="BM25 检索主文档")
+        self._extend(store, "m3-m-comp", "m3-m-main",
+                     title="伴生 BM25 深潜", summary="BM25 伴生扩展")
+        self._create(store, "m3-m-solo", title="独文档 BM25",
+                     summary="BM25 独立文档")
+
+        code, data = run_cli_json(
+            ["k", "match", "--query", "BM25", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, data)
+        cards = {card["k_slug"]: card for card in data["knowledge"]}
+        self.assertEqual(cards["m3-m-comp"]["extends_slug"], "m3-m-main")
+        self.assertNotIn("extends_slug", cards["m3-m-main"])
+        self.assertNotIn("extends_slug", cards["m3-m-solo"])
+
+    def test_match_extends_slug_resolves_absorbed_target_and_ignores_self(self):
+        store = make_store()
+        self._create(store, "m3-res-main")
+        self._create(store, "m3-res-target")
+        self._extend(store, "m3-res-comp", "m3-res-target")
+        conn = _connect(store)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO knowledge_absorbed(absorbed_uid, target_k_uid)"
+                " VALUES(?,?)",
+                (_k_uid_for("m3-res-target"), _k_uid_for("m3-res-main")),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO knowledge_edges(src_k_uid, dst_k_uid,"
+                " dst_slug, rel_type, note) VALUES(?,?,?,?,?)",
+                (
+                    _k_uid_for("m3-res-comp"),
+                    _k_uid_for("m3-res-comp"),
+                    "m3-res-comp",
+                    "extends",
+                    "跨端导入自边",
+                ),
+            )
+            conn.commit()
+            self.assertEqual(
+                topicdock._knowledge_extends_slug(conn, _k_uid_for("m3-res-comp")),
+                "m3-res-main",
+            )
+        finally:
+            conn.close()
+
+    def test_match_card_extends_slug_kept_within_1450_budget(self):
+        emoji = "\U0001F600"
+        outline = [
+            {
+                "sec_id": f"S{number}",
+                "title": emoji * 36,
+                "role": "mental_model",
+                "insight": emoji * 80,
+            }
+            for number in range(1, 9)
+        ]
+        row = {
+            "k_uid": "a" * 32,
+            "k_slug": "slug-" + "x" * 58,
+            "title": emoji * 60,
+            "domain": "domain",
+            "aliases_json": json.dumps(
+                [chr(0x1F600 + offset) * 20 for offset in range(6)],
+                ensure_ascii=False,
+            ),
+            "summary": emoji * 120,
+            "valid_for": emoji * 120,
+            "outline_json": json.dumps(outline, ensure_ascii=False),
+            "head_rev_oid": "v1:" + "f" * 64,
+            "tier": "all",
+            "matched_terms": 2,
+            "score": 97,
+        }
+        card = topicdock._project_knowledge_match_card(
+            row, extends_slug="target-" + "y" * 200
+        )
+        size = len(json.dumps(card, ensure_ascii=False, indent=2).encode("utf-8"))
+        self.assertLessEqual(size, 1450)
+        self.assertIn("extends_slug", card)
+        # 单参调用行为不变：不携带伴生键
+        solo = topicdock._project_knowledge_match_card(row)
+        self.assertNotIn("extends_slug", solo)

@@ -905,6 +905,30 @@ def _knowledge_absorbed_target(conn: sqlite3.Connection, k_uid: str) -> str | No
     return None
 
 
+def knowledge_target_uids(conn: sqlite3.Connection, k_uid: str) -> list[str]:
+    """只读：`[k_uid]` + 全部经 16 跳环安全吸收闭包解析到 `k_uid` 的 `absorbed_uid`。
+
+    吸收谱系上的伴生（`X extends absorbed_uid`）与入向边查询因此可按闭包穿透；
+    零 schema 迁移（复用 `_knowledge_absorbed_target` 的环保护）。吸收图由
+    导入/legacy 产生的任意畸形（自环、多跳、断链）都只返回可解析项，
+    绝不递归超过 16 跳。
+    """
+    root = str(k_uid)
+    uids = [root]
+    seen: set[str] = {root}
+    for row in conn.execute(
+        "SELECT absorbed_uid FROM knowledge_absorbed ORDER BY absorbed_uid"
+    ).fetchall():
+        uid = str(row["absorbed_uid"])
+        if uid in seen:
+            continue
+        if _knowledge_absorbed_target(conn, uid) != root:
+            continue
+        seen.add(uid)
+        uids.append(uid)
+    return uids
+
+
 def probe_knowledge_refs(conn: sqlite3.Connection, topic_id: str) -> list[dict]:
     """读时 4 态 Doorstop 纯 SQL 探测（环保护吸收闭包；0 次磁盘读写）。"""
     out: list[dict] = []

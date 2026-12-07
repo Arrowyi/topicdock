@@ -1240,6 +1240,8 @@ def _similar_topics_hint(conn, payload, topic_id):
 _K_SECTION_KEYS = frozenset({"sec_id", "title", "role", "insight", "body", "examples"})
 _K_EXAMPLE_KEYS = frozenset({"title", "scenario", "takeaway"})
 _K_RELATION_KEYS = frozenset({"type", "target_slug", "target_uid", "note"})
+# 写时新增关系类型白名单（精确、无空白；存量/孤儿文档的其它类型按 diff-only 原样通过）
+_K_RELATION_TYPES = frozenset({"requires", "extends", "contrasts", "related"})
 _K_ORIGIN_KEYS = frozenset({"topic_id", "topic_uid", "summary"})
 _K_DOC_KEYS = frozenset({
     "title", "domain", "aliases", "summary", "valid_for", "relations",
@@ -1601,6 +1603,37 @@ def _build_knowledge_doc(
     return doc
 
 
+def _relation_roundtrip_key(relation) -> tuple:
+    """关系的落盘往返键：type/target_slug/target_uid/note 四元组。"""
+    data = relation if isinstance(relation, dict) else {}
+    return (
+        str(data.get("type", "")),
+        str(data.get("target_slug", "")),
+        str(data.get("target_uid", "")),
+        str(data.get("note", "") or ""),
+    )
+
+
+def _assert_knowledge_relation_roundtrip(candidate, normalized) -> None:
+    """候选关系必须逐条经 render/parse 无损往返，否则写前失败（零写盘）。
+
+    L2 落盘语法只回读 `[a-z0-9_]+` 类型与非空 target_slug（`20_l2_codec.py`），
+    大写/连字符/首尾空白等类型会在归一化时静默消失；`compute_krev_oid` 自身
+    也先经同一归一化，因此这类丢失不会表现为 OID 漂移，必须在此显式拦截。
+    """
+    candidate_keys = [_relation_roundtrip_key(relation) for relation in candidate]
+    normalized_keys = [_relation_roundtrip_key(relation) for relation in normalized]
+    if candidate_keys == normalized_keys:
+        return
+    for index, key in enumerate(candidate_keys):
+        if index >= len(normalized_keys) or normalized_keys[index] != key:
+            raise InvalidInput(
+                "knowledge 关系无法无损落盘（type 仅允许 [a-z0-9_]+、target_slug "
+                f"非空）: type={key[0]!r} target_uid={key[2]}"
+            )
+    raise InvalidInput("knowledge 关系回合失真")
+
+
 def _finalize_knowledge_doc(doc, old_doc, *, rev_seq: int) -> tuple:
     """限长/粒度校验 → 17 键 oid → 章节 rev → 归一化 md 与 krev 分片。"""
     seen: set = set()
@@ -1640,6 +1673,7 @@ def _finalize_knowledge_doc(doc, old_doc, *, rev_seq: int) -> tuple:
     normalized = parse_knowledge_md(render_knowledge_md(doc))
     if str(normalized.head_rev_oid) != new_oid:
         raise InvalidInput("knowledge 17 键回合恒等校验失败")
+    _assert_knowledge_relation_roundtrip(doc.relations, normalized.relations)
     md_text = render_knowledge_md(normalized)
     krev_header = {
         "v": SUPPORTED_SCHEMA_VERSION,
@@ -1725,6 +1759,10 @@ def _prepare_knowledge_entry(store, conn, payload: dict, *, amend_default: bool,
     recover_corrupt_path = None
     recover_corrupt_text = None
     recover_uid = payload.get("recover_uid")
+    # C1a：请求值只解析一次，全程复用；封板降级仅在「既有文档修订」分支翻转，
+    # 新建文档与 recover_uid 路径保持请求值的既有语义（响应/ journal / undo op）。
+    amend_effective = bool(payload.get("amend", amend_default))
+    degraded = False
 
     if recover_uid is not None:
         ledger, is_corrupt = read_tombstones_ledger(store)
@@ -1900,8 +1938,14 @@ def _prepare_knowledge_entry(store, conn, payload: dict, *, amend_default: bool,
             old_md_text = (store.knowledge_dir / f"{k_slug}.md").read_text(
                 encoding="utf-8"
             )
-            amend = bool(payload.get("amend", amend_default))
-            if amend:
+            if amend_effective:
+                published_oids, ledger_corrupt = read_published_oids(store)
+                if ledger_corrupt or str(old_doc.head_rev_oid) in published_oids:
+                    # 封板（或台账损坏失败关闭）：原地 amend 会篡改跨端已封板修订，
+                    # 自动降级为普通下一修订，绝不覆盖已封板 head。
+                    amend_effective = False
+                    degraded = True
+            if amend_effective:
                 rev_seq = int(old_doc.rev_seq)
                 parent_oids = list(old_doc.parent_oids)
                 ancestor_oids = list(old_doc.ancestor_oids)
@@ -1938,8 +1982,7 @@ def _prepare_knowledge_entry(store, conn, payload: dict, *, amend_default: bool,
         if remove_tombstone_uid is not None and int(normalized.rev_seq) < 2:
             raise InvalidInput("recover_uid 的 rev_seq 必须大于墓碑 max_rev_seq")
     else:
-        amend = bool(payload.get("amend", amend_default))
-        expected = int(old_doc.rev_seq) if amend else int(old_doc.rev_seq) + 1
+        expected = int(old_doc.rev_seq) if amend_effective else int(old_doc.rev_seq) + 1
         if int(normalized.rev_seq) != expected:
             raise InvalidInput("knowledge rev_seq 代数校验失败")
     return {
@@ -1961,6 +2004,9 @@ def _prepare_knowledge_entry(store, conn, payload: dict, *, amend_default: bool,
             str(old_doc.head_rev_oid) if old_doc is not None else ""
         ),
         "rev_seq": int(normalized.rev_seq),
+        "amend": amend_effective,
+        "degraded": degraded,
+        "candidate_relations": [dict(relation) for relation in doc.relations],
         "remove_tombstone_uid": remove_tombstone_uid,
         "corrupt_paths": corrupt_paths,
         "recover_corrupt_path": recover_corrupt_path,
@@ -1989,7 +2035,129 @@ def _prepare_knowledge_plan(store, conn, entries, *, amend_default: bool,
         seen_uid.add(item["k_uid"])
         seen_slug.add(item["k_slug"])
         plan.append(item)
+    _validate_knowledge_relation_hygiene(conn, plan)
     return plan
+
+
+def _relation_pair(relation) -> tuple:
+    return (str(relation.get("type", "")), str(relation.get("target_uid", "")))
+
+
+def _plan_relations(item) -> list:
+    """计划项的有效关系：归一化前的**候选**集合（pass 2 与批内 overlay 唯一口径）。"""
+    relations = item.get("candidate_relations")
+    return relations if isinstance(relations, list) else []
+
+
+def _extends_targets_of(relations) -> set:
+    """关系列表中的外出 `extends` 目标集（单一出处，三处调用共用）。"""
+    return {
+        str(relation.get("target_uid", ""))
+        for relation in relations
+        if str(relation.get("type", "")) == "extends"
+    }
+
+
+def _knowledge_extends_targets(conn, batch, k_uid: str) -> set:
+    """某 k_uid 的有效外出 `extends` 目标集：批内计划优先，其次 DB 现存边。"""
+    item = batch.get(str(k_uid))
+    if item is not None:
+        return _extends_targets_of(_plan_relations(item))
+    return {
+        str(row["dst_k_uid"])
+        for row in conn.execute(
+            "SELECT dst_k_uid FROM knowledge_edges"
+            " WHERE src_k_uid=? AND rel_type='extends'",
+            (str(k_uid),),
+        ).fetchall()
+    }
+
+
+def _resolve_relation_target(conn, batch, target_uid: str):
+    """本地解析关系目标：批内文档 / 存活 DB 文档 / 吸收闭包存活目标；否则 None。"""
+    uid = str(target_uid)
+    if uid in batch:
+        return uid
+    if conn.execute(
+        "SELECT 1 FROM knowledge_docs WHERE k_uid=?", (uid,)
+    ).fetchone() is not None:
+        return uid
+    return _knowledge_absorbed_target(conn, uid)
+
+
+def _knowledge_has_incoming_extends(conn, batch, k_uid: str) -> bool:
+    """被存文档是否已有入向 `extends` 伴生（DB 经吸收闭包穿透 + 批内计划）。"""
+    uid = str(k_uid)
+    targets = knowledge_target_uids(conn, uid)
+    marks = ",".join("?" * len(targets))
+    row = conn.execute(
+        f"SELECT 1 FROM knowledge_edges WHERE rel_type='extends'"
+        f" AND dst_k_uid IN ({marks}) AND src_k_uid != ? LIMIT 1",
+        [*targets, uid],
+    ).fetchone()
+    if row is not None:
+        return True
+    target_set = set(targets)
+    for other_uid, other in batch.items():
+        if other_uid == uid:
+            continue
+        for relation_target in _extends_targets_of(_plan_relations(other)):
+            resolved = _resolve_relation_target(conn, batch, relation_target)
+            if resolved is not None and resolved in target_set:
+                return True
+    return False
+
+
+def _validate_added_extends(conn, batch, item, target_uid: str) -> None:
+    """新增 `extends` 的 (3)-(6) 查：单伴生、可解析、目标无外出、自身无入向。"""
+    outgoing = _extends_targets_of(_plan_relations(item))
+    if len(outgoing) > 1:
+        raise InvalidInput(
+            f"知识文档最多 1 条外出 extends: {item['k_slug']}"
+        )
+    resolved = _resolve_relation_target(conn, batch, target_uid)
+    if resolved is None:
+        raise InvalidInput(f"知识 extends 目标不可本地解析: {target_uid}")
+    if _knowledge_extends_targets(conn, batch, resolved):
+        raise InvalidInput(
+            f"知识 extends 目标自身已持有外出 extends（禁止 2 跳链）: {target_uid}"
+        )
+    if _knowledge_has_incoming_extends(conn, batch, item["k_uid"]):
+        raise InvalidInput(
+            f"知识文档已有入向 extends 伴生，不能再新增外出 extends: "
+            f"{item['k_slug']}"
+        )
+
+
+def _validate_knowledge_relation_hygiene(conn, plan) -> None:
+    """C1 pass 2：只校验**新增** `(type, target_uid)` 关系对（diff-only）。
+
+    存量/孤儿文档里已存在的键（含非白名单类型、孤儿目标）与仅改 note 的编辑
+    原样通过，绝不砖化老文档；新增的 `extends` 另过单伴生/可解析/无 2 跳链四查。
+    """
+    batch = {str(item["k_uid"]): item for item in plan}
+    for item in plan:
+        old_doc = item["old_doc"]
+        existing = (
+            {_relation_pair(relation) for relation in old_doc.relations}
+            if old_doc is not None else set()
+        )
+        added: list = []
+        for relation in _plan_relations(item):
+            pair = _relation_pair(relation)
+            if pair in existing or pair in added:
+                continue
+            added.append(pair)
+        for rel_type, target_uid in added:
+            if rel_type not in _K_RELATION_TYPES:
+                raise InvalidInput(
+                    f"知识关系类型非法（只允许 "
+                    f"{'/'.join(sorted(_K_RELATION_TYPES))}）: {rel_type!r}"
+                )
+            if target_uid == str(item["k_uid"]):
+                raise InvalidInput(f"知识关系不得自指: {item['k_slug']}")
+            if rel_type == "extends":
+                _validate_added_extends(conn, batch, item, target_uid)
 
 
 def _write_knowledge_plan(store, conn, plan) -> dict:
@@ -2762,7 +2930,8 @@ def _k_save_locked(store, conn, payload, amend, force_merge):
         force_merge=bool(force_merge), actor=actor, model=model,
     )
     item = plan[0]
-    amend_effective = bool(payload.get("amend", amend))
+    amend_effective = bool(item["amend"])
+    degraded = bool(item["degraded"])
     deferred: list = []
     pending_path = store.root / _AMEND_PENDING_NAME
     if amend_effective:
@@ -2822,6 +2991,8 @@ def _k_save_locked(store, conn, payload, amend, force_merge):
         hint = _similar_knowledge_hint(conn, payload)
         if hint:
             result["similar_knowledge"] = hint
+    if degraded:
+        result["degraded"] = True
     if deferred:
         result["_deferred"] = deferred
     return result
@@ -3068,17 +3239,14 @@ def _knowledge_active_topics(conn, k_uid: str) -> list:
     ]
 
 
-def _knowledge_mount_payload(store, conn, row, *, section_ids=None) -> dict:
-    """单篇知识挂载载荷：元数据 + 教程正文（按章节顺序）+ 1 跳关系 + active_topics。"""
+def _knowledge_payload_from_doc(conn, row, doc, *, section_ids=None) -> dict:
+    """已解析 doc 的挂载载荷（供主文档与伴生文档共用同一文本基座）。"""
     payload = _knowledge_row_base(row)
     payload["status"] = "OK"
-    doc = _load_knowledge_doc(store, payload["k_slug"])
-    if doc is None:
-        raise ItemNotFoundError(f"知识文件缺失: {payload['k_slug']}")
     payload["text"] = _render_knowledge_sections_text(doc, section_ids)
     payload["relations"] = _knowledge_relations(conn, payload["k_uid"])
     payload["active_topics"] = _knowledge_active_topics(conn, payload["k_uid"])
-    # L6 整篇连贯渲染的结构化正文（自然阅读序，仅选中章节）；
+    # 整篇连贯渲染的结构化正文（自然阅读序，仅选中章节）；
     # `_` 前缀保证 --json 与嵌套内联都不泄漏（顶层由 _visible_items 过滤，
     # 嵌入前经 _strip_internal_payload 剥离）。
     payload["_sections"] = [
@@ -3114,8 +3282,265 @@ def _knowledge_mount_payload(store, conn, row, *, section_ids=None) -> dict:
     return payload
 
 
+def _knowledge_mount_payload(store, conn, row, *, section_ids=None) -> dict:
+    """单篇知识挂载载荷：元数据 + 教程正文（按章节顺序）+ 1 跳关系 + active_topics。"""
+    k_slug = str(row["k_slug"])
+    doc = _load_knowledge_doc(store, k_slug)
+    if doc is None:
+        raise ItemNotFoundError(f"知识文件缺失: {k_slug}")
+    return _knowledge_payload_from_doc(conn, row, doc, section_ids=section_ids)
+
+
+def _build_k_view_lines(result: dict) -> list:
+    """td k view 整篇连贯渲染的行构建：教程全文一篇式输出，不暴露机器凭证。"""
+    lines = [f"# {result.get('title', '')}"]
+    aliases = [str(alias) for alias in result.get("aliases") or [] if str(alias)]
+    updated = str(result.get("updated_at", "") or "")
+    domain = str(result.get("domain", "") or "")
+    meta_parts = []
+    if domain:
+        meta_parts.append(f"领域: {domain}")
+    if aliases:
+        meta_parts.append(f"概念标签: {' · '.join(aliases)}")
+    if updated[:10]:
+        meta_parts.append(f"更新: {updated[:10]}")
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
+    summary = str(result.get("summary", "") or "")
+    if summary:
+        lines.append(f"> {summary}")
+    valid_for = str(result.get("valid_for", "") or "")
+    if valid_for:
+        lines.append(f"适用边界: {valid_for}")
+    sections = result.get("_sections")
+    if sections is None:
+        # 兜底：无结构化正文时按 text 逐行原样呈现
+        lines.append("")
+        lines.extend(str(result.get("text", "") or "").splitlines())
+    else:
+        for section in sections:
+            lines.append("")
+            lines.append(f"## {section.get('title', '')}")
+            insight = str(section.get("insight", "") or "")
+            if insight:
+                lines.append(f"核心要点: {insight}")
+            lines.extend(str(section.get("body", "") or "").splitlines())
+            for example in section.get("examples") or []:
+                lines.append("")
+                lines.append(f"例：{example.get('title', '')}")
+                lines.append(f"场景: {example.get('scenario', '')}")
+                lines.append(f"结论: {example.get('takeaway', '')}")
+    relations = result.get("relations") or []
+    if relations:
+        lines.append("")
+        lines.append("关联知识:")
+        for relation in relations:
+            slug = str(relation.get("target_slug", "") or "")
+            title = str(relation.get("target_title", "") or "")
+            note = str(relation.get("note", "") or "")
+            line = f"- {slug}（{title}）" if title else f"- {slug}"
+            if note:
+                line = f"{line}: {note}"
+            lines.append(line)
+    active_topics = result.get("active_topics") or []
+    if active_topics:
+        lines.append("")
+        lines.append("绑定主题:")
+        for topic in active_topics:
+            topic_id = str(topic.get("topic_id", "") or "")
+            title = str(topic.get("title", "") or "")
+            lines.append(
+                f"- {topic_id}（{title}）" if title else f"- {topic_id}"
+            )
+    mode = result.get("extensions_mode")
+    if mode is not None:
+        extensions = result.get("extensions") or []
+        if mode == "inline":
+            for payload in result.get("_extension_docs") or []:
+                lines.append("")
+                lines.append("---")
+                lines.extend(_build_k_view_lines(payload))
+        elif mode in ("fused", "degraded") and extensions:
+            lines.append("")
+            lines.append("伴生扩展:")
+            for entry in extensions:
+                label = (
+                    f"- {entry.get('k_slug', '')}"
+                    f"（{entry.get('title', '')}）"
+                    f" · {entry.get('rendered_chars', 0)} 字"
+                )
+                status = str(entry.get("status", "ok"))
+                if status != "ok":
+                    label += f" · {status}"
+                lines.append(label)
+    # warnings 与阅读导出路径行对所有 k view 输出生效（含无 --with-extensions 的单文档导出）。
+    for warning in result.get("warnings") or []:
+        lines.append(f"⚠ {warning}")
+    exported = result.get("exported_reader_path")
+    if exported:
+        lines.append(f"临时阅读文档: {exported}")
+    return lines
+
+
+def _knowledge_rendered_chars(payload: dict) -> int:
+    """连贯文本度量（与 `_build_k_view_lines` 同一文本基座）的字符数。"""
+    return len("\n".join(_build_k_view_lines(payload)))
+
+
+def _knowledge_extensions(store, conn, main_row) -> tuple[list, list, list]:
+    """1 跳入向 `extends` 伴生（fail-soft）：返回 (entries, docs, warnings)。
+
+    经 `knowledge_target_uids` 吸收闭包穿透、按 `src_k_uid` 去重、按
+    `(updated_at ASC, k_slug ASC)` 排序；单个伴生的缺失/损坏绝不使主文档读取失败。
+    """
+    main_uid = str(main_row["k_uid"])
+    target_uids = knowledge_target_uids(conn, main_uid)
+    marks = ",".join("?" * len(target_uids))
+    rows = conn.execute(
+        f"SELECT {_KNOWLEDGE_COLUMNS}, e.note AS edge_note"
+        " FROM knowledge_edges e"
+        " JOIN knowledge_docs d ON d.k_uid=e.src_k_uid"
+        f" WHERE e.rel_type='extends' AND e.dst_k_uid IN ({marks})"
+        " AND e.src_k_uid <> ?"
+        " ORDER BY d.updated_at ASC, d.k_slug ASC",
+        (*target_uids, main_uid),
+    ).fetchall()
+    entries: list = []
+    docs: list = []
+    warnings: list = []
+    seen: set = set()
+    for row in rows:
+        uid = str(row["k_uid"])
+        if uid in seen:
+            continue
+        seen.add(uid)
+        slug = str(row["k_slug"])
+        entry = {
+            "k_uid": uid,
+            "k_slug": slug,
+            "title": str(row["title"]),
+            "summary": str(row["summary"]),
+            "note": str(row["edge_note"] or ""),
+            "section_count": len(_knowledge_outline(row)),
+            "rendered_chars": 0,
+            "status": "ok",
+        }
+        path = store.knowledge_dir / f"{slug}.md"
+        doc = None
+        if not path.is_file():
+            entry["status"] = "missing"
+            warnings.append(f"伴生知识缺失: {slug}")
+        else:
+            try:
+                doc = parse_knowledge_md(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                entry["status"] = "corrupt"
+                warnings.append(f"伴生知识不可解析: {slug}")
+        if doc is not None:
+            payload = _knowledge_payload_from_doc(conn, row, doc)
+            entry["rendered_chars"] = _knowledge_rendered_chars(payload)
+            docs.append(payload)
+        entries.append(entry)
+    return entries, docs, warnings
+
+
+def _knowledge_extensions_mode(
+    raw_count: int, ok_count: int, main_chars: int, ok_ext_chars: int, max_chars: int
+) -> str:
+    """4 态确定性熔断：none / degraded / inline / fused。"""
+    if raw_count == 0:
+        return "none"
+    if ok_count == 0:
+        return "degraded"
+    if ok_count <= 2 and main_chars + ok_ext_chars <= max_chars:
+        return "inline"
+    return "fused"
+
+
+_K_READER_SENTINEL = (
+    "<!-- topicdock-reader-export: read-only human copy; "
+    "do not ingest into td k save -->"
+)
+
+
+_K_VIEW_EXTENSION_KEYS = (
+    "extensions", "extensions_mode", "warnings", "extension_docs",
+    "exported_reader_path", "_extension_docs",
+)
+
+
+def _build_k_reader_markdown(result: dict) -> str:
+    """完整不折行阅读 Markdown：哨兵首行 + 主文档 + 全部可读 1 跳伴生。"""
+    main_view = {
+        key: value for key, value in result.items()
+        if key not in _K_VIEW_EXTENSION_KEYS
+    }
+    blocks = ["\n".join(_build_k_view_lines(main_view))]
+    for payload in result.get("_extension_docs") or []:
+        blocks.append("\n".join(_build_k_view_lines(payload)))
+    return _K_READER_SENTINEL + "\n\n" + "\n\n".join(blocks) + "\n"
+
+
+def _k_reader_export_target(store, k_slug: str):
+    """实时解析临时根与目标路径：返回 (directory, target, store_root_real)。"""
+    import tempfile
+
+    tmp_root = (
+        os.environ.get("TMPDIR")
+        or os.environ.get("TEMP")
+        or os.environ.get("TMP")
+        or tempfile.gettempdir()
+    )
+    directory = Path(tmp_root) / "topicdock-reader"
+    store_root_real = os.path.realpath(str(store.root))
+    hash8 = hashlib.sha256(store_root_real.encode("utf-8")).hexdigest()[:8]
+    return directory, directory / f"{hash8}-{k_slug}.md", store_root_real
+
+
+def _export_k_reader(store, markdown: str, k_slug: str):
+    """锁外安全导出：失败返回 (None, warning)，绝不抛出。"""
+    try:
+        import tempfile
+
+        directory, target, store_root_real = _k_reader_export_target(store, k_slug)
+        created = not directory.exists()
+        if created:
+            directory.mkdir(mode=0o700)
+            os.chmod(str(directory), 0o700)
+        info = os.lstat(str(directory))
+        if os.path.islink(str(directory)) or not os.path.isdir(str(directory)):
+            raise OSError("阅读临时目录不是真实目录")
+        if os.name == "posix" and (
+            info.st_uid != os.geteuid() or (info.st_mode & 0o777) != 0o700
+        ):
+            raise OSError("阅读临时目录属主或权限不安全")
+        target_real = os.path.realpath(str(target))
+        if (
+            target_real == store_root_real
+            or target_real.startswith(store_root_real + os.sep)
+        ):
+            raise OSError("阅读临时目标位于 store 内")
+        if os.path.islink(str(target)):
+            raise OSError("阅读临时目标是符号链接")
+        fd, sibling = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(directory))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(markdown)
+            os.chmod(sibling, 0o600)
+            os.replace(sibling, str(target))
+        except BaseException:
+            try:
+                os.unlink(sibling)
+            except OSError:
+                pass
+            raise
+        return os.path.abspath(str(target)), None
+    except (OSError, ValueError) as exc:
+        return None, f"阅读临时导出失败: {exc}"
+
+
 def _strip_internal_payload(payload: dict) -> dict:
-    """嵌入用载荷剥离 `_` 前缀内部键（`_sections` 等仅供 L6 渲染层消费）。"""
+    """嵌入用载荷剥离 `_` 前缀内部键（`_sections` 等仅供渲染层消费）。"""
     return {
         key: value for key, value in payload.items()
         if not str(key).startswith("_")
@@ -3261,6 +3686,50 @@ def cmd_k_use(args) -> tuple[dict, int]:
     return result, EXIT_OK
 
 
+def _selector_targets_section(selector) -> bool:
+    """selector 是否为 `index.sec` / `slug.sec` 形式的节切片。"""
+    text = str(selector or "").strip()
+    matched = _KNOWLEDGE_SELECTOR_RE.fullmatch(text)
+    if matched is not None:
+        return matched.group(2) is not None
+    if "." in text:
+        return text.rpartition(".")[2].isdigit()
+    return False
+
+
+def _validate_k_view_flags(args) -> None:
+    """k view 旗标组合守卫（handler 级，INVALID_INPUT exit 7）。"""
+    with_ext = bool(getattr(args, "with_extensions", False))
+    outline = bool(getattr(args, "outline", False))
+    max_chars = getattr(args, "max_chars", None)
+    export_reader = bool(getattr(args, "export_reader", False))
+    export_auto = bool(getattr(args, "export_reader_auto", False))
+    if with_ext and outline:
+        raise InvalidInput("--with-extensions 不能与 --outline 组合")
+    if with_ext and (
+        getattr(args, "section", None)
+        or _selector_targets_section(getattr(args, "selector", None))
+    ):
+        raise InvalidInput("--with-extensions 仅支持整篇阅读，不能与节切片组合")
+    if max_chars is not None and not with_ext:
+        raise InvalidInput("--max-chars 需要与 --with-extensions 一起使用")
+    if max_chars is not None and int(max_chars) < 1000:
+        raise InvalidInput("--max-chars 不得小于 1000")
+    if export_auto and not with_ext:
+        raise InvalidInput("--export-reader-auto 需要与 --with-extensions 一起使用")
+    if (export_reader or export_auto) and outline:
+        raise InvalidInput("阅读文档导出不能与 --outline 组合")
+
+
+def _k_view_export_will_run(args, result) -> bool:
+    if getattr(args, "export_reader", False):
+        return True
+    return (
+        bool(getattr(args, "export_reader_auto", False))
+        and result.get("extensions_mode") == "fused"
+    )
+
+
 def cmd_k_view_locked(store, conn, args) -> dict:
     row, ordinal = _resolve_knowledge_selector(
         conn, getattr(args, "selector", None)
@@ -3268,11 +3737,35 @@ def cmd_k_view_locked(store, conn, args) -> dict:
     section_ids = _knowledge_section_ids(args, row, ordinal)
     if getattr(args, "outline", False) and section_ids is None:
         return _knowledge_outline_payload(conn, row)
-    return _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+    result = _knowledge_mount_payload(store, conn, row, section_ids=section_ids)
+    if getattr(args, "with_extensions", False):
+        max_chars = getattr(args, "max_chars", None)
+        if max_chars is None:
+            max_chars = 12000
+        extensions, docs, warnings = _knowledge_extensions(store, conn, row)
+        main_chars = _knowledge_rendered_chars(result)
+        ok_entries = [entry for entry in extensions if entry["status"] == "ok"]
+        ok_ext_chars = sum(int(entry["rendered_chars"]) for entry in ok_entries)
+        mode = _knowledge_extensions_mode(
+            len(extensions), len(ok_entries), main_chars, ok_ext_chars,
+            int(max_chars),
+        )
+        result["extensions"] = extensions
+        result["extensions_mode"] = mode
+        result["warnings"] = warnings
+        result["_extension_docs"] = docs
+        if mode == "inline":
+            result["extension_docs"] = [
+                _strip_internal_payload(payload) for payload in docs
+            ]
+    if _k_view_export_will_run(args, result):
+        result["_reader_markdown"] = _build_k_reader_markdown(result)
+    return result
 
 
 def cmd_k_view(args) -> tuple[dict, int]:
     """`td k view <k_slug|index|index.sec> [--outline] [--section]`。"""
+    _validate_k_view_flags(args)
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -3284,6 +3777,16 @@ def cmd_k_view(args) -> tuple[dict, int]:
         except BaseException:
             conn.rollback()
             raise
+    markdown = result.pop("_reader_markdown", None)
+    if markdown is not None:
+        exported, warning = _export_k_reader(
+            store, markdown, str(result.get("k_slug", ""))
+        )
+        if warning is None:
+            result["exported_reader_path"] = exported
+        else:
+            result["exported_reader_path"] = None
+            result.setdefault("warnings", []).append(warning)
     return result, EXIT_OK
 
 
@@ -3298,8 +3801,40 @@ def _card_size(card: dict) -> int:
     return len(json.dumps(card, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
-def _project_knowledge_match_card(row, limit: int = 1450) -> dict:
-    """自截断紧凑 L1 脉络卡：独立 indent=2 严格 ≤1450B（依次截 outline/valid_for/summary）。"""
+def _knowledge_extends_slug(conn, k_uid: str):
+    """伴生标记：外出 `extends` 经吸收闭包解析、目标非自身时的字典序最小 k_slug。"""
+    rows = conn.execute(
+        "SELECT dst_k_uid, dst_slug FROM knowledge_edges"
+        " WHERE src_k_uid=? AND rel_type='extends' ORDER BY dst_slug",
+        (str(k_uid),),
+    ).fetchall()
+    slugs: list = []
+    for row in rows:
+        dst_uid = str(row["dst_k_uid"])
+        resolved = _knowledge_absorbed_target(conn, dst_uid)
+        candidate_uid = resolved if resolved is not None else dst_uid
+        if candidate_uid == str(k_uid):
+            continue  # 自边 / 吸收回自身：忽略
+        slug = str(row["dst_slug"] or "")
+        if resolved is not None:
+            live = conn.execute(
+                "SELECT k_slug FROM knowledge_docs WHERE k_uid=?", (resolved,)
+            ).fetchone()
+            if live is not None:
+                slug = str(live["k_slug"])
+        if slug:
+            slugs.append(slug)
+    return min(slugs) if slugs else None
+
+
+def _project_knowledge_match_card(
+    row, limit: int = 1450, *, extends_slug=None
+) -> dict:
+    """自截断紧凑 L1 脉络卡：独立 indent=2 严格 ≤1450B（依次截 outline/valid_for/summary）。
+
+    伴生文档（外出 `extends` 解析目标非自身）在 aliases 之后、title 之前附加
+    `extends_slug`；非伴生文档省略该键，单参调用行为不变。
+    """
     outline = [
         f"{str(entry.get('sec_id', ''))}: {str(entry.get('title', ''))}"
         for entry in _knowledge_outline(row)
@@ -3310,6 +3845,10 @@ def _project_knowledge_match_card(row, limit: int = 1450) -> dict:
         "title": str(row["title"]),
         "domain": str(row["domain"]),
         "aliases": _knowledge_aliases(row),
+    }
+    if extends_slug is not None:
+        card["extends_slug"] = str(extends_slug)
+    card.update({
         "summary": str(row["summary"]),
         "valid_for": str(row["valid_for"]),
         "tier": str(row["tier"]),
@@ -3317,7 +3856,7 @@ def _project_knowledge_match_card(row, limit: int = 1450) -> dict:
         "score": row["score"],
         "head_rev_oid": str(row["head_rev_oid"]),
         "outline": outline,
-    }
+    })
     while _card_size(card) > limit and card["outline"]:
         last = card["outline"][-1]
         if len(last) <= 2:
@@ -3334,6 +3873,10 @@ def _project_knowledge_match_card(row, limit: int = 1450) -> dict:
             card["aliases"][0] = _shrink_card_text(card["aliases"][0])
             if not card["aliases"][0]:
                 card["aliases"].pop()
+    while _card_size(card) > limit and card.get("extends_slug"):
+        card["extends_slug"] = _shrink_card_text(card["extends_slug"])
+        if not card["extends_slug"]:
+            card.pop("extends_slug", None)
     for field in ("title", "domain", "k_slug"):
         while _card_size(card) > limit and card[field]:
             card[field] = _shrink_card_text(card[field])
@@ -3350,7 +3893,13 @@ def _knowledge_match_query(conn, queries, tier, domain=None):
         "any": {"all", "partial", "any"},
     }.get(tier or "all", {"all"})
     selected = [entry for entry in combined if entry.get("tier") in allowed]
-    cards = [_project_knowledge_match_card(entry) for entry in selected[:5]]
+    cards = [
+        _project_knowledge_match_card(
+            entry,
+            extends_slug=_knowledge_extends_slug(conn, str(entry["k_uid"])),
+        )
+        for entry in selected[:5]
+    ]
     total = conn.execute("SELECT COUNT(*) FROM knowledge_docs").fetchone()[0]
     recall = {
         "all_terms": sum(1 for entry in combined if entry["tier"] == "all"),
@@ -4902,6 +5451,15 @@ def _knowledge_row_full(conn, k_uid: str):
     ).fetchone()
 
 
+def _relation_resolves_into(conn, relation, targets: set) -> bool:
+    """关系目标解析后是否落入 `targets`（吸收闭包穿透；解析失败按孤儿保留）。"""
+    target_uid = str(relation.get("target_uid", ""))
+    if target_uid in targets:
+        return True
+    resolved = _knowledge_absorbed_target(conn, target_uid)
+    return resolved is not None and resolved in targets
+
+
 def _knowledge_delete_refs(conn, k_uid: str) -> tuple[list, list]:
     topics = [
         {"topic_id": str(row["topic_id"]), "title": str(row["title"])}
@@ -4912,13 +5470,16 @@ def _knowledge_delete_refs(conn, k_uid: str) -> tuple[list, list]:
             (str(k_uid),),
         ).fetchall()
     ]
+    targets = knowledge_target_uids(conn, str(k_uid))
+    marks = ",".join("?" * len(targets))
     knowledge = [
         {"k_slug": str(row["k_slug"]), "rel_type": str(row["rel_type"])}
         for row in conn.execute(
-            "SELECT d.k_slug, e.rel_type FROM knowledge_edges e"
+            "SELECT DISTINCT d.k_slug, e.rel_type FROM knowledge_edges e"
             " JOIN knowledge_docs d ON d.k_uid=e.src_k_uid"
-            " WHERE e.dst_k_uid=? ORDER BY d.k_slug, e.rel_type",
-            (str(k_uid),),
+            f" WHERE e.dst_k_uid IN ({marks}) AND e.src_k_uid != ?"
+            " ORDER BY d.k_slug, e.rel_type",
+            [*targets, str(k_uid)],
         ).fetchall()
     ]
     return topics, knowledge
@@ -5204,6 +5765,32 @@ def _k_merge_payload(store, conn, args) -> dict:
         text = str(uid)
         if text and text not in absorbed:
             absorbed.append(text)
+    # 自指集必须在 `_finalize_knowledge_doc` 之前定格：此刻 `knowledge_absorbed`
+    # 表尚未更新，纯 DB 闭包还看不到 src 及其吸收谱系。
+    self_targets = sorted(
+        {
+            str(dst_doc.k_uid),
+            *(str(uid) for uid in absorbed),
+            *knowledge_target_uids(conn, str(dst_doc.k_uid)),
+        }
+    )
+    target_set = set(self_targets)
+    kept_relations = [
+        relation
+        for relation in dst_doc.relations
+        if not _relation_resolves_into(conn, relation, target_set)
+    ]
+    marks = ",".join("?" * len(self_targets))
+    transferred_companion = conn.execute(
+        f"SELECT 1 FROM knowledge_edges WHERE rel_type='extends'"
+        f" AND dst_k_uid IN ({marks}) AND src_k_uid NOT IN ({marks}) LIMIT 1",
+        [*self_targets, *self_targets],
+    ).fetchone()
+    if transferred_companion is not None and _extends_targets_of(kept_relations):
+        raise InvalidInput(
+            "merge 会使目标同时持有外出 extends 与入向 extends 伴生"
+            "（禁止 2 跳链）"
+        )
 
     merged = KnowledgeDoc(
         schema_version=dst_doc.schema_version,
@@ -5222,7 +5809,7 @@ def _k_merge_payload(store, conn, args) -> dict:
         updated_at=_utc_now(),
         last_actor=_normalize_actor(getattr(args, "actor", None)),
         last_model=_normalize_model(getattr(args, "model", None)),
-        relations=list(dst_doc.relations),
+        relations=list(kept_relations),
         origin_topics=list(dst_doc.origin_topics),
         sections=_clone_sections(dst_doc.sections),
         frontmatter_extra=dict(dst_doc.frontmatter_extra),

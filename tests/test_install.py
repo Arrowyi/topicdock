@@ -366,8 +366,8 @@ class TestCommandTemplate(InstallLayoutTestCase):
         self.assertNotIn("合并", text)
 
     def test_command_template_knowledge_subspace_contract(self):
-        """/topicdock k 知识子空间（方案 A）：k 分支先于 topic-id 判断评估、
-        k list/use/match 三分支 + `知识` 别名 + `看`/`聊`/`删` 操作流、无参引导
+        """/topicdock k 知识子空间：k 分支先于 topic-id 判断评估、k list/use/match 三分支 +
+        `知识` 别名、`看`（整篇）/`看`（单节）/`聊` 三路由分层契约（C7/C6）、无参引导
         底部知识库入口行、整篇连贯呈现铁律。"""
         text = self.TEMPLATE_TEXT
         # k 知识子空间三分支 + `知识` 别名
@@ -385,6 +385,41 @@ class TestCommandTemplate(InstallLayoutTestCase):
             "`只看 <领域>`",
         ):
             self.assertIn(needle, text)
+        # 三路由分层契约（C7/C6）：整篇 看 → 单次 `--with-extensions --export-reader-auto`；
+        # 单节 看 → 不带扩展旗标；聊 → `td k use` + 持续创作白名单与 CAS
+        for needle in (
+            "- **`看 <序号|k_slug>`**",
+            "td k view <selector> --with-extensions --export-reader-auto",
+            "`fused`",
+            "`exported_reader_path`",
+            "`术语速览`",
+            "- **`看 <序号>.<节号>`**",
+            "td k view <index>.<sec>` WITHOUT any extension flags",
+            "- **`聊 <序号>`**",
+            "td k use <序号>",
+            "`upsert_section`",
+            "`reorder_sections`",
+            "`patch_meta`",
+            "{title, summary, valid_for, aliases}",
+            "(base_rev_oid, base_sha)",
+            "`STALE_BASE`",
+            "⚓ TopicDock-K:",
+            "read <index> / 看 <序号>, chat <index> / 聊 <序号>",
+        ):
+            self.assertIn(needle, text)
+        # 路由次序：整篇 看 → 单节 看 → 聊 → k 整篇挂载分支
+        self.assertLess(
+            text.index("- **`看 <序号|k_slug>`**"),
+            text.index("- **`看 <序号>.<节号>`**"),
+        )
+        self.assertLess(
+            text.index("- **`看 <序号>.<节号>`**"),
+            text.index("- **`聊 <序号>`**"),
+        )
+        self.assertLess(
+            text.index("- **`聊 <序号>`**"),
+            text.index("- **`k <序号|k_slug>`"),
+        )
         # 整篇连贯呈现铁律：一次性全文 / 不压缩为摘要 / 不暴露机器标签 / 不邀请逐节阅读
         self.assertIn("in ONE coherent pass", text)
         self.assertIn("Never compress the tutorial into a summary", text)
@@ -499,6 +534,51 @@ class TestSkillMdKnowledgeRules(unittest.TestCase):
         self.assertEqual(text.count("- **TopicDock Read (Mount)**:"), 1)
         self.assertEqual(text.count("- **TopicDock Trace (Lineage)**:"), 1)
         self.assertEqual(text.count("- **TopicDock Write (Distill)**:"), 1)
+
+
+    def test_resident_read_write_knowledge_trigger_clauses(self):
+        """常驻 Read/Write 行的知识捕获新触发文案（C6 (1)）被 pin；与既有锚点计数钉共存。"""
+        text = _SKILL_MD.read_text(encoding="utf-8")
+        self.assertIn(
+            "or when an explicit knowledge-save command or a converged reusable "
+            "technical insight needs capture (the same knowledge skill-load trigger "
+            "as the Write line below)",
+            text,
+        )
+        self.assertIn("the no-asking mandate covers Topic `td save` only", text)
+        self.assertIn(
+            "knowledge writes follow the skill's Knowledge-dimension capture/evolution "
+            "rules; the knowledge skill-load trigger matches the Read line above",
+            text,
+        )
+
+    def test_knowledge_capture_terminology_and_evolution_rules(self):
+        """C6 捕获/演化与 C7 术语首用标准在 Knowledge dimension 的锚点（宽松子串钉）。"""
+        text = _SKILL_MD.read_text(encoding="utf-8")
+        for needle in (
+            "Term/Acronym (English full name",
+            "术语速览",
+            "Explanation Closure",
+            "Root-Cause or Trade-off Settled",
+            "Topic Shift or Wrap-up",
+            "Co-trigger with Topic `td save`",
+            "in-context soft state that resets on compaction",
+            "only a merge-vs-extend ambiguity needs user confirmation",
+            "`reorder_sections`",
+            "`patch_meta`",
+            "{title, summary, valid_for, aliases}",
+            "(base_rev_oid, base_sha)",
+            "never `--force-merge`",
+            "⚓ TopicDock-K:",
+            '"amend": true|false',
+            "zero historical changelog notes",
+            "single-owner `extends` companion",
+            "`td k view <sel> --with-extensions --export-reader-auto`",
+            "exported_reader_path",
+            "SOLE explicit exception to integral coherent reading",
+            "`td k view <index>.<sec>`",
+        ):
+            self.assertIn(needle, text)
 
 
 class TestEngineExecutable(InstallLayoutTestCase):

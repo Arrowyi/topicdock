@@ -1,5 +1,5 @@
 ---
-description: "TopicDock topic memory entry — with no arguments, list available topics and guide mounting/creation; with an argument, mount that topic, or open the knowledge dimension (`k` / `知识`) directly. Keywords: topic memory / 主题记忆, continue <id|index> / 继续 <id|序号>, delete <index> / 删 <序号>, knowledge / 知识."
+description: "TopicDock topic memory entry — with no arguments, list available topics and guide mounting/creation; with an argument, mount that topic, open the knowledge dimension (`k` / `知识`) directly, or read/mount a knowledge doc (`看 <序号>` integrated full read, `看 <序号>.<节号>` single section, `聊 <序号>` focused deep-dive). Keywords: topic memory / 主题记忆, continue <id|index> / 继续 <id|序号>, delete <index> / 删 <序号>, knowledge / 知识, read <index> / 看 <序号>, chat <index> / 聊 <序号>."
 ---
 <!-- topicdock:command-managed -->
 
@@ -12,10 +12,17 @@ The user invoked the `/topicdock` command; the text appended after the command i
 Evaluate the knowledge-subspace branches below BEFORE the normal topic-id judgment.
 
 - **Exactly `k` or `知识`, with nothing appended after it** — knowledge-library overview: call `td k list` and present the two-layer domain-grouped list it returns. Below the list, in natural language:
-  - Always write: "Reply `看 <序号>` to read a knowledge tutorial in full, or reply `聊 <序号>` to mount it for a focused deep-dive."
+  - Always write: "Reply `看 <序号>` to read a knowledge tutorial in full (or `看 <序号>.<节号>` for a single section), or reply `聊 <序号>` to mount it for a focused deep-dive."
   - Always write: "Reply `删 <序号>` if you want a knowledge doc removed: I will first show a deletion preview via `td k delete <序号> --dry-run`, and will execute `td k delete <k_slug> --yes` only after you explicitly reply with that doc's full k_slug."
   - Only when further pages exist: "Reply 'next page' / 『下一页』 to see more, or reply 'all' / 『全部』 to list every doc at once." Do not write this line when there is only one page.
   - Always write: "You may also filter the list by domain (reply `只看 <领域>`) or give keywords directly, and I will list only the matching knowledge docs."
+- **`看 <序号|k_slug>`** (a reply after a knowledge list, or `看` with a doc selector appended to the command) — whole-doc integrated read: call `td k view <selector> --with-extensions --export-reader-auto` in ONE call, then present per the returned `extensions_mode`:
+  - `inline` → full main doc + separator + full companion docs, coherently in one pass.
+  - `fused` → the engine already wrote the temporary reader file: present the full main doc + a prominent extensions summary list + `exported_reader_path` (this is the sole explicit exception to integral coherent reading).
+  - `none` / `degraded` → the full main doc (plus any `warnings[]` when degraded).
+  Hard rules (same as the integral mount below): never compress into a summary, never expose machine labels such as `[S1] (role=...)` or credential noise, never invite section-by-section reading. If the title/summary or a legacy doc introduces unexplained core acronyms before the body expands them, prepend a short labeled `术语速览` note without altering stored text.
+- **`看 <序号>.<节号>`** — single-section read: call `td k view <index>.<sec>` WITHOUT any extension flags and present just that section.
+- **`聊 <序号>`** — mount for focused deep-dive / continuous authoring: call `td k use <序号>`, present the full tutorial in one coherent pass, then stay in continuous authoring mode. Auto-save ONLY whitelisted local edits on the mounted doc — `upsert_section` / `reorder_sections` / `patch_meta` restricted to `{title, summary, valid_for, aliases}` — always with the mandatory `(base_rev_oid, base_sha)` CAS (on a `STALE_BASE` conflict, re-read and re-diff on the fresh base, never overwrite) and echo `⚓ TopicDock-K:` after each save. Any edit touching `relations` / `absorbed_uids` / `origin_topics` / `delete_section`, or creating a new doc or an `extends` companion, requires explicit user confirmation first.
 - **`k <序号|k_slug>` or `知识 <序号|k_slug>`, where the sub-argument is a pure list index (e.g. `1`) or a single k_slug shape** — integral full-text mount: call `td k use <selector>` (this mounts the whole tutorial and returns its CAS credentials), then present the ENTIRE tutorial in ONE coherent pass — background through mechanism through boundary, the full text with all its worked examples. Hard rules:
   - Never compress the tutorial into a summary; the user reads the complete text.
   - Never expose machine labels such as `[S1] (role=...)` or credential noise (k_uid / base_sha lines).
