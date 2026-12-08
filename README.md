@@ -49,7 +49,7 @@ td save --stdin --json --amend < payload.json   # same-session increment: update
 - `--store-dir <dir>`: use this store directory explicitly.
 - `--workspace <dir>`: override the starting point of store resolution (default: the current directory).
 
-See [`SKILL.md`](SKILL.md) for the complete agent workflow contract, and [`references/cli-contract.md`](references/cli-contract.md) for all 11 subcommands, JSON payload/output schemas, and exit codes `0–7`.
+See [`SKILL.md`](SKILL.md) for the complete agent workflow contract, and [`references/cli-contract.md`](references/cli-contract.md) for all 14 top-level + 7 `td k` subcommands, JSON payload/output schemas, and exit codes `0–7`.
 
 ## The /topicdock Command
 
@@ -70,6 +70,16 @@ After installation, type `/topicdock` in your client to mount or switch topics. 
 
 Reinstalling upgrades TopicDock-managed command files, and uninstalling removes them. A custom file of yours with the same name is left untouched: the installer warns and skips it, so it is never silently overwritten.
 
+## Cross-Window Sync Hooks
+
+When TopicDock is installed for a host with hook support (OpenCode V2 via a thin plugin, TRAE via `hooks.json`), a standalone probe script (`topicdock_hook.py`) runs on every prompt submit and keeps a mounted topic's premises fresh across windows — with zero user-agent turns:
+
+- **Steady state costs nothing.** When no other window changed your mounted entities, the probe returns 0 bytes and injects nothing — 0 injected tokens, 0 extra tool steps, no prompt-cache invalidation. The OpenCode plugin bridge is bounded at 500ms.
+- **On a change, one ID-only pointer.** A single `[TopicDock sync] …` line (≤600 characters) is injected. It carries only validated IDs (topic/hop/item/knowledge ids) — never stored prose, never CAS credentials — plus the authoritative command to rerun, e.g. `auth-refactor advanced H001->H005 -> td use auth-refactor --trace auto`. The agent runs that remount in the same turn and continues on fresh premises.
+- **Fail-open everywhere.** A deleted script, a missing interpreter, lock contention, a busy store, or a corrupt database all exit 0 and inject nothing; a prompt is never blocked by TopicDock. Hook state is advisory: `td doctor` reports installed-hook health in its top-level `sync_hook` check (missing-script / stale-config diagnostics) without changing the exit code.
+- **Cursor has no pre-prompt injection capability** (Layer-1 fallback): on Cursor, freshness relies on the workflow discipline in [`SKILL.md`](SKILL.md) alone — no `td` behavior differs.
+- **TRAE note:** hooks may require a local/permitted run mode to read the store and write watermarks; fresh or subagent sessions with no recorded watermark inject nothing. `td doctor`'s `sync_hook` check surfaces missing-script or stale diagnostics — the mitigation is diagnostic visibility, not silent failure.
+
 ## Installation
 
 **Requirements:** Python ≥ 3.9 and nothing else. It uses only the standard library, so there is no `pip install`.
@@ -81,39 +91,42 @@ curl -fsSL https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/inst
 ```
 
 - To read the script before running it, pipe it to a pager instead: `curl -fsSL https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/install.sh | less`. It is plain text, not compressed or obfuscated.
-- In an AI agent chat (Claude Code, Cursor, OpenCode, Codex), paste the command as-is. The agent runs it and completes the install.
-- To install or upgrade a specific client, add the optional flag: `... | bash -s -- --client cursor`. With no arguments, the script upgrades the clients already installed on your machine. If none has ever been installed, it prints example commands for all four clients and exits with code 2. Re-run it with `--client`.
-- The install injects a resident wake-up rule block into `<cwd>/AGENTS.md` in your **current working directory** (`<cwd>/CLAUDE.md` for `claude`). Run the installer from your project root so the rules land in your project's root `AGENTS.md` / `CLAUDE.md`. The block includes the engine call path for your machine, and injection is idempotent, so re-running it is safe. On uninstall, the block is kept or removed depending on whether other installed clients still need it.
+- In an AI agent chat (Claude Code, Cursor, OpenCode, Codex, TRAE), paste the command as-is. The agent runs it and completes the install.
+- **One line, any client set.** Add `--client auto` to install every host detected on your machine, a comma list for an exact set (`--client opencode,cursor,trae`), or a single name (`--client cursor`, `--client trae`, `--client trae-cn` for the TRAE China build). With no arguments, the script upgrades the clients already installed on your machine (preserving their existing hook state). If none has ever been installed, it prints example commands for all clients and exits with code 2. Re-run it with `--client`. `--with-hooks` / `--no-hooks` gate hook wiring explicitly; a bare upgrade never silently adds hooks to a hook-less install.
+- The install injects a resident wake-up rule block into `<cwd>/AGENTS.md` in your **current working directory** (`<cwd>/CLAUDE.md` for `claude`; `<cwd>/.trae/rules/topicdock.md` for `trae` / `trae-cn`, shared by both TRAE builds). Run the installer from your project root so the rules land in your project's root files. The block includes the engine call path for your machine, and injection is idempotent, so re-running it is safe. On uninstall, the block is kept or removed depending on whether other installed clients still need it.
 
 **Install from source.** Clone the repository and run:
 
 ```bash
-python3 scripts/install.py --client claude|opencode|cursor|codex|all [--dest <dir>] [--uninstall]
+python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|auto|all [--dest <dir>] [--with-hooks|--no-hooks] [--uninstall]
 ```
 
 `install.py` does the following:
 
-1. Copies `SKILL.md`, `references/`, and `scripts/topicdock.py` into the client's skill directory.
-2. Idempotently injects the resident wake-up rule block into `<cwd>/CLAUDE.md` (`claude`) or `<cwd>/AGENTS.md` (`opencode` / `cursor` / `codex`).
-3. Installs the `/topicdock` command file for `claude` and `opencode` (see the table below). `--dest <dir>` installs somewhere other than the default client locations, redirects command files to `<dest>/<client>/commands/`, and skips creating the global store.
-4. Creates a symlink at `~/.local/bin/td` pointing to the installed engine. That directory must be on your `PATH`. If it is not writable, the installer prints an `alias` suggestion instead.
-5. Unless `--dest` is set, creates or confirms the global store `~/.topicdock/` at the end (idempotent).
+1. Copies `SKILL.md`, `references/`, and the engine (`scripts/topicdock.py` + the sync-hook probe `scripts/topicdock_hook.py`) into the client's skill directory.
+2. Idempotently injects the resident wake-up rule block into `<cwd>/CLAUDE.md` (`claude`) or `<cwd>/AGENTS.md` (`opencode` / `cursor` / `codex`; `<cwd>/.trae/rules/topicdock.md` for `trae` / `trae-cn`, shared by both TRAE builds).
+3. Installs the `/topicdock` command file for `claude` and `opencode` (see the table below). `--dest <dir>` installs somewhere other than the default client locations, redirects command files to `<dest>/<client>/commands/`, rules to `<dest>/rules/`, and skips creating the global store.
+4. For hook-capable clients, wires the sync hooks (OpenCode plugin directory with the recorded interpreter/script paths; TRAE `~/.trae[-cn]/hooks.json` `SessionStart` + `UserPromptSubmit` entries, idempotent JSON merge) — unless `--no-hooks`; every hook command ends with `; exit 0` so it can never block a prompt.
+5. Creates a symlink at `~/.local/bin/td` pointing to the installed engine. That directory must be on your `PATH`. If it is not writable, the installer prints an `alias` suggestion instead.
+6. Unless `--dest` is set, creates or confirms the global store `~/.topicdock/` at the end (idempotent).
 
 `--uninstall` reverses all of this: the skill directory, the TopicDock-managed command files, the rule block, and the symlink. Anything in your memory files outside the rule block is preserved. Uninstalling never deletes your topic database.
 
 Where each client's skill and command file go (the `--client` values match the first column):
 
-| Client | Skill directory | Command file |
-|---|---|---|
-| `claude` | `~/.claude/skills/topicdock` | `~/.claude/commands/topicdock.md` |
-| `opencode` | `~/.config/opencode/skills/topicdock` | `~/.config/opencode/commands/topicdock.md` |
-| `cursor` | `~/.cursor/skills/topicdock` | none (the skill carries the entry) |
-| `codex` | `<cwd>/.agents/skills/topicdock` | none (the skill carries the entry) |
+| Client | Skill directory | Command file | Sync hooks |
+|---|---|---|---|
+| `claude` | `~/.claude/skills/topicdock` | `~/.claude/commands/topicdock.md` | — |
+| `opencode` | `~/.config/opencode/skills/topicdock` | `~/.config/opencode/commands/topicdock.md` | V2 plugin `~/.config/opencode/plugins/topicdock/` |
+| `cursor` | `~/.cursor/skills/topicdock` | none (the skill carries the entry) | — (no injection capability) |
+| `codex` | `<cwd>/.agents/skills/topicdock` | none (the skill carries the entry) | — |
+| `trae` | `~/.trae/skills/topicdock` | `~/.trae/commands/topicdock.md` | `~/.trae/hooks.json` (`SessionStart` + `UserPromptSubmit`) |
+| `trae-cn` | `~/.trae-cn/skills/topicdock` | `~/.trae-cn/commands/topicdock.md` | `~/.trae-cn/hooks.json` (`SessionStart` + `UserPromptSubmit`) |
 
 Notes:
 
 - Installing or uninstalling `cursor` (or `all`) automatically cleans up any older TopicDock-managed `~/.cursor/commands/topicdock.md`. Files of yours with that name are left untouched, and in `--dest` mode the cleanup only touches `<dest>/cursor/commands`.
-- The Codex skill directory is the only project-level shared root, `<cwd>/.agents/skills/topicdock`. The rule block in `<cwd>/AGENTS.md` is shared by `opencode`, `cursor`, and `codex`. Uninstalling any one of them checks the other clients' skill directories and keeps or removes the block accordingly. The block in `<cwd>/CLAUDE.md` belongs to `claude` alone.
+- The Codex skill directory is the only project-level shared root, `<cwd>/.agents/skills/topicdock`. The rule block in `<cwd>/AGENTS.md` is shared by `opencode`, `cursor`, and `codex`; the `<cwd>/.trae/rules/topicdock.md` block is shared by `trae` and `trae-cn`. Uninstalling any one of them checks the other clients in the same shared group and keeps or removes the block accordingly. The block in `<cwd>/CLAUDE.md` belongs to `claude` alone.
 - The `td` symlink runs the `python3` found on your `PATH`, which must be ≥ 3.9. If your default `python3` is older than 3.9, or `~/.local/bin` is not on your `PATH`, invoke the engine with a specific Python ≥ 3.9 interpreter, for example `python3.11 <skill-dir>/scripts/topicdock.py <subcommand>`.
 - TopicDock v1 targets macOS and Linux (the one-line installer is a bash script). On Windows, use the one-line install through WSL (Windows Subsystem for Linux), or install from source.
 
@@ -190,5 +203,5 @@ The store is made of ordinary files, so any backup or sync tool works on it. `to
 
 - [`SKILL.md`](SKILL.md): the resident rules and the complete workflow contract for the main agent
 - [`references/markdown-spec.md`](references/markdown-spec.md): exact syntax of `topics/<id>.md` and `hops/hop-NNN.md`, escaping rules, and cold-rebuild invariants
-- [`references/cli-contract.md`](references/cli-contract.md): the 11 subcommands, JSON input/output schemas, exit codes `0–7`, and the `STALE_BASE` absorption protocol
+- [`references/cli-contract.md`](references/cli-contract.md): all 14 top-level + 7 `td k` subcommands, JSON input/output schemas, exit codes `0–7`, the `STALE_BASE` absorption protocol, the sync-hook/probe contract, and the multi-client installer flags
 - [`README.zh-CN.md`](README.zh-CN.md): this page in Simplified Chinese

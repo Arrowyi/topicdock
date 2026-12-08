@@ -38,6 +38,48 @@ def atomic_write_text(path: Path, content: str) -> None:
         os.close(dir_fd)
 
 
+def atomic_write_text_unique(path: Path, content: str) -> None:
+    """原子写文本（唯一临时名）：同目录 `<name>.<pid>.<uuid>.tmp` → os.replace。
+
+    与 `atomic_write_text` 同等的 flush+fsync + BaseException 清理纪律；临时名带
+    pid+uuid，允许同一进程/多进程并发写同一目标而互不覆盖彼此的临时文件。
+    """
+    path = Path(path)
+    token = uuid.UUID(bytes=os.urandom(16)).hex
+    tmp_name = f"{path.name}.{os.getpid()}.{token}.tmp"
+    tmp_path = path.parent / tmp_name
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass  # 部分文件系统不支持目录 fsync；os.replace 本身已是原子操作
+    finally:
+        os.close(dir_fd)
+
+
 def sha256_text(content: str) -> str:
     """UTF-8 编码后 SHA-256，64 位小写 hex。"""
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -53,6 +95,28 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def resolve_state_dir() -> Path:
+    """用户状态根 `${XDG_STATE_HOME:-~/.local/share}/topicdock`。
+
+    固定根：`managed-hooks.json` 与 `recorder-metrics.json` 落在这里；不受
+    `TOPICDOCK_WATERMARK_DIR` 覆盖影响。
+    """
+    base = os.environ.get("XDG_STATE_HOME") or ""
+    if base:
+        root = Path(base).expanduser()
+    else:
+        root = Path.home() / ".local" / "share"
+    return root / "topicdock"
+
+
+def resolve_watermark_dir() -> Path:
+    """会话水位目录 `${TOPICDOCK_WATERMARK_DIR:-<state_dir>/watermarks}`。"""
+    override = os.environ.get("TOPICDOCK_WATERMARK_DIR") or ""
+    if override:
+        return Path(override).expanduser()
+    return resolve_state_dir() / "watermarks"
 
 
 class FileLock:

@@ -2406,7 +2406,7 @@ GOLDEN_JSON_SHA256 = {
     # M4 有意再生成：双亲 artifacts 并集保留后合流 md/base_sha 变化
     "merge": "33f9ca94104b22bb3fd7990b41f664e80323a715f54c49241e96b3d78c2d92f6",
     # M2 有意再生成：doctor 的 checks 新增 knowledge_index 与 tombstones_ledger 两项
-    "doctor": "0ddd55ff24f462dcb5f7324eb3f3c2c96bb2a25b31865ccf2982cf15aff6df6f",
+    "doctor": "07313a6af158f0e69b21fb347fb53d9930c8fc2257109917d6905451f2748b5d",
     "undo": "2c24a7cfe91dc337862cca1710e762f030740c05b782fbb1fffdd78d253ed28b",
 }
 
@@ -2668,6 +2668,8 @@ class TestHumanReadableRendering(TopicDockTestCase):
         golden 生成：将 tree 37116ac371b2950a105e76e518e907984719ff5e 只读解包到
         临时目录并 build，以固定 `_utc_now`（2026-11-01T00:00:00Z）与递增 uuid4
         序列跑本 fixture 序列，将 store/workspace/HOME 绝对路径归一后取 sha256。
+        M1 sync 后 doctor 的 --json 顶层包含 sync_hook 咨询项（design M2e /
+        AC3(e) + AC6 absent-case），故 doctor golden 按同一配方再生成。
         """
         home = self.home_dir
         workspace = self.workspace_dir

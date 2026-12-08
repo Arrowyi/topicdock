@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# TopicDock 一句话安装脚本：探测 Python → 获取源码 → 差异安装 → 直跑已装引擎自检。
+# TopicDock 一句话安装脚本：探测 Python → 获取源码 → 委托 install.py（registry 驱动）。
 #
 # 用法（终端直接执行，或在 AI Agent 聊天里原文粘贴发送）：
 #   curl -fsSL https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/install.sh | bash
 #   ... | bash -s -- --client cursor
+#   ... | bash -s -- --client trae-cn --with-hooks
+#   ... | bash -s -- --list-clients | --detect-installed | --verify
+#
+# 本脚本不含任何客户端表：客户端清单、探测、安装、卸载与自检全部委托
+# `install.py`（`adapters.ADAPTER_REGISTRY` 是单一事实源）。
 #
 # 环境变量：
 #   TOPICDOCK_SRC_DIR  非空时直接使用该本地源码目录（测试注入点；脚本绝不删除它）。
@@ -15,54 +20,52 @@ REPO_URL="https://github.com/Arrowyi/topicdock.git"
 ARCHIVE_URL="https://github.com/Arrowyi/topicdock/archive/refs/heads/main.tar.gz"
 INSTALL_SH_URL="https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/install.sh"
 
-VALID_CLIENTS="claude cursor opencode codex all"
-
 say() { printf '%s\n' "$*"; }
 err() { printf '%s\n' "$*" >&2; }
 
 usage() {
     cat <<'EOF'
 TopicDock 安装脚本
-用法: install.sh [--client claude|cursor|opencode|codex|all]
-  不带 --client 时自动升级本机已装客户端；一个都没装过会打印示例命令并以退出码 2 结束。
+用法: install.sh [--client <name>[,<name>...]|auto|all] [--with-hooks|--no-hooks]
+                 [--upgrade-only] [--dest <dir>] [--uninstall]
+                 [--list-clients] [--detect-installed] [--detect-available] [--verify]
+  不带参数时自动升级本机已装客户端；一个都没装过会打印示例命令并以退出码 2 结束。
 EOF
 }
 
-# ---------- 参数解析 ----------
-CLIENT=""
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --client)
-            if [ "$#" -lt 2 ]; then
-                err "install.sh: --client 需要一个值（claude|cursor|opencode|codex|all）"
-                exit 2
-            fi
-            CLIENT="$2"
-            shift 2
-            ;;
-        --client=*)
-            CLIENT="${1#--client=}"
-            shift
-            ;;
+# ---------- 参数 ----------
+# 只拦截 --help；其余参数原样透传给 install.py（零客户端表）。
+# 安装/卸载动作按**所有**参数分类（选项顺序无关），并记住 --dest 供自检使用。
+IS_INSTALL=0
+IS_PASSTHROUGH=0
+IS_UNINSTALL=0
+DEST=""
+PREV=""
+for ARG in "$@"; do
+    case "$ARG" in
         -h|--help)
             usage
             exit 0
             ;;
-        *)
-            err "install.sh: 未知参数: $1"
-            exit 2
+        --client|--client=*) IS_INSTALL=1 ;;
+        --uninstall) IS_UNINSTALL=1 ;;
+        --list-clients|--detect-installed|--detect-available|--verify)
+            IS_PASSTHROUGH=1
             ;;
+        --dest=*) DEST="${ARG#--dest=}" ;;
     esac
+    if [ "$PREV" = "--dest" ]; then
+        DEST="$ARG"
+    fi
+    PREV="$ARG"
 done
 
-if [ -n "$CLIENT" ]; then
-    case " $VALID_CLIENTS " in
-        *" $CLIENT "*) ;;
-        *)
-            err "install.sh: 非法 --client 值: ${CLIENT}（可选 claude|cursor|opencode|codex|all）"
-            exit 2
-            ;;
-    esac
+if [ "$#" -eq 0 ]; then
+    set -- --upgrade-only
+    IS_INSTALL=1
+fi
+if [ "$IS_PASSTHROUGH" -eq 1 ]; then
+    IS_INSTALL=0
 fi
 
 # ---------- Python 探测（≥ 3.9） ----------
@@ -148,126 +151,52 @@ else
     fi
 fi
 
-# ---------- 差异安装 ----------
-FAILED_CLIENTS=""
-INSTALLED_CLIENTS=""
-
-run_install_one() {
-    local client="$1"
-    say "→ 安装/升级 $client"
-    if "$PY" "$SRC/scripts/install.py" --client "$client"; then
-        INSTALLED_CLIENTS="$INSTALLED_CLIENTS $client"
-        return 0
-    fi
-    err "install.sh: $client 安装失败"
-    FAILED_CLIENTS="$FAILED_CLIENTS $client"
-    return 1
-}
-
-detect_installed() {
-    FOUND_CLIENTS=""
-    if [ -d "$HOME/.claude/skills/topicdock" ]; then
-        FOUND_CLIENTS="$FOUND_CLIENTS claude"
-    fi
-    if [ -d "$HOME/.config/opencode/skills/topicdock" ]; then
-        FOUND_CLIENTS="$FOUND_CLIENTS opencode"
-    fi
-    if [ -d "$HOME/.cursor/skills/topicdock" ]; then
-        FOUND_CLIENTS="$FOUND_CLIENTS cursor"
-    fi
-    if [ -d "$PWD/.agents/skills/topicdock" ]; then
-        FOUND_CLIENTS="$FOUND_CLIENTS codex"
-    fi
-}
-
-if [ -n "$CLIENT" ]; then
-    if [ "$CLIENT" = "all" ]; then
-        run_install_one all || true
-    else
-        run_install_one "$CLIENT" || true
-    fi
+# ---------- 委托 install.py ----------
+INSTALL_RC=0
+if "$PY" "$SRC/scripts/install.py" "$@"; then
+    :
 else
-    detect_installed
-    if [ -z "$FOUND_CLIENTS" ]; then
-        err "未检测到已安装的 TopicDock 客户端。请带 --client 重新安装，例如："
-        err "  curl -fsSL $INSTALL_SH_URL | bash -s -- --client claude"
-        err "  curl -fsSL $INSTALL_SH_URL | bash -s -- --client cursor"
-        err "  curl -fsSL $INSTALL_SH_URL | bash -s -- --client opencode"
-        err "  curl -fsSL $INSTALL_SH_URL | bash -s -- --client codex"
-        exit 2
-    fi
-    for installed in $FOUND_CLIENTS; do
-        run_install_one "$installed" || true
-    done
+    INSTALL_RC=$?
 fi
 
-# ---------- 验证与报告 ----------
-engine_for() {
-    case "$1" in
-        claude)
-            printf '%s' "$HOME/.claude/skills/topicdock/scripts/topicdock.py"
-            ;;
-        opencode)
-            printf '%s' "$HOME/.config/opencode/skills/topicdock/scripts/topicdock.py"
-            ;;
-        cursor)
-            printf '%s' "$HOME/.cursor/skills/topicdock/scripts/topicdock.py"
-            ;;
-        codex)
-            printf '%s' "$PWD/.agents/skills/topicdock/scripts/topicdock.py"
-            ;;
-    esac
-}
-
-# 只验证本次成功安装/升级的客户端；--client all 时四个引擎副本各验证一次。
-VERIFY_CLIENTS=""
-if [ -n "$CLIENT" ]; then
-    if [ "$CLIENT" = "all" ]; then
-        if [ -n "$INSTALLED_CLIENTS" ]; then
-            VERIFY_CLIENTS="claude opencode cursor codex"
-        fi
-    elif [ -n "$INSTALLED_CLIENTS" ]; then
-        VERIFY_CLIENTS="$CLIENT"
-    fi
-else
-    VERIFY_CLIENTS="$INSTALLED_CLIENTS"
+if [ "$IS_INSTALL" -eq 0 ] || [ "$IS_UNINSTALL" -eq 1 ]; then
+    # 信息类命令 / 卸载：不做安装完成后的自检阶段。
+    exit "$INSTALL_RC"
 fi
 
-VERIFIED=""
-VERIFY_FAILED=""
-for vclient in $VERIFY_CLIENTS; do
-    engine="$(engine_for "$vclient")"
-    if [ ! -f "$engine" ]; then
-        err "install.sh: 未找到 $vclient 的已装引擎副本: $engine"
-        VERIFY_FAILED="$VERIFY_FAILED $vclient"
-        continue
-    fi
-    if doctor_output="$("$PY" "$engine" doctor --json 2>&1)"; then
-        VERIFIED="$VERIFIED $vclient"
+if [ "$INSTALL_RC" -ne 0 ]; then
+    err "install.sh: 安装未全部成功（exit ${INSTALL_RC}），请根据上方错误修复后重试。"
+    exit "$INSTALL_RC"
+fi
+
+# ---------- 自检（同样委托 install.py，--dest 透传） ----------
+VERIFY_RC=0
+if [ -n "$DEST" ]; then
+    if "$PY" "$SRC/scripts/install.py" --verify --dest "$DEST"; then
+        :
     else
-        err "install.sh: $vclient 自检失败（doctor --json 非 0）"
-        err "$doctor_output"
-        VERIFY_FAILED="$VERIFY_FAILED $vclient"
+        VERIFY_RC=$?
     fi
-done
+else
+    if "$PY" "$SRC/scripts/install.py" --verify; then
+        :
+    else
+        VERIFY_RC=$?
+    fi
+fi
 
 say ""
 say "TopicDock 安装完成"
-if [ -n "$INSTALLED_CLIENTS" ]; then
-    say "  已安装/升级:${INSTALLED_CLIENTS}"
+if [ -n "$DEST" ]; then
+    INSTALLED="$("$PY" "$SRC/scripts/install.py" --detect-installed --dest "$DEST" 2>/dev/null || true)"
+else
+    INSTALLED="$("$PY" "$SRC/scripts/install.py" --detect-installed 2>/dev/null || true)"
 fi
-if [ -n "$VERIFIED" ]; then
-    say "  自检通过（doctor --json exit 0）:${VERIFIED}"
+if [ -n "$INSTALLED" ]; then
+    say "  已安装/升级: $(printf '%s' "$INSTALLED" | tr '\n' ' ')"
 fi
-if [ -n "$VERIFY_FAILED" ]; then
-    err "  自检失败:${VERIFY_FAILED}"
-fi
-if [ -n "$FAILED_CLIENTS" ]; then
-    err "  安装失败:${FAILED_CLIENTS}"
-fi
-
-if [ -n "$FAILED_CLIENTS" ] || [ -n "$VERIFY_FAILED" ]; then
-    err "TopicDock 安装未全部成功，请根据上方错误修复后重试。"
+if [ "$VERIFY_RC" -ne 0 ]; then
+    err "  自检失败，请根据上方错误修复后重试。"
     exit 1
 fi
 

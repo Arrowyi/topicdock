@@ -423,6 +423,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     view_parser.add_argument("topic", help="topic_id or list index")
     view_parser.add_argument("--history", action="store_true", help="output the reverse-topological hop summary chain")
+    view_parser.add_argument(
+        "--hop", default=None, metavar="<H_id>",
+        help="render one own-chain hop's header + blocks (strict lineage check)",
+    )
     view_parser.add_argument("--knowledge", action="store_true", help="inline bound knowledge tutorials in chapter order")
     view_parser.set_defaults(handler=cmd_view)
 

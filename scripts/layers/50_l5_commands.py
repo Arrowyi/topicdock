@@ -659,6 +659,7 @@ def _commit_new_hop(
         "md_text": md_text, "hop_sha": hop_sha, "delta": delta, "doc": doc,
         "knowledge": knowledge_fragment["knowledge"],
         "deferred": knowledge_fragment["deferred"],
+        "wm_extensions": knowledge_fragment["wm_extensions"],
     }
 
 
@@ -735,6 +736,23 @@ def _cas_prefix(base_sha: str, current_sha: str) -> bool:
     return len(base_sha) >= 12 and current_sha.startswith(base_sha)
 
 
+def _hop_summaries_latest(conn, chain_ids, limit: int = 10) -> list:
+    """own 链最近 `limit` 跳的 `{hop_id, summary}`（新→旧）；STALE_BASE 共用。"""
+    latest_ids = [str(hop_id) for hop_id in (chain_ids or [])][-limit:]
+    if not latest_ids:
+        return []
+    marks = ",".join("?" * len(latest_ids))
+    rows = conn.execute(
+        f"SELECT hop_id, summary FROM hops WHERE hop_id IN ({marks})",
+        latest_ids,
+    ).fetchall()
+    summaries = {str(found["hop_id"]): str(found["summary"]) for found in rows}
+    return [
+        {"hop_id": hop_id, "summary": summaries.get(hop_id, "")}
+        for hop_id in reversed(latest_ids)
+    ]
+
+
 def _stale_payload(store, conn, topic_id, row, chain, base_hop, mutations, payload):
     """STALE_BASE 载荷（D-P24）：base 后新跳、变更条目、冲突交集与可吸收标志。"""
     chain_ids = [str(loaded.hop.header.get("hop_id", "")) for loaded in chain]
@@ -779,6 +797,7 @@ def _stale_payload(store, conn, topic_id, row, chain, base_hop, mutations, paylo
         "changed_items": sorted(changed),
         "conflicts": conflicts,
         "auto_absorbable": not conflicts,
+        "hop_summaries": _hop_summaries_latest(conn, chain_ids),
     }
 
 
@@ -993,6 +1012,8 @@ def _save_new_topic(store, conn, payload, topic_id, actor, model,
     }
     if committed["knowledge"]:
         result["knowledge"] = committed["knowledge"]
+    if committed["wm_extensions"]:
+        result["_wm_extensions"] = list(committed["wm_extensions"])
     if committed["deferred"]:
         result["_deferred"] = list(committed["deferred"])
     return result
@@ -1131,6 +1152,8 @@ def _save_amend(store, conn, payload, topic_id, row, chain, rep, counters_alloca
     }
     if knowledge_fragment["knowledge"]:
         result["knowledge"] = knowledge_fragment["knowledge"]
+    if knowledge_fragment["wm_extensions"]:
+        result["_wm_extensions"] = list(knowledge_fragment["wm_extensions"])
     return result
 
 
@@ -1217,6 +1240,8 @@ def _save_fork(store, conn, payload, topic_id, row, chain, rep, base_hop, fork_a
     }
     if committed["knowledge"]:
         result["knowledge"] = committed["knowledge"]
+    if committed["wm_extensions"]:
+        result["_wm_extensions"] = list(committed["wm_extensions"])
     if committed["deferred"]:
         result["_deferred"] = list(committed["deferred"])
     return result
@@ -1496,7 +1521,7 @@ def _knowledge_doc_fingerprint(doc) -> tuple:
 
 
 def _knowledge_stale_payload(slug, row, base_rev_oid, base_sha) -> dict:
-    return {
+    payload = {
         "status": "STALE_BASE",
         "scope": "knowledge",
         "k_slug": slug,
@@ -1505,6 +1530,11 @@ def _knowledge_stale_payload(slug, row, base_rev_oid, base_sha) -> dict:
         "base_rev_oid": base_rev_oid or None,
         "base_sha": base_sha or None,
     }
+    if row is not None:
+        payload["current_rev_seq"] = int(row["rev_seq"])
+        payload["current_title"] = str(row["title"])
+        payload["last_actor"] = str(row["last_actor"])
+    return payload
 
 
 def _load_knowledge_md(store, row) -> KnowledgeDoc:
@@ -1946,6 +1976,17 @@ def _prepare_knowledge_entry(store, conn, payload: dict, *, amend_default: bool,
                     amend_effective = False
                     degraded = True
             if amend_effective:
+                # C4 跨 actor 降级：既有 last_actor 与本次 actor 主体不一 → 视同切换
+                # 角色，自动降级为普通下一修订（rev_seq+1），零持久化格式变更。
+                old_actor = str(getattr(old_doc, "last_actor", "") or "")
+                if (
+                    old_actor
+                    and actor
+                    and _actor_subject(old_actor) != _actor_subject(actor)
+                ):
+                    amend_effective = False
+                    degraded = True
+            if amend_effective:
                 rev_seq = int(old_doc.rev_seq)
                 parent_oids = list(old_doc.parent_oids)
                 ancestor_oids = list(old_doc.ancestor_oids)
@@ -2172,6 +2213,7 @@ def _write_knowledge_plan(store, conn, plan) -> dict:
         "tombstone_oids": [],
         "deferred": [],
         "knowledge": [],
+        "wm_extensions": [],
     }
     if not plan:
         return fragment
@@ -2249,6 +2291,7 @@ def _write_knowledge_plan(store, conn, plan) -> dict:
         fragment["post_hashes"][str(store.tombstones_path)] = sha256_text(
             store.tombstones_path.read_text(encoding="utf-8")
         )
+    fragment["wm_extensions"] = _new_extends_edges_from_plan(plan)
     return fragment
 
 
@@ -2636,6 +2679,7 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
             "current_sha": row["md_sha256"], "hops_after_base": [],
             "changed_items": [], "conflicts": [],
             "auto_absorbable": False, "reason": "BASE_SHA_MISMATCH_HEAD",
+            "hop_summaries": _hop_summaries_latest(conn, chain_ids),
         })
 
     if amend:
@@ -2736,6 +2780,8 @@ def _save_locked(store, conn, payload, amend, fork_as, force_merge):
     }
     if committed["knowledge"]:
         result["knowledge"] = committed["knowledge"]
+    if committed["wm_extensions"]:
+        result["_wm_extensions"] = list(committed["wm_extensions"])
     if committed["deferred"]:
         result["_deferred"] = list(committed["deferred"])
     return result
@@ -2855,6 +2901,8 @@ def _save_force_merge(store, conn, payload, topic_id, row, chain, rep, base_hop,
     }
     if committed["knowledge"]:
         result["knowledge"] = committed["knowledge"]
+    if committed["wm_extensions"]:
+        result["_wm_extensions"] = list(committed["wm_extensions"])
     if committed["deferred"]:
         result["_deferred"] = list(committed["deferred"])
     return result
@@ -2874,6 +2922,8 @@ def cmd_save(args) -> tuple[dict, int]:
             EXIT_UNINITIALIZED_STORE,
         )
     deferred: list = []
+    record_spec: dict = {}
+    written_extensions: list = []
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
         assert_no_stuck_tombstone_pending(store)
@@ -2885,6 +2935,7 @@ def cmd_save(args) -> tuple[dict, int]:
                 bool(getattr(args, "force_merge", False)),
             )
             deferred = result.pop("_deferred", [])
+            written_extensions = result.pop("_wm_extensions", [])
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -2892,6 +2943,14 @@ def cmd_save(args) -> tuple[dict, int]:
         # pending 记录的删除须在锁内：防止与并发命令的 pending 记录互删
         for path in deferred:
             path.unlink(missing_ok=True)
+        try:
+            record_spec = _record_spec_from_save(
+                conn, payload, result, written_extensions=written_extensions
+            )
+        except BaseException:
+            record_spec = {}
+    if record_spec:
+        _record_session_watermark(store, **record_spec)
     return result, EXIT_OK
 
 
@@ -2993,6 +3052,7 @@ def _k_save_locked(store, conn, payload, amend, force_merge):
             result["similar_knowledge"] = hint
     if degraded:
         result["degraded"] = True
+    result["_wm_extensions"] = _new_extends_edges_from_plan(plan)
     if deferred:
         result["_deferred"] = deferred
     return result
@@ -3007,6 +3067,8 @@ def cmd_k_save(args) -> tuple[dict, int]:
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
         assert_no_stuck_tombstone_pending(store)
+        record_spec: dict = {}
+        written_extensions: list = []
         try:
             result = _k_save_locked(
                 store, conn, payload,
@@ -3014,12 +3076,21 @@ def cmd_k_save(args) -> tuple[dict, int]:
                 bool(getattr(args, "force_merge", False)),
             )
             deferred = result.pop("_deferred", [])
+            written_extensions = result.pop("_wm_extensions", [])
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
         for path in deferred:
             path.unlink(missing_ok=True)
+        try:
+            record_spec = _record_spec_from_k_save(
+                conn, payload, result, written_extensions=written_extensions
+            )
+        except BaseException:
+            record_spec = {}
+    if record_spec:
+        _record_session_watermark(store, **record_spec)
     return result, EXIT_OK
 
 
@@ -3675,6 +3746,7 @@ def cmd_k_use(args) -> tuple[dict, int]:
     store, early = _read_command_common(args)
     if early is not None:
         return early
+    record_knowledge = None
     with store.exclusive_lock():
         conn, _reports = ensure_store_healthy(store)
         try:
@@ -3683,6 +3755,23 @@ def cmd_k_use(args) -> tuple[dict, int]:
         except BaseException:
             conn.rollback()
             raise
+        if (
+            isinstance(result, dict)
+            and result.get("k_uid")
+            and result.get("head_rev_oid")
+            and isinstance(result.get("text"), str)
+        ):
+            record_knowledge = _watermark_knowledge_update(
+                result["k_uid"],
+                result.get("k_slug"),
+                result["head_rev_oid"],
+                result.get("base_sha"),
+                mode="read",
+                known_extensions=_incoming_extends_sources(conn, result["k_uid"]),
+                active=True,
+            )
+    if record_knowledge is not None:
+        _record_session_watermark(store, knowledge=[record_knowledge])
     return result, EXIT_OK
 
 
@@ -3769,6 +3858,7 @@ def cmd_k_view(args) -> tuple[dict, int]:
     store, early = _read_command_common(args)
     if early is not None:
         return early
+    record_knowledge = None
     with store.exclusive_lock():
         conn, _reports = ensure_store_healthy(store)
         try:
@@ -3777,6 +3867,23 @@ def cmd_k_view(args) -> tuple[dict, int]:
         except BaseException:
             conn.rollback()
             raise
+        if (
+            isinstance(result, dict)
+            and result.get("k_uid")
+            and result.get("head_rev_oid")
+            and isinstance(result.get("text"), str)
+            and "section" not in result
+            and not getattr(args, "outline", False)
+        ):
+            record_knowledge = _watermark_knowledge_update(
+                result["k_uid"],
+                result.get("k_slug"),
+                result["head_rev_oid"],
+                result.get("base_sha"),
+                mode="read",
+                known_extensions=_incoming_extends_sources(conn, result["k_uid"]),
+                active=True,
+            )
     markdown = result.pop("_reader_markdown", None)
     if markdown is not None:
         exported, warning = _export_k_reader(
@@ -3787,6 +3894,8 @@ def cmd_k_view(args) -> tuple[dict, int]:
         else:
             result["exported_reader_path"] = None
             result.setdefault("warnings", []).append(warning)
+    if record_knowledge is not None:
+        _record_session_watermark(store, knowledge=[record_knowledge])
     return result, EXIT_OK
 
 
@@ -4690,7 +4799,9 @@ def _doctor_payload(store, conn_unused, args) -> dict:
         names = {check.get("name") for check in reports}
         if "tombstones_ledger" not in names:
             reports.append(_tombstones_ledger_report(store))
-        return {"status": "OK", "checks": reports}
+        payload = {"status": "OK", "checks": reports}
+        payload["sync_hook"] = _sync_hook_doctor_report()
+        return payload
     conn, reports = ensure_store_healthy(store)
     try:
         conn.commit()
@@ -4707,7 +4818,9 @@ def _doctor_payload(store, conn_unused, args) -> dict:
         conn.commit()
     finally:
         conn.close()
-    return {"status": "OK", "checks": reports}
+    payload = {"status": "OK", "checks": reports}
+    payload["sync_hook"] = _sync_hook_doctor_report()
+    return payload
 
 
 def cmd_merge(args) -> tuple[dict, int]:
@@ -4715,9 +4828,14 @@ def cmd_merge(args) -> tuple[dict, int]:
     store, early = _read_command_common(args)
     if early is not None:
         return early
+    record_spec: dict = {}
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
         assert_no_stuck_tombstone_pending(store)
+        prior_dst = conn.execute(
+            "SELECT head_hop, md_sha256 FROM topics WHERE topic_id=?",
+            (str(getattr(args, "dst", "")),),
+        ).fetchone()
         try:
             result = _merge_payload(store, conn, args)
             deferred = result.pop("_deferred", [])
@@ -4727,6 +4845,12 @@ def cmd_merge(args) -> tuple[dict, int]:
             raise
         for path in deferred:
             path.unlink(missing_ok=True)
+        try:
+            record_spec = _record_spec_from_topic_merge(conn, result, prior_dst)
+        except BaseException:
+            record_spec = {}
+    if record_spec:
+        _record_session_watermark(store, **record_spec)
     return result, EXIT_OK
 
 
@@ -4797,6 +4921,10 @@ def cmd_doctor(args) -> tuple[dict, int]:
             result = doctor_pending_action(store, pending, yes)
         else:
             result = _doctor_payload(store, None, args)
+    try:
+        _gc_watermarks()
+    except BaseException:
+        pass
     return result, EXIT_OK
 
 
@@ -5061,6 +5189,7 @@ def cmd_use(args) -> tuple[dict, int]:
     store, early = _read_command_common(args)
     if early is not None:
         return early
+    record_topic = None
     with store.exclusive_lock():
         conn, _reports = ensure_store_healthy(store)
         try:
@@ -5069,6 +5198,24 @@ def cmd_use(args) -> tuple[dict, int]:
         except BaseException:
             conn.rollback()
             raise
+        if (
+            isinstance(result, dict)
+            and result.get("topic_id")
+            and result.get("head_hop")
+            and isinstance(result.get("text"), str)
+        ):
+            record_topic = _watermark_topic_update(
+                result["topic_id"],
+                result["head_hop"],
+                result.get("base_sha"),
+                mode="read",
+                known_bound_k=_bound_k_map_from_probe(
+                    result.get("bound_knowledge") or []
+                ),
+                active=True,
+            )
+    if record_topic is not None:
+        _record_session_watermark(store, topics=[record_topic])
     return result, EXIT_OK
 
 
@@ -5140,11 +5287,92 @@ def cmd_view(args) -> tuple[dict, int]:
     return result, EXIT_OK
 
 
+def _topic_history_entries(store, row, topic_id: str) -> list:
+    """view --history 的逆拓扑摘要链（head 最前；断链走可达部分 + 中断标注）。"""
+    chain, _missing, _invalid = _walk_origin_chain(store, row["head_hop"], topic_id)
+    if chain is not None:
+        return [
+            _history_entry(
+                loaded.hop.header,
+                str(loaded.hop.header.get("hop_id", "")),
+            )
+            for loaded in reversed(chain)  # 逆拓扑（时间倒序）：head 在最前
+        ]
+    return _own_chain_history(store, row["head_hop"], topic_id)
+
+
+def _find_own_chain_hop(store, row, topic_id: str, hop_id: str):
+    """严格 own 链定位：链完整走 walk；断链时沿首父回溯至 fork 边界。"""
+    chain, _missing, _invalid = _walk_origin_chain(store, row["head_hop"], topic_id)
+    if chain is not None:
+        for loaded in chain:
+            if str(loaded.hop.header.get("hop_id", "")) == hop_id:
+                return loaded
+        return None
+    seen: set = set()
+    current = str(row["head_hop"])
+    while current:
+        if current in seen:
+            return None
+        seen.add(current)
+        loaded = _load_hop(store, current)
+        if loaded is None:
+            return None
+        if str(loaded.hop.header.get("topic_origin", "")) != topic_id:
+            return None  # fork 边界：链外跳一律视为外来跳
+        if current == hop_id:
+            return loaded
+        parents = [str(parent) for parent in (loaded.hop.header.get("parents") or [])]
+        current = parents[0] if parents else ""
+    return None
+
+
+def _hop_view_payload(store, row, topic_id: str, hop_id) -> dict:
+    """`td view --hop <H_id>`：严格 own 链校验后渲染跳头 + 全部块。"""
+    text = str(hop_id or "")
+    if re.fullmatch(r"H\d+", text) is None:
+        raise InvalidInput(f"--hop 需要 H<数字>: {text!r}")
+    loaded = _find_own_chain_hop(store, row, topic_id, text)
+    if loaded is None:
+        raise InvalidInput(f"跳不属于该主题 own 链: {text}")
+    header = loaded.hop.header
+    header_fields = {
+        key: str(header.get(key, ""))
+        for key in (
+            "hop_id", "topic_origin", "title", "created_at", "actor",
+            "summary", "next_focus",
+        )
+    }
+    if isinstance(header.get("model"), str) and header.get("model"):
+        header_fields["model"] = header["model"]
+    blocks = [
+        {
+            "item_id": str(block.item_id),
+            "op": str(block.op),
+            "text": _render_block_text(block),
+        }
+        for block in loaded.hop.blocks
+    ]
+    return {
+        "status": "OK",
+        "topic_id": topic_id,
+        "hop_id": text,
+        "header": header_fields,
+        "blocks": blocks,
+    }
+
+
 def cmd_view_locked(store, conn, args) -> dict:
     row = _resolve_topic_selector(conn, getattr(args, "topic", None))
     if row is None:
         raise TopicNotFoundError("view 需要主题 selector")
     topic_id = row["topic_id"]
+    hop_id = getattr(args, "hop", None)
+    if hop_id is not None:
+        payload = _hop_view_payload(store, row, topic_id, hop_id)
+        if getattr(args, "history", False):
+            payload["history"] = _topic_history_entries(store, row, topic_id)
+        return payload
     if not getattr(args, "history", False):
         md_path = store.topics_dir / f"{topic_id}.md"
         text = md_path.read_text(encoding="utf-8")
@@ -5158,18 +5386,11 @@ def cmd_view_locked(store, conn, args) -> dict:
                 store, conn, payload["bound_knowledge"]
             )
         return payload
-    chain, _missing, _invalid = _walk_origin_chain(store, row["head_hop"], topic_id)
-    if chain is not None:
-        history = [
-            _history_entry(
-                loaded.hop.header,
-                str(loaded.hop.header.get("hop_id", "")),
-            )
-            for loaded in reversed(chain)  # 逆拓扑（时间倒序）：head 在最前
-        ]
-    else:
-        history = _own_chain_history(store, row["head_hop"], topic_id)
-    return {"status": "OK", "topic_id": topic_id, "history": history}
+    return {
+        "status": "OK",
+        "topic_id": topic_id,
+        "history": _topic_history_entries(store, row, topic_id),
+    }
 
 
 def cmd_match(args) -> tuple[dict, int]:
@@ -5940,9 +6161,14 @@ def cmd_k_merge(args) -> tuple[dict, int]:
     store, early = _read_command_common(args)
     if early is not None:
         return early
+    record_spec: dict = {}
     with store.exclusive_lock():
         conn, _heal = ensure_store_healthy(store)
         assert_no_stuck_tombstone_pending(store)
+        prior_dst = conn.execute(
+            "SELECT head_rev_oid, md_sha256 FROM knowledge_docs WHERE k_slug=?",
+            (str(getattr(args, "dst", "")),),
+        ).fetchone()
         try:
             result = _k_merge_payload(store, conn, args)
             pending = result.pop("_pending", None)
@@ -5956,6 +6182,12 @@ def cmd_k_merge(args) -> tuple[dict, int]:
         else:
             for path in deferred:
                 path.unlink(missing_ok=True)
+        try:
+            record_spec = _record_spec_from_k_merge(conn, result, prior_dst)
+        except BaseException:
+            record_spec = {}
+    if record_spec:
+        _record_session_watermark(store, **record_spec)
     return result, EXIT_OK
 
 

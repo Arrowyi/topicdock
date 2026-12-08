@@ -1,0 +1,27 @@
+"""`ADAPTER_REGISTRY` —— 客户端元数据与行为的单一事实源（design P2a）。
+
+6 个条目按固定顺序注册：claude, opencode, cursor, codex, trae, trae-cn。
+`scripts/install.py` 与 `scripts/install.sh` 都只消费该注册表，不再硬编码客户端表。
+"""
+
+from __future__ import annotations
+
+from .claude import ClaudeAdapter
+from .codex import CodexAdapter
+from .cursor import CursorAdapter
+from .opencode import OpenCodeAdapter
+from .trae import TraeAdapter, TraeCnAdapter
+
+_ADAPTERS = (
+    ClaudeAdapter(),
+    OpenCodeAdapter(),
+    CursorAdapter(),
+    CodexAdapter(),
+    TraeAdapter(),
+    TraeCnAdapter(),
+)
+
+ADAPTER_REGISTRY = {adapter.name: adapter for adapter in _ADAPTERS}
+CLIENT_NAMES = tuple(ADAPTER_REGISTRY)
+
+__all__ = ["ADAPTER_REGISTRY", "CLIENT_NAMES"]

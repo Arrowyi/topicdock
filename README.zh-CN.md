@@ -49,7 +49,7 @@ td save --stdin --json --amend < payload.json   # 同会话增量：原地更新
 - `--store-dir <dir>`：显式指定库目录。
 - `--workspace <dir>`：覆盖寻址起点（默认当前目录）。
 
-完整的 Agent 工作流契约见 [`SKILL.md`](SKILL.md)；全部 11 个子命令、JSON 载荷/输出 Schema 与退出码 `0–7` 见 [`references/cli-contract.md`](references/cli-contract.md)。
+完整的 Agent 工作流契约见 [`SKILL.md`](SKILL.md)；全部 14 个顶层 + 7 个 `td k` 子命令、JSON 载荷/输出 Schema 与退出码 `0–7` 见 [`references/cli-contract.md`](references/cli-contract.md)。
 
 ## /topicdock 单命令入口
 
@@ -70,6 +70,16 @@ td save --stdin --json --amend < payload.json   # 同会话增量：原地更新
 
 重装会升级 TopicDock 管理的命令文件，卸载会将其删除；你自己创建的同名自定义文件不会被改动：安装时会提示并跳过，**绝不静默覆盖**。
 
+## 跨窗口同步钩子
+
+为支持钩子的宿主（OpenCode V2 经薄插件、TRAE 经 `hooks.json`）安装 TopicDock 后，独立探针脚本（`topicdock_hook.py`）会在每次提交 prompt 时运行，让已挂载主题的前提在跨窗口时保持新鲜——零额外用户轮次：
+
+- **稳态零开销**：当没有其他窗口改动你挂载的实体时，探针返回 0 字节、不注入任何内容——0 注入 token、0 额外工具步骤、不破坏 prompt 缓存。OpenCode 插件桥接上限 500ms。
+- **有变化时只注入一条仅含 ID 的指针**：注入一行 `[TopicDock sync] …`（≤600 字符），只携带经校验的 ID（主题/跳/条目/知识 id）——绝不携带存储正文，绝不携带 CAS 凭证——并附上应重跑的权威命令，例如 `auth-refactor advanced H001->H005 -> td use auth-refactor --trace auto`。Agent 会在同一轮内执行该重挂载，在新鲜前提下继续。
+- **处处 fail-open**：脚本被删、解释器缺失、锁争用、存储忙、数据库损坏——一律退出码 0 且不注入任何内容；TopicDock 永远不会阻塞 prompt。钩子状态是咨询性的：`td doctor` 在顶层 `sync_hook` 检查中报告已装钩子的健康状态（缺脚本/配置失效诊断），且不改变退出码。
+- **Cursor 没有注入前提示的能力**（Layer-1 回退）：在 Cursor 上，新鲜度只依赖 [`SKILL.md`](SKILL.md) 中的工作流纪律本身；`td` 的行为不因客户端而异。
+- **TRAE 说明**：钩子可能需要本地/受许可的运行模式才能读取存储并写入水位；全新或子代理会话没有已记录的水位时不会注入任何内容。`td doctor` 的 `sync_hook` 检查会给出缺脚本或配置失效的诊断——缓解手段是诊断可见性，而非静默失败。
+
 ## 安装指南
 
 **环境要求**：Python ≥ 3.9，仅标准库，无需 `pip install` 任何东西。
@@ -81,39 +91,42 @@ curl -fsSL https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/inst
 ```
 
 - 想先审查脚本再执行：`curl -fsSL https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/install.sh | less`（纯文本，无压缩无混淆）。
-- 在 AI Agent（Claude Code / Cursor / OpenCode / Codex）聊天里，把上面这条命令原样粘贴发送即可，Agent 会执行它完成安装。
-- 可选参数：`... | bash -s -- --client cursor`（只装/升级指定客户端；不带参数时自动升级本机已装客户端，一个都没装过时会打印四客户端示例命令并以退出码 2 结束，请带 `--client` 重跑）。
-- 安装会把常驻唤醒守则块注入**当前工作目录**下的 `<cwd>/AGENTS.md`（`claude` 为 `<cwd>/CLAUDE.md`）。请在项目根目录运行安装命令，这样守则才会落在你项目根的 `AGENTS.md` / `CLAUDE.md` 里。注入内容含你本机的引擎调用路径，重复运行只会原地更新守则块（幂等），可以放心重跑；卸载时按其余已装客户端探测式保留或移除。
+- 在 AI Agent（Claude Code / Cursor / OpenCode / Codex / TRAE）聊天里，把上面这条命令原样粘贴发送即可，Agent 会执行它完成安装。
+- **一行安装，任意客户端组合**：加 `--client auto` 安装本机检测到的所有宿主；用逗号列表精确指定（`--client opencode,cursor,trae`）；或单个名称（`--client cursor`、`--client trae`、TRAE 中国版用 `--client trae-cn`）。不带参数时自动升级本机已装客户端（保留其既有钩子状态）。一个都没装过时会打印全部客户端示例命令并以退出码 2 结束，请带 `--client` 重跑。`--with-hooks` / `--no-hooks` 显式控制钩子接线；裸升级绝不给未接钩子的安装静默新增钩子。
+- 安装会把常驻唤醒守则块注入**当前工作目录**下的 `<cwd>/AGENTS.md`（`claude` 为 `<cwd>/CLAUDE.md`；`trae` / `trae-cn` 为 `<cwd>/.trae/rules/topicdock.md`，两个 TRAE 构建共享）。请在项目根目录运行安装命令，这样守则才会落在你项目根的守则文件里。注入内容含你本机的引擎调用路径，重复运行只会原地更新守则块（幂等），可以放心重跑；卸载时按其余已装客户端探测式保留或移除。
 
 **从源码安装**，克隆仓库后运行：
 
 ```bash
-python3 scripts/install.py --client claude|opencode|cursor|codex|all [--dest <dir>] [--uninstall]
+python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|auto|all [--dest <dir>] [--with-hooks|--no-hooks] [--uninstall]
 ```
 
 `install.py` 会依次完成：
 
-1. 把 `SKILL.md`、`references/` 和 `scripts/topicdock.py` 复制到对应客户端的技能目录。
-2. 向 `<cwd>/CLAUDE.md`（`claude`）或 `<cwd>/AGENTS.md`（`opencode` / `cursor` / `codex`）幂等注入常驻唤醒守则块。
-3. 为 `claude` 与 `opencode` 安装 `/topicdock` 命令文件（见下表）。`--dest <dir>` 表示装到默认客户端位置之外的目录，同时把命令文件根重定向到 `<dest>/<client>/commands/`，并跳过全局库的创建。
-4. 在 `~/.local/bin/td` 建立指向已安装引擎的符号链接（该目录需在 `PATH` 中；不可写时会打印 `alias` 提示）。
-5. 未指定 `--dest` 时，末尾自动建立/确认全局库 `~/.topicdock/`（幂等）。
+1. 把 `SKILL.md`、`references/` 和引擎（`scripts/topicdock.py` + 同步钩子探针 `scripts/topicdock_hook.py`）复制到对应客户端的技能目录。
+2. 向 `<cwd>/CLAUDE.md`（`claude`）或 `<cwd>/AGENTS.md`（`opencode` / `cursor` / `codex`；`trae` / `trae-cn` 为 `<cwd>/.trae/rules/topicdock.md`，两个 TRAE 构建共享）幂等注入常驻唤醒守则块。
+3. 为 `claude` 与 `opencode` 安装 `/topicdock` 命令文件（见下表）。`--dest <dir>` 表示装到默认客户端位置之外的目录，同时把命令文件根重定向到 `<dest>/<client>/commands/`、守则重定向到 `<dest>/rules/`，并跳过全局库的创建。
+4. 为支持钩子的客户端接线同步钩子（OpenCode 插件目录并记录解释器/脚本绝对路径；TRAE `~/.trae[-cn]/hooks.json` 的 `SessionStart` + `UserPromptSubmit` 条目，幂等 JSON 合并）——除非给定 `--no-hooks`；每条钩子命令都以 `; exit 0` 结尾，绝不会阻塞 prompt。
+5. 在 `~/.local/bin/td` 建立指向已安装引擎的符号链接（该目录需在 `PATH` 中；不可写时会打印 `alias` 提示）。
+6. 未指定 `--dest` 时，末尾自动建立/确认全局库 `~/.topicdock/`（幂等）。
 
 `--uninstall` 反向清理：技能目录、TopicDock 管理的命令文件、守则块、符号链接；记忆文件里守则块以外的内容保留。卸载绝不删除你的主题数据库。
 
 各客户端技能与命令文件落位（`--client` 取值同第一列）：
 
-| 客户端 | 技能目录 | 命令文件 |
-|---|---|---|
-| `claude` | `~/.claude/skills/topicdock` | `~/.claude/commands/topicdock.md` |
-| `opencode` | `~/.config/opencode/skills/topicdock` | `~/.config/opencode/commands/topicdock.md` |
-| `cursor` | `~/.cursor/skills/topicdock` | 无（由 skill 承载入口） |
-| `codex` | `<cwd>/.agents/skills/topicdock` | 无（由 skill 承载入口） |
+| 客户端 | 技能目录 | 命令文件 | 同步钩子 |
+|---|---|---|---|
+| `claude` | `~/.claude/skills/topicdock` | `~/.claude/commands/topicdock.md` | — |
+| `opencode` | `~/.config/opencode/skills/topicdock` | `~/.config/opencode/commands/topicdock.md` | V2 插件 `~/.config/opencode/plugins/topicdock/` |
+| `cursor` | `~/.cursor/skills/topicdock` | 无（由 skill 承载入口） | —（无注入能力） |
+| `codex` | `<cwd>/.agents/skills/topicdock` | 无（由 skill 承载入口） | — |
+| `trae` | `~/.trae/skills/topicdock` | `~/.trae/commands/topicdock.md` | `~/.trae/hooks.json`（`SessionStart` + `UserPromptSubmit`） |
+| `trae-cn` | `~/.trae-cn/skills/topicdock` | `~/.trae-cn/commands/topicdock.md` | `~/.trae-cn/hooks.json`（`SessionStart` + `UserPromptSubmit`） |
 
 说明：
 
 - 安装/卸载 `cursor`（或 `all`）时，会自动清理旧版 TopicDock 管理的 `~/.cursor/commands/topicdock.md`；你自己创建的同名文件不会被改动，`--dest` 模式下该清理仅作用 `<dest>/cursor/commands`。
-- `codex` 技能目录是唯一的项目级共享根 `<cwd>/.agents/skills/topicdock`；`<cwd>/AGENTS.md` 守则块由 `opencode` / `cursor` / `codex` 共注，卸载任一方时按其余客户端技能目录**探测式**保留或移除；`<cwd>/CLAUDE.md` 的块仅属 `claude`。
+- `codex` 技能目录是唯一的项目级共享根 `<cwd>/.agents/skills/topicdock`；`<cwd>/AGENTS.md` 守则块由 `opencode` / `cursor` / `codex` 共注，`<cwd>/.trae/rules/topicdock.md` 守则块由 `trae` / `trae-cn` 共注。卸载任一方时按同组其余客户端**探测式**保留或移除；`<cwd>/CLAUDE.md` 的块仅属 `claude`。
 - `td` 符号链接运行的是 `PATH` 中找到的 `python3`，它必须 ≥ 3.9。如果默认的 `python3` 低于 3.9，或 `~/.local/bin` 不在 `PATH` 中，请用指定的 Python ≥ 3.9 解释器直接调用引擎，例如 `python3.11 <技能目录>/scripts/topicdock.py <子命令>`。
 - TopicDock v1 面向 macOS / Linux（一键安装脚本是 bash）；Windows 用户请经 WSL（Windows 的 Linux 子系统）使用一键安装，或走上方「从源码安装」。
 
@@ -190,5 +203,5 @@ TopicDock v1 面向 macOS / Linux。Windows 用户请在 WSL 中运行一键安�
 
 - [`SKILL.md`](SKILL.md)：常驻 3 行唤醒守则与主 Agent 完整工作流契约
 - [`references/markdown-spec.md`](references/markdown-spec.md)：`topics/<id>.md` 与 `hops/hop-NNN.md` 的精确语法、转义规则与冷重建不变量
-- [`references/cli-contract.md`](references/cli-contract.md)：11 个子命令参数、JSON 输入/输出 Schema、退出码（`0–7`）与 `STALE_BASE` 吸收协议
+- [`references/cli-contract.md`](references/cli-contract.md)：14 个顶层 + 7 个 `td k` 子命令参数、JSON 输入/输出 Schema、退出码（`0–7`）、`STALE_BASE` 吸收协议、同步钩子/探针契约与多客户端安装器参数
 - [`README.md`](README.md)：本页的英文版
