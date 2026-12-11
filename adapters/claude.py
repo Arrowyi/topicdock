@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .base import ClientAdapter, claude_rule_path, commands_root_for, skills_root_for
+from .base import (
+    ClientAdapter,
+    OwnedBlockRule,
+    claude_rule_path,
+    commands_root_for,
+    skills_root_for,
+)
 
 
 class ClaudeAdapter(ClientAdapter):
@@ -17,6 +23,9 @@ class ClaudeAdapter(ClientAdapter):
 
     def commands_root(self, ctx):
         return commands_root_for(ctx, self.name, (".claude", "commands"))
+
+    def rule_delivery(self):
+        return OwnedBlockRule(claude_rule_path)
 
     def memory_paths(self, ctx):
         return [claude_rule_path(ctx)]

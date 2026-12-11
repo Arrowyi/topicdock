@@ -1,7 +1,8 @@
-"""M8/M5 安装测试 —— tests.test_install：六 client 各自独立技能目录（cursor 全局
-~/.cursor/skills、codex 项目级 <cwd>/.agents/skills、trae/trae-cn 全局根）、哨兵块
-幂等、按记忆文件定义的 uninstall 归属（AGENTS.md 跨 client 探测 / CLAUDE.md 仅
-claude / trae_rules 共享规则探测）、引擎执行位、全局库自动初始化、td 链接、自动
+"""M8/M5 安装测试 —— tests.test_install：七 client 各自独立技能目录（cursor 全局
+~/.cursor/skills、grok 全局 ~/.grok/skills、codex 项目级 <cwd>/.agents/skills、
+trae/trae-cn 全局根）、哨兵块幂等、按记忆文件定义的 uninstall 归属（AGENTS.md 由
+opencode/codex 跨 client 探测 / CLAUDE.md 仅 claude / trae_rules 共享规则探测 /
+cursor、grok 用户级全局规则文件 + cursor↔grok 去重）、引擎执行位、全局库自动初始化、td 链接、自动
 build、/topicdock 命令模板（claude/opencode/trae/trae-cn；cursor 已下线，含哨兵的
 遗留文件在安装/卸载时自动清理，codex 无）、TRAE hooks.json 幂等合并、
 managed-hooks.json 清单与注册表驱动的多客户端 flag、OpenCode V2 薄插件
@@ -32,6 +33,8 @@ _TEMPLATE = _REPO_ROOT / "scripts" / "templates" / "topicdock-command.md"
 SENTINEL_BEGIN = "<!-- topicdock:begin -->"
 SENTINEL_END = "<!-- topicdock:end -->"
 COMMAND_SENTINEL = "<!-- topicdock:command-managed -->"
+RULE_MANAGED_SENTINEL = "<!-- topicdock:rule-managed -->"
+ALL_CLIENTS = ("claude", "opencode", "cursor", "codex", "trae", "trae-cn", "grok")
 
 SKILL_DIR_FILES = (
     "SKILL.md",
@@ -63,9 +66,11 @@ class InstallLayoutTestCase(TopicDockTestCase):
                 "TOPICDOCK_CLIENT",
                 "XDG_STATE_HOME",
                 "TOPICDOCK_WATERMARK_DIR",
+                "GROK_CURSOR_RULES_ENABLED",
             )
         }
-        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT"):
+        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+                    "GROK_CURSOR_RULES_ENABLED"):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
         self.watermark_home = self.tmp_root / "watermarks"
@@ -100,10 +105,38 @@ class InstallLayoutTestCase(TopicDockTestCase):
             "codex": self.workspace_dir / ".agents" / "skills" / "topicdock",
             "trae": self.home_dir / ".trae" / "skills" / "topicdock",
             "trae-cn": self.home_dir / ".trae-cn" / "skills" / "topicdock",
+            "grok": self.home_dir / ".grok" / "skills" / "topicdock",
         }[client]
 
+    def _engine(self, client: str) -> str:
+        return str(self._skill_root(client) / "scripts" / "topicdock.py")
+
+    def _agents_md(self) -> Path:
+        return self.workspace_dir / "AGENTS.md"
+
+    def _cursor_rule(self) -> Path:
+        return self.home_dir / ".cursor" / "rules" / "topicdock.mdc"
+
+    def _grok_rule(self) -> Path:
+        return self.home_dir / ".grok" / "rules" / "topicdock.md"
+
     def _memory_file(self, client: str) -> Path:
+        if client == "cursor":
+            return self._cursor_rule()
+        if client == "grok":
+            return self._grok_rule()
         return self.workspace_dir / ("CLAUDE.md" if client == "claude" else "AGENTS.md")
+
+    def _assert_global_rule(self, client: str) -> None:
+        """cursor/grok 用户级全局规则：标记行 + 守则块 + 指向本客户端引擎；.mdc 带 alwaysApply。"""
+        self._assert_block(client)
+        text = self._memory_file(client).read_text(encoding="utf-8")
+        self.assertIn(RULE_MANAGED_SENTINEL, text)
+        self.assertIn(self._engine(client), text)
+        if client == "cursor":
+            self.assertTrue(text.startswith("---\n"), "cursor 规则必须以 frontmatter 开头")
+            frontmatter = text.split("---", 2)[1]
+            self.assertIn("alwaysApply: true", frontmatter)
 
     def _command_path(self, client: str) -> Path:
         return {
@@ -162,7 +195,8 @@ class TestInstallLayout(InstallLayoutTestCase):
         proc = run_install("--client", "cursor")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self._assert_skill_layout("cursor")
-        self._assert_block("cursor")
+        self._assert_global_rule("cursor")
+        self.assertFalse(self._agents_md().exists(), "cursor 不再写 <cwd>/AGENTS.md")
 
     def test_install_codex(self):
         proc = run_install("--client", "codex")
@@ -180,20 +214,21 @@ class TestInstallLayout(InstallLayoutTestCase):
         self.assertEqual(run_install("--client", "codex").returncode, 0)
         self._assert_block("codex", count=1)
 
-    def test_install_all_targets_all_six(self):
+    def test_install_all_targets_all_seven(self):
         proc = run_install("--client", "all")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for client in ("claude", "opencode", "cursor", "codex", "trae", "trae-cn"):
+        for client in ALL_CLIENTS:
             self._assert_skill_layout(client)
-        for client in ("claude", "opencode", "cursor", "codex"):
+        for client in ("claude", "opencode", "codex"):
             self._assert_block(client)
-        # 6 个独立技能目录：trae/trae-cn 全局根，codex 项目级 <cwd>/.agents/skills
-        skill_roots = {
-            self._skill_root(client)
-            for client in ("claude", "opencode", "cursor", "codex", "trae", "trae-cn")
-        }
-        self.assertEqual(len(skill_roots), 6, "六客户端技能目录必须彼此独立")
-        for client in ("claude", "opencode", "cursor", "codex", "trae", "trae-cn"):
+        # cursor 写全局 .mdc；grok 被去重（Grok CLI 默认兼容加载 cursor 规则）
+        self._assert_global_rule("cursor")
+        self.assertFalse(self._grok_rule().exists(), "cursor 规则生效时 grok 规则应去重")
+        self.assertIn("install.py --client grok", proc.stdout)
+        # 7 个独立技能目录：trae/trae-cn/grok 全局根，codex 项目级 <cwd>/.agents/skills
+        skill_roots = {self._skill_root(client) for client in ALL_CLIENTS}
+        self.assertEqual(len(skill_roots), 7, "七客户端技能目录必须彼此独立")
+        for client in ALL_CLIENTS:
             self.assertTrue(self._skill_root(client).is_dir())
         # 4 个命令模板（claude/opencode/trae/trae-cn），codex 无，cursor 已下线
         for client in ("claude", "opencode", "trae", "trae-cn"):
@@ -201,9 +236,10 @@ class TestInstallLayout(InstallLayoutTestCase):
         self.assertFalse(self._command_path("cursor").exists())
         self.assertFalse((self.workspace_dir / ".codex").exists())
         self.assertFalse((self.home_dir / ".codex").exists())
-        # opencode/cursor/codex 共注后 <cwd>/AGENTS.md 恰有一个哨兵块
-        agents_text = (self.workspace_dir / "AGENTS.md").read_text(encoding="utf-8")
+        # opencode/codex 共注后 <cwd>/AGENTS.md 恰有一个哨兵块，且不再引用 cursor 引擎
+        agents_text = self._agents_md().read_text(encoding="utf-8")
         self.assertEqual(agents_text.count(SENTINEL_BEGIN), 1)
+        self.assertNotIn(self._engine("cursor"), agents_text)
         # trae/trae-cn 共注同一个 .trae 规则文件，且各自接线 hooks.json
         rule_text = self._trae_rule().read_text(encoding="utf-8")
         self.assertEqual(rule_text.count(SENTINEL_BEGIN), 1)
@@ -243,25 +279,28 @@ class TestSentinelIdempotent(InstallLayoutTestCase):
         self._assert_block("opencode", count=1)
 
     def test_opencode_cursor_codex_coinject_single_block(self):
-        """三客户端顺序安装共注同一 <cwd>/AGENTS.md：哨兵块恰为一个。"""
+        """opencode/codex 共注同一 <cwd>/AGENTS.md（哨兵块恰为一个）；cursor 只写自己的 .mdc。"""
         for client in ("opencode", "cursor", "codex"):
             self.assertEqual(run_install("--client", client).returncode, 0)
-        text = (self.workspace_dir / "AGENTS.md").read_text(encoding="utf-8")
+        text = self._agents_md().read_text(encoding="utf-8")
         self.assertEqual(text.count(SENTINEL_BEGIN), 1)
         self.assertEqual(text.count(SENTINEL_END), 1)
+        self.assertNotIn(self._engine("cursor"), text)
+        self._assert_global_rule("cursor")
 
     def test_block_content_update_replaces_in_place(self):
         self.assertEqual(run_install("--client", "cursor").returncode, 0)
         memory = self._memory_file("cursor")
         text = memory.read_text(encoding="utf-8")
-        # 模拟旧版本块内容：人为改写块内调用提示后再装，块内容被替换回标准形态
+        # 模拟旧版本块内容 + 用户块外备注：重装只替换哨兵切片，备注与 frontmatter 原样保留
         corrupted = text.replace("scripts/topicdock.py", "stale/old-engine.py")
-        memory.write_text(corrupted, encoding="utf-8")
+        memory.write_text(corrupted + "\nmy cursor note\n", encoding="utf-8")
         self.assertEqual(run_install("--client", "cursor").returncode, 0)
         updated = memory.read_text(encoding="utf-8")
         self.assertEqual(updated.count(SENTINEL_BEGIN), 1)
         self.assertNotIn("stale/old-engine.py", updated)
         self.assertIn("- **TopicDock Read (Mount)**", updated)
+        self.assertEqual(updated, text + "\nmy cursor note\n")
 
 
 class TestWakeupRulesFailFast(InstallLayoutTestCase):
@@ -317,9 +356,11 @@ class TestUninstall(InstallLayoutTestCase):
             self.assertEqual(run_install("--client", client, "--uninstall").returncode, 0)
         for client in ("claude", "opencode", "cursor", "codex"):
             self.assertFalse(self._skill_root(client).exists())
+        for client in ("claude", "opencode", "codex"):
             text = self._memory_file(client).read_text(encoding="utf-8")
             self.assertNotIn(SENTINEL_BEGIN, text)
             self.assertNotIn(SENTINEL_END, text)
+        self.assertFalse(self._cursor_rule().exists(), "未改动的 cursor 规则文件卸载后应删除")
         self.assertFalse((self.home_dir / ".local" / "bin" / "td").exists())
 
     def test_uninstall_keeps_other_memory_content(self):
@@ -337,8 +378,8 @@ class TestUninstall(InstallLayoutTestCase):
         self.assertEqual(proc.stdout, "", "no-op 卸载不得输出共享产物提示")
 
     def test_uninstall_codex_removes_own_products_keeps_cursor(self):
-        """卸 codex：删自己的 <cwd>/.agents/skills 技能目录；cursor 全局技能目录保留
-        （命令模板已下线不再生成）；AGENTS.md 因 cursor 仍装而保留块并提示。"""
+        """卸 codex：删自己的 <cwd>/.agents/skills 技能目录；cursor 全局技能目录与 .mdc 保留
+        （命令模板已下线不再生成）；codex 是最后一个 agents_md 成员，AGENTS.md 块移除。"""
         self.assertEqual(run_install("--client", "cursor").returncode, 0)
         self.assertEqual(run_install("--client", "codex").returncode, 0)
         proc = run_install("--client", "codex", "--uninstall")
@@ -347,15 +388,17 @@ class TestUninstall(InstallLayoutTestCase):
         self.assertTrue(self._skill_root("cursor").is_dir(), "codex 卸载不得移除 cursor 技能目录")
         self.assertFalse(self._command_path("cursor").exists(), "cursor 命令模板已下线，安装不再生成")
         text = self._memory_file("codex").read_text(encoding="utf-8")
-        self.assertIn(SENTINEL_BEGIN, text, "cursor 仍装时 AGENTS.md 守则块应保留")
-        self.assertIn("保留", proc.stdout)
-        self.assertIn("cursor", proc.stdout)
+        self.assertNotIn(SENTINEL_BEGIN, text, "cursor 已退出 agents_md：codex 卸载后块应移除")
+        self.assertNotIn("保留", proc.stdout)
+        self._assert_global_rule("cursor")
 
     def test_uninstall_cursor_removes_own_products_and_command(self):
-        """卸 cursor：删自己的 ~/.cursor/skills 与预置的哨兵遗留命令文件（静默清理）；
-        codex 仍在，AGENTS.md 守则块保留并提示。"""
+        """卸 cursor：删自己的 ~/.cursor/skills、.mdc 与预置的哨兵遗留命令文件（静默清理）；
+        codex 拥有的 AGENTS.md 守则块字节不变。"""
         self.assertEqual(run_install("--client", "cursor").returncode, 0)
         self.assertEqual(run_install("--client", "codex").returncode, 0)
+        agents_before = self._agents_md().read_bytes()
+        self.assertIn(self._engine("codex").encode(), agents_before)
         legacy = self._command_path("cursor")
         legacy.parent.mkdir(parents=True, exist_ok=True)
         legacy.write_text(f"{COMMAND_SENTINEL}\n# 遗留命令模板\n", encoding="utf-8")
@@ -363,11 +406,10 @@ class TestUninstall(InstallLayoutTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertFalse(self._skill_root("cursor").exists())
         self.assertFalse(legacy.exists(), "cursor 卸载应清理预置的哨兵遗留命令文件")
+        self.assertFalse(self._cursor_rule().exists(), "cursor 卸载应删除未改动的 .mdc")
         self.assertTrue(self._skill_root("codex").is_dir(), "cursor 卸载不得移除 codex 技能目录")
-        text = self._memory_file("cursor").read_text(encoding="utf-8")
-        self.assertIn(SENTINEL_BEGIN, text, "codex 仍装时 AGENTS.md 守则块应保留")
-        self.assertIn("保留", proc.stdout)
-        self.assertIn("codex", proc.stdout)
+        self.assertEqual(self._agents_md().read_bytes(), agents_before,
+                         "codex 拥有的 AGENTS.md 不得被 cursor 卸载触碰")
 
 
 class TestTdSymlink(InstallLayoutTestCase):
@@ -705,17 +747,30 @@ class TestGlobalStoreInit(InstallLayoutTestCase):
 class TestUninstallMemoryMatrix(InstallLayoutTestCase):
     """卸载归属按记忆文件判定：AGENTS.md 块跨 client 探测，CLAUDE.md 块仅 claude。"""
 
-    def test_opencode_uninstall_keeps_block_while_cursor_installed(self):
+    def test_opencode_uninstall_keeps_block_while_codex_installed(self):
+        self.assertEqual(run_install("--client", "opencode").returncode, 0)
+        self.assertEqual(run_install("--client", "codex").returncode, 0)
+        proc = run_install("--client", "opencode", "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self._skill_root("opencode").exists())
+        self.assertTrue(self._skill_root("codex").is_dir())
+        text = self._memory_file("opencode").read_text(encoding="utf-8")
+        self.assertIn(SENTINEL_BEGIN, text, "仍有 agents_md 客户端安装时 AGENTS.md 块应保留")
+        self.assertIn(self._engine("codex"), text)
+        self.assertIn("保留", proc.stdout)
+        self.assertIn("codex", proc.stdout)
+
+    def test_opencode_uninstall_removes_block_although_cursor_installed(self):
+        """cursor 已退出 agents_md：opencode 为最后成员时卸载即移除块，cursor 不再挽留。"""
         self.assertEqual(run_install("--client", "opencode").returncode, 0)
         self.assertEqual(run_install("--client", "cursor").returncode, 0)
         proc = run_install("--client", "opencode", "--uninstall")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(self._skill_root("opencode").exists())
         self.assertTrue(self._skill_root("cursor").is_dir())
         text = self._memory_file("opencode").read_text(encoding="utf-8")
-        self.assertIn(SENTINEL_BEGIN, text, "仍有客户端安装时 AGENTS.md 块应保留")
-        self.assertIn("保留", proc.stdout)
-        self.assertIn("cursor", proc.stdout)
+        self.assertNotIn(SENTINEL_BEGIN, text, "cursor 不得再保留 AGENTS.md 守则块")
+        self.assertNotIn("保留", proc.stdout)
+        self._assert_global_rule("cursor")
 
     def test_last_agents_client_uninstall_removes_block(self):
         self.assertEqual(run_install("--client", "opencode").returncode, 0)
@@ -764,19 +819,25 @@ class TestUninstallMemoryMatrix(InstallLayoutTestCase):
         self.assertEqual(
             run_install("--client", "cursor", "--dest", str(dest)).returncode, 0
         )
-        redirected = dest / "rules" / "AGENTS.md"
-        self.assertTrue(redirected.is_file(), "--dest 模式守则应落在 <dest>/rules/")
-        self.assertIn(SENTINEL_BEGIN, redirected.read_text(encoding="utf-8"))
+        redirected = dest / "cursor" / "rules" / "topicdock.mdc"
+        self.assertTrue(redirected.is_file(), "--dest 模式 cursor 规则应落在 <dest>/cursor/rules/")
+        text = redirected.read_text(encoding="utf-8")
+        self.assertIn(SENTINEL_BEGIN, text)
+        self.assertIn(str(dest / "topicdock" / "scripts" / "topicdock.py"), text)
+        self.assertFalse((dest / "rules" / "AGENTS.md").exists(), "cursor 不再写 AGENTS.md")
         self.assertFalse((self.workspace_dir / "AGENTS.md").exists(),
                          "--dest 模式不得写真实 cwd 守则文件")
+        self.assertFalse((self.home_dir / ".cursor").exists(), "--dest 模式不得写真实 HOME")
         # 预置另一客户端全局技能目录：--dest 探测只看 dest 标记，不应保留规则
-        other = self.home_dir / ".config" / "opencode" / "skills" / "topicdock"
+        other = self.home_dir / ".grok" / "skills" / "topicdock"
         other.mkdir(parents=True)
         proc = run_install("--client", "cursor", "--dest", str(dest), "--uninstall")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(other.is_dir())
-        text = redirected.read_text(encoding="utf-8") if redirected.is_file() else ""
-        self.assertNotIn(SENTINEL_BEGIN, text, "--dest 卸载应移除重定向守则块")
+        self.assertFalse(redirected.exists(), "--dest 卸载应移除重定向 cursor 规则")
+        self.assertFalse((dest / "grok" / "rules" / "topicdock.md").exists(),
+                         "--dest 下 grok 未装（无 dest 标记）时不得物化 grok 规则")
+        self.assertFalse((self.home_dir / ".grok" / "rules").exists())
         self.assertFalse((self.workspace_dir / "AGENTS.md").exists())
 
 
@@ -802,18 +863,18 @@ class TestLegacyAgentSkillsDir(InstallLayoutTestCase):
         self.assertIn("保留", proc.stdout)
         self.assertIn("codex", proc.stdout)
 
-    def test_cursor_uninstall_treats_legacy_dir_as_codex(self):
+    def test_cursor_uninstall_leaves_legacy_dir_and_agents_md_alone(self):
+        """cursor 已退出 agents_md：旧版目录不删、AGENTS.md 零交互，只移除自己的 .mdc。"""
         legacy = self._seed_legacy_dir()
         self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self._assert_global_rule("cursor")
+        self.assertFalse(self._agents_md().exists())
         proc = run_install("--client", "cursor", "--uninstall")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(legacy.is_dir(), "旧版产物不得被自动删除")
-        self.assertIn(
-            SENTINEL_BEGIN, self._memory_file("cursor").read_text(encoding="utf-8"),
-            "探测到 <cwd>/.agents/skills/topicdock 时应按 codex 仍装保留守则块",
-        )
-        self.assertIn("保留", proc.stdout)
-        self.assertIn("codex", proc.stdout)
+        self.assertFalse(self._cursor_rule().exists(), "cursor 卸载应移除 .mdc")
+        self.assertFalse(self._agents_md().exists(), "cursor 安装/卸载不得创建 AGENTS.md")
+        self.assertNotIn("AGENTS.md", proc.stdout)
 
 
 class TestInstallShell(TopicDockTestCase):
@@ -828,9 +889,11 @@ class TestInstallShell(TopicDockTestCase):
         self._sync_env_backup = {
             key: os.environ.get(key)
             for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID",
-                        "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR")
+                        "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR",
+                        "GROK_CURSOR_RULES_ENABLED")
         }
-        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT"):
+        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+                    "GROK_CURSOR_RULES_ENABLED"):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
         self.watermark_home = self.tmp_root / "watermarks"
@@ -1000,9 +1063,10 @@ class TestLegacyCursorCommandCleanup(InstallLayoutTestCase):
 
     def test_uninstall_non_utf8_file_survives_and_converges(self):
         """先装 cursor 再预置非 UTF-8 命令文件：卸载不中断（退出码 0）、文件原样保留、
-        技能目录已删、守则块被移除（cursor 为唯一守则注入方时），且再次卸载同样
+        技能目录已删、cursor 全局规则 .mdc 被移除，且再次卸载同样
         退出码 0（重跑收敛钉）。"""
         self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self.assertIn(SENTINEL_BEGIN, self._cursor_rule().read_text(encoding="utf-8"))
         path = self._legacy_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         raw = b"\xff\xfe\x00binary-not-utf8"
@@ -1011,10 +1075,7 @@ class TestLegacyCursorCommandCleanup(InstallLayoutTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(path.read_bytes(), raw, "卸载不得动不可读（非 UTF-8）文件")
         self.assertFalse(self._skill_root("cursor").exists(), "cursor 技能目录应被删除")
-        self.assertNotIn(
-            SENTINEL_BEGIN, self._memory_file("cursor").read_text(encoding="utf-8"),
-            "cursor 为唯一 AGENTS.md 守则注入方时，卸载应移除守则块",
-        )
+        self.assertFalse(self._cursor_rule().exists(), "cursor 卸载应移除其全局规则 .mdc")
         # 重跑收敛钉：重复卸载仍成功且文件仍原样
         self.assertEqual(run_install("--client", "cursor", "--uninstall").returncode, 0)
         self.assertEqual(path.read_bytes(), raw)
@@ -1033,23 +1094,24 @@ class TestLegacyCursorCommandCleanup(InstallLayoutTestCase):
 class TestAdapterRegistry(unittest.TestCase):
     """注册表 SSOT、脚本 import 与 shell-aware 命令行构造。"""
 
-    def test_registry_has_six_entries_and_groups(self):
+    def test_registry_has_seven_entries_and_groups(self):
         import adapters
+        from adapters.base import SHARED_RULE_GROUPS
 
-        self.assertEqual(
-            list(adapters.ADAPTER_REGISTRY),
-            ["claude", "opencode", "cursor", "codex", "trae", "trae-cn"],
-        )
+        self.assertEqual(list(adapters.ADAPTER_REGISTRY), list(ALL_CLIENTS))
         expected = {
             "claude": None,
             "opencode": "agents_md",
-            "cursor": "agents_md",
+            "cursor": None,
             "codex": "agents_md",
             "trae": "trae_rules",
             "trae-cn": "trae_rules",
+            "grok": None,
         }
         for name, group in expected.items():
             self.assertEqual(adapters.ADAPTER_REGISTRY[name].shared_rule_group, group)
+        self.assertEqual(SHARED_RULE_GROUPS["agents_md"], ("opencode", "codex"))
+        self.assertEqual(SHARED_RULE_GROUPS["trae_rules"], ("trae", "trae-cn"))
 
     def test_install_script_imports_adapters_via_sys_path(self):
         spec = importlib.util.spec_from_file_location(
@@ -1058,10 +1120,7 @@ class TestAdapterRegistry(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         self.assertIn(str(_REPO_ROOT), sys.path)
-        self.assertEqual(
-            list(mod.ADAPTER_REGISTRY),
-            ["claude", "opencode", "cursor", "codex", "trae", "trae-cn"],
-        )
+        self.assertEqual(list(mod.ADAPTER_REGISTRY), list(ALL_CLIENTS))
         # AC3a：模块属性仍在 install.py 本体
         for attr in ("_wakeup_rules", "_SKILL_MD", "_TEMPLATE", "main"):
             self.assertTrue(hasattr(mod, attr), attr)
@@ -1101,9 +1160,9 @@ class TestAdapterRegistry(unittest.TestCase):
         )
 
 
-class TestSixAdapterInstallUninstall(InstallLayoutTestCase):
+class TestEachAdapterInstallUninstall(InstallLayoutTestCase):
     def test_each_adapter_install_uninstall_symmetric(self):
-        for client in ("claude", "opencode", "cursor", "codex", "trae", "trae-cn"):
+        for client in ALL_CLIENTS:
             proc = run_install("--client", client)
             self.assertEqual(proc.returncode, 0, (client, proc.stderr))
             root = self._skill_root(client)
@@ -1117,11 +1176,15 @@ class TestSixAdapterInstallUninstall(InstallLayoutTestCase):
             if client in ("trae", "trae-cn"):
                 self.assertTrue(self._hooks_path(client).is_file())
                 self.assertIn(SENTINEL_BEGIN, self._trae_rule().read_text(encoding="utf-8"))
+            if client in ("cursor", "grok"):
+                self._assert_global_rule(client)
             proc = run_install("--client", client, "--uninstall")
             self.assertEqual(proc.returncode, 0, (client, proc.stderr))
             self.assertFalse(root.exists(), f"{client} 技能目录应被删除")
             if client in ("trae", "trae-cn"):
                 self.assertFalse(self._hooks_path(client).exists(), f"{client} hooks.json 应被清理")
+            if client in ("cursor", "grok"):
+                self.assertFalse(self._memory_file(client).exists(), f"{client} 全局规则应被删除")
             if self.manifest_path.is_file():
                 entries = json.loads(self.manifest_path.read_text(encoding="utf-8"))["hooks"]
                 self.assertEqual(
@@ -1180,24 +1243,20 @@ class TestTraeSharedRuleProbing(InstallLayoutTestCase):
         self.assertIn("trae", proc.stdout)
 
     def test_agents_md_reverse_order_rewrites_invoke_to_surviving_peer(self):
-        for client in ("opencode", "cursor"):
+        for client in ("opencode", "codex"):
             self.assertEqual(run_install("--client", client).returncode, 0)
         agents = self.workspace_dir / "AGENTS.md"
-        self.assertIn(
-            str(self._skill_root("cursor") / "scripts" / "topicdock.py"),
-            agents.read_text(encoding="utf-8"),
-        )
-        proc = run_install("--client", "cursor", "--uninstall")
+        self.assertIn(self._engine("codex"), agents.read_text(encoding="utf-8"))
+        proc = run_install("--client", "codex", "--uninstall")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         text = agents.read_text(encoding="utf-8")
         self.assertIn(SENTINEL_BEGIN, text)
         self.assertIn(
-            str(self._skill_root("opencode") / "scripts" / "topicdock.py"), text,
+            self._engine("opencode"), text,
             "agents_md 共享守则必须改指向存活同伴 opencode 的引擎",
         )
-        self.assertNotIn(
-            str(self._skill_root("cursor") / "scripts" / "topicdock.py"), text,
-        )
+        self.assertNotIn(self._engine("codex"), text)
+        self.assertIn("opencode", proc.stdout)
 
 
 class TestTraeHooksJson(InstallLayoutTestCase):
@@ -1431,10 +1490,7 @@ class TestUpgradeAndFlags(InstallLayoutTestCase):
     def test_list_clients(self):
         proc = run_install("--list-clients")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(
-            proc.stdout.split(),
-            ["claude", "opencode", "cursor", "codex", "trae", "trae-cn"],
-        )
+        self.assertEqual(proc.stdout.split(), list(ALL_CLIENTS))
 
     def test_detect_installed_and_available(self):
         proc = run_install("--detect-installed")
@@ -1547,9 +1603,12 @@ class TestDestRuleRedirection(InstallLayoutTestCase):
         claude_rule = dest / "rules" / "CLAUDE.md"
         agents_rule = dest / "rules" / "AGENTS.md"
         trae_rule = dest / "rules" / "topicdock.md"
-        for path in (claude_rule, agents_rule, trae_rule):
+        cursor_rule = dest / "cursor" / "rules" / "topicdock.mdc"
+        grok_rule = dest / "grok" / "rules" / "topicdock.md"
+        for path in (claude_rule, agents_rule, trae_rule, cursor_rule):
             self.assertTrue(path.is_file(), f"重定向规则缺失: {path}")
             self.assertIn(SENTINEL_BEGIN, path.read_text(encoding="utf-8"))
+        self.assertFalse(grok_rule.exists(), "cursor 规则生效时 <dest>/grok 规则应去重")
         for cwd_file in (
             self.workspace_dir / "CLAUDE.md",
             self.workspace_dir / "AGENTS.md",
@@ -1563,10 +1622,17 @@ class TestDestRuleRedirection(InstallLayoutTestCase):
         self.assertIn(SENTINEL_BEGIN, agents_rule.read_text(encoding="utf-8"))
         self.assertIn(SENTINEL_BEGIN, trae_rule.read_text(encoding="utf-8"))
 
+        # cursor 卸载：移除 .mdc 并为仍装的 grok 物化 <dest>/grok 规则；AGENTS.md 不受影响
+        self.assertEqual(run_install("--client", "cursor", "--dest", str(dest), "--uninstall").returncode, 0)
+        self.assertFalse(cursor_rule.exists())
+        self.assertIn(SENTINEL_BEGIN, grok_rule.read_text(encoding="utf-8"))
+        self.assertIn(SENTINEL_BEGIN, agents_rule.read_text(encoding="utf-8"))
+        self.assertEqual(run_install("--client", "grok", "--dest", str(dest), "--uninstall").returncode, 0)
+        self.assertFalse(grok_rule.exists())
+
         # agents_md 依次减员：中间成员卸载后守则保留，最后一人移除块
-        for client in ("opencode", "cursor"):
-            self.assertEqual(run_install("--client", client, "--dest", str(dest), "--uninstall").returncode, 0)
-            self.assertIn(SENTINEL_BEGIN, agents_rule.read_text(encoding="utf-8"))
+        self.assertEqual(run_install("--client", "opencode", "--dest", str(dest), "--uninstall").returncode, 0)
+        self.assertIn(SENTINEL_BEGIN, agents_rule.read_text(encoding="utf-8"))
         self.assertEqual(run_install("--client", "codex", "--dest", str(dest), "--uninstall").returncode, 0)
         self.assertNotIn(SENTINEL_BEGIN, agents_rule.read_text(encoding="utf-8"))
 
@@ -1613,7 +1679,7 @@ class TestDestPerClientState(InstallLayoutTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("→ 安装/升级 cursor", proc.stdout)
         self.assertIn("→ 安装/升级 trae", proc.stdout)
-        for absent in ("claude", "opencode", "codex", "trae-cn"):
+        for absent in ("claude", "opencode", "codex", "trae-cn", "grok"):
             self.assertNotIn(f"→ 安装/升级 {absent}", proc.stdout)
 
     def test_selective_uninstall_keeps_shared_tree_until_last(self):
@@ -1782,9 +1848,11 @@ class TestInstallShellDelegation(TopicDockTestCase):
         self._sync_env_backup = {
             key: os.environ.get(key)
             for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID",
-                        "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR")
+                        "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR",
+                        "GROK_CURSOR_RULES_ENABLED")
         }
-        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT"):
+        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+                    "GROK_CURSOR_RULES_ENABLED"):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
         self.watermark_home = self.tmp_root / "watermarks"
@@ -1819,10 +1887,7 @@ class TestInstallShellDelegation(TopicDockTestCase):
     def test_list_clients_passthrough(self):
         proc = self._run("--list-clients")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(
-            proc.stdout.split(),
-            ["claude", "opencode", "cursor", "codex", "trae", "trae-cn"],
-        )
+        self.assertEqual(proc.stdout.split(), list(ALL_CLIENTS))
         self.assertFalse(self._cursor_skill().exists())
 
     def test_comma_clients_passthrough(self):
@@ -2199,6 +2264,1337 @@ class TestOpenCodePlugin(InstallLayoutTestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("QS2_HOOK_ASYNC_OK", proc.stdout)
+
+
+class TestRuleDeliveryPort(InstallLayoutTestCase):
+    """RuleDelivery 端口与 ClientAdapter 模板钩子（M1，行为保持重构）。"""
+
+    _CLIENTS = ("claude", "opencode", "codex", "trae", "trae-cn")
+
+    def _ctx(self):
+        from adapters import ADAPTER_REGISTRY
+        from adapters.base import InstallContext
+
+        dest = self.tmp_root / "rd-dest"
+        dest.mkdir(exist_ok=True)
+        ctx = InstallContext(
+            dest=dest,
+            repo_root=_REPO_ROOT,
+            skill_md=_SKILL_MD,
+            references_dir=_REPO_ROOT / "references",
+            engine_path=_REPO_ROOT / "scripts" / "topicdock.py",
+            hook_script_source=_REPO_ROOT / "scripts" / "topicdock_hook.py",
+            template_path=_TEMPLATE,
+            py_bin=sys.executable,
+            hook_mode="auto",
+            shell="posix",
+            notes=[],
+            registry=ADAPTER_REGISTRY,
+        )
+        ctx.state_dir = dest
+        ctx.watermark_dir = dest / "watermarks"
+        return ctx
+
+    def test_install_uninstall_have_no_name_branches(self):
+        import inspect
+
+        from adapters.base import ClientAdapter
+
+        for fn in (ClientAdapter.install, ClientAdapter.uninstall):
+            self.assertNotIn("self.name ==", inspect.getsource(fn))
+
+    def test_verify_rules_empty_for_all_clients(self):
+        from adapters import ADAPTER_REGISTRY
+
+        ctx = self._ctx()
+        for client in self._CLIENTS:
+            self.assertEqual(ADAPTER_REGISTRY[client].verify_rules(ctx), [], client)
+
+    def test_global_rule_clients_verify_reports_missing_rule_file(self):
+        from adapters import ADAPTER_REGISTRY
+
+        ctx = self._ctx()
+        for client, rel in (("cursor", "cursor/rules/topicdock.mdc"),
+                            ("grok", "grok/rules/topicdock.md")):
+            errors = ADAPTER_REGISTRY[client].verify_rules(ctx)
+            self.assertEqual(len(errors), 1, client)
+            self.assertIn(str(ctx.dest / rel), errors[0])
+
+    def test_rule_delivery_types(self):
+        from adapters import ADAPTER_REGISTRY
+        from adapters.base import (
+            CURSOR_RULE_FILE,
+            GROK_RULE_FILE,
+            CursorDedupRuleDelivery,
+            GlobalRuleSharingPolicy,
+            GrokDedupRuleDelivery,
+            OwnedBlockRule,
+            SharedGroupBlockRule,
+        )
+
+        self.assertIsInstance(ADAPTER_REGISTRY["claude"].rule_delivery(), OwnedBlockRule)
+        for client in ("opencode", "codex", "trae", "trae-cn"):
+            delivery = ADAPTER_REGISTRY[client].rule_delivery()
+            self.assertIsInstance(delivery, SharedGroupBlockRule, client)
+            self.assertEqual(
+                delivery.group, ADAPTER_REGISTRY[client].shared_rule_group, client
+            )
+        cursor = ADAPTER_REGISTRY["cursor"].rule_delivery()
+        self.assertIsInstance(cursor, CursorDedupRuleDelivery)
+        self.assertIs(cursor.inner, CURSOR_RULE_FILE)
+        grok = ADAPTER_REGISTRY["grok"].rule_delivery()
+        self.assertIsInstance(grok, GrokDedupRuleDelivery)
+        self.assertIs(grok.inner, GROK_RULE_FILE)
+        self.assertIs(GlobalRuleSharingPolicy.cursor_rule, CURSOR_RULE_FILE)
+        self.assertIs(GlobalRuleSharingPolicy.grok_rule, GROK_RULE_FILE)
+
+    def test_uninstall_artifact_failure_skips_rule_delivery(self):
+        from unittest import mock
+
+        from adapters import ADAPTER_REGISTRY
+        from adapters.base import (
+            ClientAdapter,
+            ManagedRuleFile,
+            OwnedBlockRule,
+            SharedGroupBlockRule,
+        )
+
+        ctx = self._ctx()
+        for client in ("claude", "cursor", "trae", "grok"):
+            adapter = ADAPTER_REGISTRY[client]
+            with mock.patch.object(
+                ClientAdapter, "_remove_install_artifacts",
+                side_effect=OSError("boom"),
+            ), mock.patch.object(OwnedBlockRule, "uninstall") as owned, \
+                    mock.patch.object(SharedGroupBlockRule, "uninstall") as shared, \
+                    mock.patch.object(ManagedRuleFile, "uninstall") as managed, \
+                    mock.patch.object(ManagedRuleFile, "install") as managed_install:
+                with self.assertRaises(OSError):
+                    adapter.uninstall(ctx)
+            owned.assert_not_called()
+            shared.assert_not_called()
+            managed.assert_not_called()
+            managed_install.assert_not_called()
+
+
+class _StubRuleAdapter:
+    """ManagedRuleFile 只依赖 adapter.skills_root(ctx)。"""
+
+    def __init__(self, skills_root):
+        self._skills_root = skills_root
+
+    def skills_root(self, ctx):
+        return self._skills_root
+
+
+def _engine_block(skill_dir) -> str:
+    return (
+        f"{SENTINEL_BEGIN}\n"
+        f"- **Invoke**: `python3 {skill_dir / 'scripts' / 'topicdock.py'}`\n"
+        f"{SENTINEL_END}\n"
+    )
+
+
+class TestManagedRuleFile(TopicDockTestCase):
+    """C2：ManagedRuleFile 安装/升级/卸载/校验与 symlink_safe_atomic_write（M2）。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import types
+
+        from adapters.base import CURSOR_RULE_FRONTMATTER, ManagedRuleFile
+
+        self.dest = self.tmp_root / "mrf-dest"
+        self.dest.mkdir()
+        self.skills = self.tmp_root / "mrf-skills"
+        self.adapter = _StubRuleAdapter(self.skills)
+        self.ctx = types.SimpleNamespace(dest=self.dest, notes=[])
+        self.mdc = ManagedRuleFile(
+            "cursor", (".cursor", "rules"), "topicdock.mdc", CURSOR_RULE_FRONTMATTER
+        )
+        self.md = ManagedRuleFile("grok", (".grok", "rules"), "topicdock.md")
+        self.block = _engine_block(self.skills / "topicdock")
+
+    def _install(self, rule=None, factory=_engine_block):
+        (rule or self.mdc).install(self.adapter, self.ctx, factory)
+
+    def _fresh_mdc_text(self, block=None) -> str:
+        from adapters.base import CURSOR_RULE_FRONTMATTER, RULE_MANAGED_SENTINEL
+
+        return f"{CURSOR_RULE_FRONTMATTER}\n{RULE_MANAGED_SENTINEL}\n\n{block or self.block}"
+
+    def _external_target(self, name="dotfile.mdc") -> Path:
+        ext = self.tmp_root / "dotfiles"
+        ext.mkdir(exist_ok=True)
+        return ext / name
+
+    # ----- 常量与路径 -----
+    def test_constants(self):
+        from adapters.base import CURSOR_RULE_FRONTMATTER, RULE_MANAGED_SENTINEL
+
+        self.assertEqual(RULE_MANAGED_SENTINEL, "<!-- topicdock:rule-managed -->")
+        self.assertEqual(
+            CURSOR_RULE_FRONTMATTER,
+            "---\ndescription: TopicDock cross-client topic memory resident wakeup rules\n"
+            "alwaysApply: true\n---",
+        )
+
+    def test_path_dest_and_home(self):
+        self.assertEqual(
+            self.mdc.path(self.ctx), self.dest / "cursor" / "rules" / "topicdock.mdc"
+        )
+        self.ctx.dest = None
+        self.assertEqual(
+            self.mdc.path(self.ctx), self.home_dir / ".cursor" / "rules" / "topicdock.mdc"
+        )
+        self.assertEqual(
+            self.md.path(self.ctx), self.home_dir / ".grok" / "rules" / "topicdock.md"
+        )
+
+    # ----- 安装 -----
+    def test_fresh_mdc_write(self):
+        self._install()
+        path = self.mdc.path(self.ctx)
+        self.assertEqual(path.read_text(encoding="utf-8"), self._fresh_mdc_text())
+        self.assertIn(str(self.skills / "topicdock" / "scripts" / "topicdock.py"),
+                      path.read_text(encoding="utf-8"))
+        self.assertEqual(self.ctx.notes, [])
+
+    def test_fresh_md_write_without_frontmatter_under_home(self):
+        from adapters.base import RULE_MANAGED_SENTINEL
+
+        self.ctx.dest = None
+        self._install(self.md)
+        path = self.home_dir / ".grok" / "rules" / "topicdock.md"
+        self.assertEqual(
+            path.read_text(encoding="utf-8"), f"{RULE_MANAGED_SENTINEL}\n\n{self.block}"
+        )
+
+    def test_idempotent_reinstall(self):
+        self._install()
+        first = self.mdc.path(self.ctx).read_bytes()
+        self._install()
+        self.assertEqual(self.mdc.path(self.ctx).read_bytes(), first)
+        self.assertEqual(self.ctx.notes, [])
+
+    def test_upgrade_replaces_only_sentinel_slice(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        old_block = f"{SENTINEL_BEGIN}\nold engine /old/topicdock.py\n{SENTINEL_END}"
+        before = (
+            "---\ndescription: my edited description\nalwaysApply: true\nglobs: '*'\n---\n"
+            "<!-- topicdock:rule-managed -->\n\nmy note before\n\n"
+        )
+        after = "\n\nmy note after\n"
+        path.write_text(before + old_block + after, encoding="utf-8")
+        self._install()
+        self.assertEqual(
+            path.read_text(encoding="utf-8"), before + self.block.rstrip("\n") + after
+        )
+
+    def test_upgrade_begin_without_end(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        head = "user head\n"
+        path.write_text(head + f"{SENTINEL_BEGIN}\ntruncated", encoding="utf-8")
+        self._install()
+        self.assertEqual(path.read_text(encoding="utf-8"), head + self.block)
+
+    def test_foreign_file_refused(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"---\nalwaysApply: true\n---\nmine\n")
+        self._install()
+        self.assertEqual(path.read_bytes(), b"---\nalwaysApply: true\n---\nmine\n")
+        self.assertEqual(len(self.ctx.notes), 1)
+        self.assertTrue(
+            self.ctx.notes[0].startswith(f"提示: 拒绝覆盖外来规则文件 {path}"),
+            self.ctx.notes[0],
+        )
+
+    def test_non_utf8_file_refused(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        raw = b"\xff\xfe" + SENTINEL_BEGIN.encode() + b"\x80"
+        path.write_bytes(raw)
+        self._install()
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(len(self.ctx.notes), 1)
+        self.assertIn(f"拒绝覆盖外来规则文件 {path}", self.ctx.notes[0])
+
+    def test_symlink_install_and_upgrade_keep_link(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        target = self._external_target()
+        target.write_text(
+            f"user head\n{SENTINEL_BEGIN}\nold\n{SENTINEL_END}\nuser tail\n",
+            encoding="utf-8",
+        )
+        os.symlink(target, path)
+        self._install()
+        self.assertTrue(os.path.islink(path))
+        self.assertEqual(
+            target.read_text(encoding="utf-8"), f"user head\n{self.block}user tail\n"
+        )
+        self._install(factory=lambda d: _engine_block(Path("/new")))
+        self.assertTrue(os.path.islink(path))
+        self.assertIn("/new/scripts/topicdock.py", target.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+
+    def test_dangling_symlink_install_writes_through_link(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        target = self._external_target()
+        os.symlink(target, path)
+        self._install()
+        self.assertTrue(os.path.islink(path))
+        self.assertEqual(target.read_text(encoding="utf-8"), self._fresh_mdc_text())
+
+    def test_symlink_loop_raises_oserror(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        other = path.parent / "loop-other"
+        os.symlink(other, path)
+        os.symlink(path, other)
+        with self.assertRaises(OSError):
+            self._install()
+        self.assertTrue(os.path.islink(path))
+        self.assertEqual(os.readlink(path), str(other))
+
+    def test_symlink_missing_target_parent_raises_oserror(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        target = self.tmp_root / "no-such-dir" / "dotfile.mdc"
+        os.symlink(target, path)
+        with self.assertRaises(OSError):
+            self._install()
+        self.assertFalse(target.parent.exists())
+        self.assertTrue(os.path.islink(path))
+
+    def test_symlink_safe_atomic_write_helper(self):
+        from adapters.base import symlink_safe_atomic_write
+
+        plain = self.tmp_root / "plain" / "f.md"
+        symlink_safe_atomic_write(plain, "x")
+        self.assertEqual(plain.read_text(encoding="utf-8"), "x")
+        target = self._external_target("t.md")
+        target.write_text("old", encoding="utf-8")
+        link = self.tmp_root / "link.md"
+        os.symlink(target, link)
+        symlink_safe_atomic_write(link, "new")
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(target.read_text(encoding="utf-8"), "new")
+        loop_a, loop_b = self.tmp_root / "la", self.tmp_root / "lb"
+        os.symlink(loop_b, loop_a)
+        os.symlink(loop_a, loop_b)
+        with self.assertRaises(OSError):
+            symlink_safe_atomic_write(loop_a, "y")
+
+    def test_install_write_oserror_propagates(self):
+        from unittest import mock
+
+        with mock.patch("adapters.base.atomic_write_text", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                self._install()
+
+    # ----- 卸载 -----
+    def test_uninstall_unmodified_regular_file_unlinked(self):
+        self._install()
+        path = self.mdc.path(self.ctx)
+        self.mdc.uninstall(self.adapter, self.ctx)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.ctx.notes, [])
+
+    def test_uninstall_unmodified_md_unlinked(self):
+        self._install(self.md)
+        self.md.uninstall(self.adapter, self.ctx)
+        self.assertFalse(self.md.path(self.ctx).exists())
+
+    def test_uninstall_keeps_user_notes(self):
+        self._install()
+        path = self.mdc.path(self.ctx)
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\nmy side note\n", encoding="utf-8"
+        )
+        self.mdc.uninstall(self.adapter, self.ctx)
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn(SENTINEL_BEGIN, text)
+        self.assertNotIn(SENTINEL_END, text)
+        self.assertIn("my side note", text)
+        self.assertTrue(text.startswith("---\ndescription: TopicDock"))
+
+    def test_uninstall_keeps_user_edited_frontmatter(self):
+        from adapters.base import RULE_MANAGED_SENTINEL
+
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        edited = "---\ndescription: mine\nalwaysApply: false\n---"
+        path.write_text(f"{edited}\n{RULE_MANAGED_SENTINEL}\n\n{self.block}", encoding="utf-8")
+        self.mdc.uninstall(self.adapter, self.ctx)
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(edited))
+        self.assertNotIn(SENTINEL_BEGIN, text)
+
+    def test_uninstall_symlink_empty_remainder_removes_link_only(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        target = self._external_target()
+        target.write_text(self._fresh_mdc_text(), encoding="utf-8")
+        os.symlink(target, path)
+        before = target.read_bytes()
+        self.mdc.uninstall(self.adapter, self.ctx)
+        self.assertFalse(os.path.lexists(path))
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(len(self.ctx.notes), 1)
+        self.assertIn(str(path), self.ctx.notes[0])
+        self.assertIn(str(target), self.ctx.notes[0])
+
+    def test_uninstall_symlink_with_user_notes_keeps_link(self):
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        target = self._external_target()
+        target.write_text(self._fresh_mdc_text() + "\nmy dotfile note\n", encoding="utf-8")
+        os.symlink(target, path)
+        self.mdc.uninstall(self.adapter, self.ctx)
+        self.assertTrue(os.path.islink(path))
+        text = target.read_text(encoding="utf-8")
+        self.assertNotIn(SENTINEL_BEGIN, text)
+        self.assertIn("my dotfile note", text)
+        self.assertEqual(self.ctx.notes, [])
+
+    def test_uninstall_foreign_missing_and_non_utf8_noop(self):
+        path = self.mdc.path(self.ctx)
+        self.mdc.uninstall(self.adapter, self.ctx)
+        self.assertFalse(os.path.lexists(path))
+        path.parent.mkdir(parents=True)
+        for raw in (b"---\nalwaysApply: true\n---\nforeign\n",
+                    b"\xff" + SENTINEL_BEGIN.encode() + b"\x80"):
+            path.write_bytes(raw)
+            self.mdc.uninstall(self.adapter, self.ctx)
+            self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(self.ctx.notes, [])
+
+    # ----- 余量保留卸载后的重装（RULE_MANAGED_SENTINEL 视为所有权） -----
+    def _install_with_notes_then_uninstall(self) -> Path:
+        self._install()
+        path = self.mdc.path(self.ctx)
+        symlink_target = Path(os.path.realpath(path))
+        symlink_target.write_text(
+            symlink_target.read_text(encoding="utf-8") + "\nmy side note\n",
+            encoding="utf-8",
+        )
+        self.mdc.uninstall(self.adapter, self.ctx)
+        return path
+
+    def test_reinstall_after_note_preserving_uninstall(self):
+        from adapters.base import CURSOR_RULE_FRONTMATTER, RULE_MANAGED_SENTINEL
+
+        path = self._install_with_notes_then_uninstall()
+        after_uninstall = path.read_bytes()
+        self.assertNotIn(SENTINEL_BEGIN.encode(), after_uninstall)
+        self._install()
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(
+            text.startswith(f"{CURSOR_RULE_FRONTMATTER}\n{RULE_MANAGED_SENTINEL}\n\n{SENTINEL_BEGIN}")
+        )
+        self.assertIn(self.block.rstrip("\n"), text)
+        self.assertTrue(text.endswith("my side note\n"))
+        self.assertEqual(self.ctx.notes, [])
+        self.assertEqual(self.mdc.verify(self.adapter, self.ctx), [])
+        reinstalled = path.read_bytes()
+        self._install()
+        self.assertEqual(path.read_bytes(), reinstalled)
+        self.mdc.uninstall(self.adapter, self.ctx)
+        self.assertEqual(path.read_bytes(), after_uninstall)
+
+    def test_reinstall_marker_only_preserves_user_bytes(self):
+        from adapters.base import RULE_MANAGED_SENTINEL
+
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        head = f"---\ndescription: mine\nalwaysApply: false\n---\n{RULE_MANAGED_SENTINEL}\n"
+        path.write_text(head + "note right below\n", encoding="utf-8")
+        self._install()
+        self.assertEqual(
+            path.read_text(encoding="utf-8"),
+            head + "\n" + self.block + "note right below\n",
+        )
+        path.write_text(head, encoding="utf-8")
+        self._install()
+        self.assertEqual(path.read_text(encoding="utf-8"), head + "\n" + self.block)
+        self.assertEqual(self.ctx.notes, [])
+
+    def test_reinstall_note_before_block_keeps_end_sentinel_line(self):
+        from adapters.base import RULE_MANAGED_SENTINEL
+
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        fm = "---\ndescription: mine\n---"
+        path.write_text(
+            f"{fm}\n{RULE_MANAGED_SENTINEL}\n\nmy note before\n\n{self.block}",
+            encoding="utf-8",
+        )
+        self.mdc.uninstall(self.adapter, self.ctx)
+        self.assertEqual(
+            path.read_text(encoding="utf-8"),
+            f"{fm}\n{RULE_MANAGED_SENTINEL}\n\nmy note before\n",
+        )
+        self._install()
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(f"{SENTINEL_END}\n", text)
+        self.assertIn("\nmy note before\n", text)
+        self.assertTrue(text.startswith(f"{fm}\n{RULE_MANAGED_SENTINEL}\n\n{SENTINEL_BEGIN}"))
+        reinstalled = path.read_bytes()
+        self._install()
+        self.assertEqual(path.read_bytes(), reinstalled)
+
+    def test_reinstall_marker_only_keeps_heading_at_line_start(self):
+        from adapters.base import RULE_MANAGED_SENTINEL
+
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        head = f"---\ndescription: mine\n---\n{RULE_MANAGED_SENTINEL}\n"
+        path.write_text(head + "\n# User Heading\n", encoding="utf-8")
+        self._install()
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(f"{SENTINEL_END}\n", text)
+        self.assertIn("\n# User Heading\n", text)
+        self.assertTrue(text.startswith(head + "\n" + SENTINEL_BEGIN))
+
+    def test_reinstall_marker_only_block_without_trailing_newline(self):
+        from adapters.base import RULE_MANAGED_SENTINEL
+
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        head = f"{RULE_MANAGED_SENTINEL}\n"
+        for rest in ("\nnote a\n", "\n\n\nnote b\n", "note c\n"):
+            path.write_text(head + rest, encoding="utf-8")
+            self._install(factory=lambda d: _engine_block(d).rstrip("\n"))
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(f"{SENTINEL_END}\n", text, rest)
+            self.assertIn(rest.strip("\n"), text.splitlines(), rest)
+
+    def test_reinstall_marker_only_through_symlink(self):
+        from adapters.base import RULE_MANAGED_SENTINEL
+
+        path = self.mdc.path(self.ctx)
+        path.parent.mkdir(parents=True)
+        target = self._external_target()
+        target.write_text(self._fresh_mdc_text() + "\nmy dotfile note\n", encoding="utf-8")
+        os.symlink(target, path)
+        self.mdc.uninstall(self.adapter, self.ctx)
+        after_uninstall = target.read_bytes()
+        self.assertIn(RULE_MANAGED_SENTINEL.encode(), after_uninstall)
+        self._install()
+        self.assertTrue(os.path.islink(path))
+        text = target.read_text(encoding="utf-8")
+        self.assertIn(SENTINEL_BEGIN, text)
+        self.assertIn("my dotfile note", text)
+        reinstalled = target.read_bytes()
+        self._install()
+        self.assertTrue(os.path.islink(path))
+        self.assertEqual(target.read_bytes(), reinstalled)
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+
+    def test_marker_only_file_uninstall_noop_and_verify_fails(self):
+        path = self._install_with_notes_then_uninstall()
+        before = path.read_bytes()
+        self.mdc.uninstall(self.adapter, self.ctx)
+        self.assertEqual(path.read_bytes(), before)
+        errors = self.mdc.verify(self.adapter, self.ctx)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(str(path), errors[0])
+        self.assertNotIn("外来", errors[0])
+
+    # ----- 校验 -----
+    def test_verify_messages(self):
+        path = self.mdc.path(self.ctx)
+        missing = self.mdc.verify(self.adapter, self.ctx)
+        self.assertEqual(len(missing), 1)
+        self.assertIn(str(path), missing[0])
+        self._install()
+        self.assertEqual(self.mdc.verify(self.adapter, self.ctx), [])
+        path.write_text("foreign\n", encoding="utf-8")
+        foreign = self.mdc.verify(self.adapter, self.ctx)
+        self.assertEqual(len(foreign), 1)
+        self.assertIn(str(path), foreign[0])
+        self.assertNotEqual(foreign[0].replace(str(path), ""),
+                            missing[0].replace(str(path), ""))
+
+
+def _legacy_block(engine) -> str:
+    """旧版安装器写入 <cwd>/AGENTS.md 的守则块形态（Invoke 行指向给定引擎）。"""
+    return (
+        f"{SENTINEL_BEGIN}\n"
+        "## TopicDock Resident Rules (auto-injected by scripts/install.py; do not edit manually)\n"
+        "- **TopicDock Read (Mount)**: legacy\n"
+        f"- **Invoke**: `python3 {engine} <subcommand> …` (alias `td`); see skill docs.\n"
+        "- **Exit codes**: td exit codes: 0=OK\n"
+        f"{SENTINEL_END}\n"
+    )
+
+
+class TestGlobalRuleClients(InstallLayoutTestCase):
+    """QS1 + D3：cursor/grok 用户级全局规则、零 <cwd>/AGENTS.md 编辑、无钩子。"""
+
+    def test_cursor_and_grok_global_rules_without_agents_md(self):
+        proc = run_install("--client", "cursor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = self._cursor_rule().read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(
+            "---\ndescription: TopicDock cross-client topic memory resident wakeup rules\n"
+            f"alwaysApply: true\n---\n{RULE_MANAGED_SENTINEL}\n\n{SENTINEL_BEGIN}\n"
+        ))
+        self._assert_global_rule("cursor")
+        self.assertFalse(self._agents_md().exists())
+
+        # 显式关闭兼容加载 → grok 规则独立物化，指向 grok 引擎
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = "false"
+        proc = run_install("--client", "grok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._assert_skill_layout("grok")
+        text = self._grok_rule().read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(f"{RULE_MANAGED_SENTINEL}\n\n{SENTINEL_BEGIN}\n"))
+        self._assert_global_rule("grok")
+        self.assertNotIn(self._engine("cursor"), text)
+        self.assertFalse(self._agents_md().exists())
+
+    def test_grok_alone_materializes_rule(self):
+        proc = run_install("--client", "grok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._assert_skill_layout("grok")
+        self._assert_global_rule("grok")
+        self.assertFalse(self._cursor_rule().exists())
+        self.assertFalse((self.home_dir / ".cursor").exists())
+        self.assertFalse(self._agents_md().exists())
+        self.assertFalse((self.home_dir / ".grok" / "commands").exists(), "grok 无命令模板")
+
+    def test_cursor_and_grok_have_no_hooks(self):
+        from adapters import ADAPTER_REGISTRY
+
+        self.assertIs(ADAPTER_REGISTRY["cursor"].supports_hooks, False)
+        self.assertIs(ADAPTER_REGISTRY["grok"].supports_hooks, False)
+        proc = run_install("--client", "cursor,grok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for path in (
+            self.home_dir / ".cursor" / "hooks.json",
+            self.home_dir / ".grok" / "hooks.json",
+            self.home_dir / ".grok" / "hooks",
+        ):
+            self.assertFalse(path.exists(), f"不得写入钩子: {path}")
+        if self.manifest_path.is_file():
+            entries = json.loads(self.manifest_path.read_text(encoding="utf-8"))["hooks"]
+            self.assertEqual(
+                [e for e in entries if e.get("client") in ("cursor", "grok")], []
+            )
+        self.assertNotIn("--with-hooks", proc.stdout)
+
+
+class TestCursorGrokDedup(InstallLayoutTestCase):
+    """QS2：cursor ↔ grok 去重矩阵（顺序无关、fail-safe 物化、卸载恢复）。"""
+
+    def _grok_config(self, text: str) -> None:
+        path = self.home_dir / ".grok" / "config.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def _assert_single_active_rule(self) -> None:
+        self._assert_global_rule("cursor")
+        self.assertFalse(self._grok_rule().exists(), "去重后 grok 规则不得存在")
+        self._assert_skill_layout("grok")
+
+    def _assert_both_rules(self) -> None:
+        self._assert_global_rule("cursor")
+        self._assert_global_rule("grok")
+
+    def test_cursor_then_grok(self):
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        proc = run_install("--client", "grok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._assert_single_active_rule()
+        self.assertIn(str(self._grok_rule()), proc.stdout)
+        self.assertIn("install.py --client grok", proc.stdout, "去重提示须含重跑指引")
+
+    def test_grok_then_cursor_removes_grok_rule(self):
+        self.assertEqual(run_install("--client", "grok").returncode, 0)
+        self._assert_global_rule("grok")
+        proc = run_install("--client", "cursor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._assert_single_active_rule()
+        self.assertIn("install.py --client grok", proc.stdout)
+
+    def test_comma_lists_in_both_orders(self):
+        for spec in ("cursor,grok", "grok,cursor"):
+            proc = run_install("--client", spec)
+            self.assertEqual(proc.returncode, 0, (spec, proc.stderr))
+            self._assert_single_active_rule()
+
+    def test_client_all_has_exactly_one_active_rule(self):
+        proc = run_install("--client", "all")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._assert_single_active_rule()
+
+    def test_cursor_uninstall_materializes_grok_rule(self):
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_single_active_rule()
+        proc = run_install("--client", "cursor", "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self._cursor_rule().exists())
+        self.assertFalse(self._skill_root("cursor").exists())
+        self._assert_global_rule("grok")
+        self.assertNotIn(self._engine("cursor"), self._grok_rule().read_text(encoding="utf-8"))
+        self.assertIn(f"已为仍安装的 grok 恢复 {self._grok_rule()}", proc.stdout)
+
+    def test_cursor_uninstall_with_foreign_grok_rule_skips_recovery_note(self):
+        foreign = b"# my own grok rule\n"
+        self._grok_rule().parent.mkdir(parents=True)
+        self._grok_rule().write_bytes(foreign)
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self.assertEqual(self._grok_rule().read_bytes(), foreign)
+        proc = run_install("--client", "cursor", "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._grok_rule().read_bytes(), foreign, "外来 grok 规则必须字节不变")
+        self.assertIn(f"拒绝覆盖外来规则文件 {self._grok_rule()}", proc.stdout)
+        self.assertNotIn("已为仍安装的 grok 恢复", proc.stdout, "未物化时不得声称已恢复")
+
+    def test_cursor_uninstall_without_grok_does_not_create_grok_rule(self):
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self.assertEqual(run_install("--client", "cursor", "--uninstall").returncode, 0)
+        self.assertFalse(self._cursor_rule().exists())
+        self.assertFalse((self.home_dir / ".grok").exists())
+
+    def test_foreign_mdc_falls_back_to_grok_rule(self):
+        foreign = b"---\nalwaysApply: true\n---\nmy own cursor rule\n"
+        self._cursor_rule().parent.mkdir(parents=True)
+        self._cursor_rule().write_bytes(foreign)
+        proc = run_install("--client", "cursor,grok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._cursor_rule().read_bytes(), foreign, "外来 .mdc 必须字节不变")
+        self.assertIn(f"拒绝覆盖外来规则文件 {self._cursor_rule()}", proc.stdout)
+        self._assert_global_rule("grok")
+        proc = run_install("--client", "cursor", "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._cursor_rule().read_bytes(), foreign)
+        self._assert_global_rule("grok")
+
+    def test_compat_rules_false_keeps_both(self):
+        self._grok_config("[compat.cursor]\nrules = false\n")
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_both_rules()
+
+    def test_compat_toggled_off_after_dedup_rerun_grok_materializes(self):
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_single_active_rule()
+        self._grok_config("[compat]\ncursor.rules = false\n")
+        self.assertEqual(run_install("--client", "grok").returncode, 0)
+        self._assert_both_rules()
+        # 重新开启（显式 true）后再装 cursor：再次去重
+        self._grok_config("compat.cursor.rules = true\n")
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self._assert_single_active_rule()
+
+    def test_malformed_toml_keeps_both(self):
+        self._grok_config("[compat.cursor\nrules = = true\n")
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_both_rules()
+
+    def test_non_utf8_config_keeps_both(self):
+        path = self.home_dir / ".grok" / "config.toml"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"[compat.cursor]\nrules = true # \xff\n")
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_both_rules()
+
+    def test_inline_table_keeps_both(self):
+        self._grok_config("[compat]\ncursor = { rules = true }\n")
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_both_rules()
+
+    def test_env_false_keeps_both(self):
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = "false"
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_both_rules()
+
+    def test_env_unrecognized_value_keeps_both(self):
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = "maybe"
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_both_rules()
+
+    def test_env_true_overrides_config_false(self):
+        self._grok_config("[compat.cursor]\nrules = false\n")
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = "TRUE"
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self._assert_single_active_rule()
+
+
+class TestDedupPreservesUserNotes(InstallLayoutTestCase):
+    """QS3：去重清理保留 grok 规则中的用户备注；cursor 卸载后在备注旁重挂守则块。"""
+
+    def test_dedup_cleanup_then_cursor_uninstall_rematerializes_with_notes(self):
+        self.assertEqual(run_install("--client", "grok").returncode, 0)
+        rule = self._grok_rule()
+        rule.write_text(rule.read_text(encoding="utf-8") + "\nmy grok side note\n",
+                        encoding="utf-8")
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self.assertTrue(rule.is_file(), "含用户备注的 grok 规则不得被删除")
+        text = rule.read_text(encoding="utf-8")
+        self.assertNotIn(SENTINEL_BEGIN, text)
+        self.assertNotIn(SENTINEL_END, text)
+        self.assertIn("my grok side note", text)
+
+        proc = run_install("--client", "cursor", "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = rule.read_text(encoding="utf-8")
+        self.assertEqual(text.count(SENTINEL_BEGIN), 1)
+        self.assertIn(self._engine("grok"), text)
+        self.assertIn("my grok side note", text)
+
+    def test_symlinked_mdc_stays_symlink_across_install_and_upgrade(self):
+        dotfiles = self.tmp_root / "dotfiles"
+        dotfiles.mkdir()
+        target = dotfiles / "topicdock.mdc"
+        link = self._cursor_rule()
+        link.parent.mkdir(parents=True)
+        os.symlink(target, link)
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), str(target))
+        self.assertIn(self._engine("cursor"), target.read_text(encoding="utf-8"))
+        target.write_text(target.read_text(encoding="utf-8") + "\nmy dotfile note\n",
+                          encoding="utf-8")
+        proc = run_install("--client", "cursor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(link.is_symlink(), "升级不得把符号链接替换为普通文件")
+        text = target.read_text(encoding="utf-8")
+        self.assertEqual(text.count(SENTINEL_BEGIN), 1)
+        self.assertIn("my dotfile note", text)
+        self.assertEqual(sorted(p.name for p in dotfiles.iterdir()), ["topicdock.mdc"])
+
+
+class TestLegacyCursorAgentsMdMigration(InstallLayoutTestCase):
+    """C4：遗留 cursor 拥有的 <cwd>/AGENTS.md 块——无同伴则剥离、有同伴则改指向，他人块不动。"""
+
+    USER_TEXT = "# 项目说明\n\n用户自有内容。\n"
+
+    def _seed_legacy(self) -> Path:
+        path = self._agents_md()
+        path.write_text(self.USER_TEXT + "\n" + _legacy_block(self._engine("cursor")),
+                        encoding="utf-8")
+        return path
+
+    def test_cursor_only_legacy_block_stripped_on_install(self):
+        path = self._seed_legacy()
+        proc = run_install("--client", "cursor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn(SENTINEL_BEGIN, text)
+        self.assertNotIn(self._engine("cursor"), text)
+        self.assertIn("用户自有内容。", text)
+        self.assertIn(str(path), proc.stdout)
+        self._assert_global_rule("cursor")
+
+    def test_cursor_only_legacy_block_stripped_on_uninstall(self):
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        path = self._seed_legacy()
+        proc = run_install("--client", "cursor", "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn(SENTINEL_BEGIN, text)
+        self.assertIn("用户自有内容。", text)
+
+    def test_legacy_block_rewritten_to_installed_opencode(self):
+        self.assertEqual(run_install("--client", "opencode").returncode, 0)
+        path = self._seed_legacy()
+        proc = run_install("--client", "cursor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(text.count(SENTINEL_BEGIN), 1)
+        self.assertIn(self._engine("opencode"), text)
+        self.assertNotIn(self._engine("cursor"), text)
+        self.assertIn("用户自有内容。", text)
+        self.assertIn("opencode", proc.stdout)
+
+    def test_legacy_block_rewritten_to_installed_codex(self):
+        self.assertEqual(run_install("--client", "codex").returncode, 0)
+        path = self._seed_legacy()
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(self._engine("codex"), text)
+        self.assertNotIn(self._engine("cursor"), text)
+
+    def test_opencode_owned_block_untouched_by_cursor(self):
+        self._agents_md().write_text(self.USER_TEXT, encoding="utf-8")
+        self.assertEqual(run_install("--client", "opencode").returncode, 0)
+        before = self._agents_md().read_bytes()
+        self.assertIn(self._engine("opencode").encode(), before)
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self.assertEqual(self._agents_md().read_bytes(), before)
+        self.assertEqual(run_install("--client", "cursor", "--uninstall").returncode, 0)
+        self.assertEqual(self._agents_md().read_bytes(), before)
+
+    def test_unrelated_and_unreadable_agents_md_untouched(self):
+        path = self._agents_md()
+        foreign_engine = self.tmp_root / "elsewhere" / "topicdock.py"
+        cases = (
+            (self.USER_TEXT + _legacy_block(foreign_engine)).encode("utf-8"),
+            # 缺 SENTINEL_END 的残缺块：不构成可判定归属的切片
+            (self.USER_TEXT + _legacy_block(self._engine("cursor"))).replace(
+                SENTINEL_END, "").encode("utf-8"),
+            b"\xff\xfe" + _legacy_block(self._engine("cursor")).encode("utf-8"),
+        )
+        for raw in cases:
+            path.write_bytes(raw)
+            self.assertEqual(run_install("--client", "cursor").returncode, 0)
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_dest_install_skips_legacy_migration(self):
+        path = self._seed_legacy()
+        before = path.read_bytes()
+        dest = self.tmp_root / "legacy dest"
+        self.assertEqual(run_install("--client", "cursor", "--dest", str(dest)).returncode, 0)
+        self.assertEqual(run_install("--client", "cursor", "--dest", str(dest),
+                                     "--uninstall").returncode, 0)
+        self.assertEqual(path.read_bytes(), before, "--dest 模式不得迁移真实 cwd 的 AGENTS.md")
+
+
+class TestAgentsMdGroupRegression(InstallLayoutTestCase):
+    """QS4：agents_md 组收窄为 opencode/codex 后的存量行为。"""
+
+    def test_opencode_uninstall_hands_block_to_codex_not_cursor(self):
+        for client in ("opencode", "cursor", "codex"):
+            self.assertEqual(run_install("--client", client).returncode, 0)
+        proc = run_install("--client", "opencode", "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = self._agents_md().read_text(encoding="utf-8")
+        self.assertEqual(text.count(SENTINEL_BEGIN), 1)
+        self.assertIn(self._engine("codex"), text)
+        self.assertNotIn(self._engine("opencode"), text)
+        self.assertNotIn(self._engine("cursor"), text)
+        self._assert_global_rule("cursor")
+
+    def test_opencode_only_lifecycle_unchanged(self):
+        self._agents_md().write_text("# 项目说明\n", encoding="utf-8")
+        self.assertEqual(run_install("--client", "opencode").returncode, 0)
+        text = self._agents_md().read_text(encoding="utf-8")
+        self.assertEqual(text.count(SENTINEL_BEGIN), 1)
+        self.assertIn(self._engine("opencode"), text)
+        self.assertTrue(self._command_path("opencode").is_file())
+        plugin = self.home_dir / ".config" / "opencode" / "plugins" / "topicdock"
+        self.assertTrue((plugin / "plugin-config.json").is_file())
+        self.assertFalse(self._cursor_rule().exists())
+        self.assertFalse((self.home_dir / ".grok").exists())
+        self.assertEqual(run_install("--client", "opencode", "--uninstall").returncode, 0)
+        text = self._agents_md().read_text(encoding="utf-8")
+        self.assertNotIn(SENTINEL_BEGIN, text)
+        self.assertIn("# 项目说明", text)
+        self.assertFalse(self._command_path("opencode").exists())
+        self.assertFalse((plugin / "plugin-config.json").exists())
+
+
+class TestDestGlobalRules(InstallLayoutTestCase):
+    """QS5：`--dest` 下 cursor/grok 规则与 compat 配置全部隔离到 <dest>。"""
+
+    def _dest(self) -> Path:
+        return self.tmp_root / "dest global rules"
+
+    def _assert_real_locations_untouched(self) -> None:
+        self.assertFalse((self.home_dir / ".cursor").exists())
+        self.assertFalse((self.home_dir / ".grok").exists())
+        self.assertFalse(self._agents_md().exists())
+
+    def test_all_dest_deduplicates_and_isolates(self):
+        dest = self._dest()
+        proc = run_install("--client", "all", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cursor_rule = dest / "cursor" / "rules" / "topicdock.mdc"
+        text = cursor_rule.read_text(encoding="utf-8")
+        self.assertIn(SENTINEL_BEGIN, text)
+        self.assertIn("alwaysApply: true", text)
+        self.assertIn(str(dest / "topicdock" / "scripts" / "topicdock.py"), text)
+        self.assertFalse((dest / "grok" / "rules" / "topicdock.md").exists())
+        self.assertTrue((dest / "grok" / ".topicdock-installed").is_file())
+        self._assert_real_locations_untouched()
+        proc = run_install("--verify", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self._assert_real_locations_untouched()
+
+        proc = run_install("--client", "all", "--dest", str(dest), "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for client_dir in ("cursor", "grok"):
+            rules = dest / client_dir / "rules"
+            leftovers = sorted(p.name for p in rules.iterdir()) if rules.is_dir() else []
+            self.assertEqual(leftovers, [], f"{client_dir} 规则未对称清理")
+        self.assertFalse((dest / "topicdock").exists())
+        self._assert_real_locations_untouched()
+
+    def test_dest_ignores_host_env(self):
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = "false"
+        dest = self._dest()
+        self.assertEqual(run_install("--client", "all", "--dest", str(dest)).returncode, 0)
+        self.assertTrue((dest / "cursor" / "rules" / "topicdock.mdc").is_file())
+        self.assertFalse((dest / "grok" / "rules" / "topicdock.md").exists(),
+                         "--dest 下必须忽略宿主 GROK_CURSOR_RULES_ENABLED")
+        self._assert_real_locations_untouched()
+
+    def test_dest_config_toml_is_honored(self):
+        dest = self._dest()
+        (dest / "grok").mkdir(parents=True)
+        (dest / "grok" / "config.toml").write_text(
+            "[compat.cursor]\nrules = false\n", encoding="utf-8"
+        )
+        # 真实（隔离）HOME 的 config 不得影响 --dest
+        real_cfg = self.home_dir / ".grok" / "config.toml"
+        self.assertEqual(run_install("--client", "cursor,grok", "--dest", str(dest)).returncode, 0)
+        grok_rule = dest / "grok" / "rules" / "topicdock.md"
+        self.assertIn(SENTINEL_BEGIN, grok_rule.read_text(encoding="utf-8"))
+        self.assertTrue((dest / "cursor" / "rules" / "topicdock.mdc").is_file())
+        self.assertFalse(real_cfg.exists())
+        self._assert_real_locations_untouched()
+
+    def test_dest_selective_cursor_uninstall_materializes_grok(self):
+        dest = self._dest()
+        self.assertEqual(run_install("--client", "cursor,grok", "--dest", str(dest)).returncode, 0)
+        grok_rule = dest / "grok" / "rules" / "topicdock.md"
+        self.assertFalse(grok_rule.exists())
+        proc = run_install("--client", "cursor", "--dest", str(dest), "--uninstall")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((dest / "cursor" / "rules" / "topicdock.mdc").exists())
+        text = grok_rule.read_text(encoding="utf-8")
+        self.assertIn(str(dest / "topicdock" / "scripts" / "topicdock.py"), text)
+        self.assertTrue((dest / "topicdock").is_dir(), "grok 仍装时共享技能树须保留")
+        self.assertEqual(run_install("--client", "grok", "--dest", str(dest), "--uninstall").returncode, 0)
+        self.assertFalse(grok_rule.exists())
+        self._assert_real_locations_untouched()
+
+
+# QS2 compat 解析矩阵：(config.toml 文本, Grok CLI 兼容加载被确信启用?)
+# Grok CLI 2.0.15 默认 ~/.grok/config.toml（逐字；含跨行数组）
+_GROK_DEFAULT_CONFIG = (
+    '[cli]\n'
+    'channel = "unified"\n'
+    'installer = "internal"\n'
+    '\n'
+    '[cli.channels.unified]\n'
+    'binary = "agent-host"\n'
+    'sources = [\n'
+    '    { url = "https://x.ai/cli/unified", auth = "anonymous" },\n'
+    '    { url = "https://storage.googleapis.com/grok-build-public-artifacts/cli/unified", auth = "anonymous" },\n'
+    ']\n'
+)
+_GROK_DEFAULT_CONFIG_COMMENTED = _GROK_DEFAULT_CONFIG.replace(
+    "sources = [\n",
+    "sources = [  # 源列表\n    # 自带注释行\n",
+).replace('auth = "anonymous" },\n    {', 'auth = "anonymous" }, # 行尾注释\n    {')
+
+_COMPAT_MATRIX = (
+    ("", True),
+    ("# only a comment\n\n", True),
+    ("[other]\nkey = 'v'\n", True),
+    ("[compat.cursor]\nrules = true\n", True),
+    ("[compat.cursor]\nrules = false\n", False),
+    ("[compat]\ncursor.rules = false\n", False),
+    ("[compat]\ncursor.rules = true\n", True),
+    ("compat.cursor.rules = false # trailing\n", False),
+    ("compat.cursor.rules = true\n", True),
+    ("[ compat . cursor ]  # spaced header\n  rules = false\n", False),
+    ('"compat".\'cursor\'.rules = false\n', False),
+    ("[compat.cursor]\r\nrules = false\r\n", False),
+    ("[compat.cursor]\nother = 1\n", True),
+    ("[compat]\nunrelated = 'x'\n", True),
+    ("[[mcp_servers]]\nname = 'a'\nargs = ['x', \"y\"]\n[compat.cursor]\nrules = false\n", False),
+    ("[[mcp_servers]]\nname = 'a'\n[[mcp_servers]]\nname = 'b'\n", True),
+    ("[ui]\ntheme = { name = 'dark' }\nwhen = 2024-01-02T03:04:05Z\nn = 1_000\n", True),
+    # 基本字符串转义须解码：与字面字符串不同的键共存合法，解码后相同的键即重复
+    ("\"a\\tb\" = 1\n'a\\tb' = 2\n", True),
+    ("\"compat\".\"cursor\".\"rul\\u0065s\" = false\n", False),
+    ("[\"comp\\u0061t\".cursor]\nrules = true\n", True),
+    ("\"a\\\"b\" = 1\n'a\"b' = 2\n", False),
+    ("[\"a\\\\b\"]\nx = 1\n['a\\b']\ny = 2\n", False),
+    ("t = { \"a\\\\b\" = 1, 'a\\b' = 2 }\n", False),
+    ("[compat.cursor]\nrules = true\n\"rul\\u0065s\" = true\n", False),
+    ("[compat.cursor]\nrules = true\n[\"compat\".\"cur\\u0073or\"]\n", False),
+    # 内联表 / 多行值 / 非布尔 / 结构冲突 / 非法 TOML → fail-safe False
+    ("[compat]\ncursor = { rules = true }\n", False),
+    ("compat = { cursor = { rules = true } }\n", False),
+    ("compat.cursor = { rules = true }\n", False),
+    ("[compat.cursor]\nrules = \"true\"\n", False),
+    ("[compat.cursor]\nrules = 1\n", False),
+    ("[compat.cursor.rules]\nx = 1\n", False),
+    ("[[compat]]\n", False),
+    ("[[compat.cursor]]\nrules = true\n", False),
+    ("[compat]\ncursor = 1\n", False),
+    ("compat = true\n", False),
+    ("[compat.cursor]\nrules = true\nrules = true\n", False),
+    ("[compat.cursor]\nrules = true\n[compat.cursor]\n", False),
+    ("compat.cursor.rules = true\n[compat]\n", False),
+    ("[other]\nlist = [\n  1,\n]\n", True),
+    # 跨行数组（Grok CLI 2.0.15 默认配置）放行；仍 fail-safe 的畸形/内联表组合
+    (_GROK_DEFAULT_CONFIG, True),
+    (_GROK_DEFAULT_CONFIG_COMMENTED, True),
+    (_GROK_DEFAULT_CONFIG + "\n[compat.cursor]\nrules = false\n", False),
+    (_GROK_DEFAULT_CONFIG + "\n[compat.cursor]\nrules = true\n", True),
+    (_GROK_DEFAULT_CONFIG_COMMENTED + "\n[compat.cursor]\nrules = false\n", False),
+    ("[other]\nlist = [\n  1,\n", False),
+    ("[other]\nlist = [\n  'a,\n]\n", False),
+    ("[other]\nlist = [\n  1,\n]]\n", False),
+    ("[other]\nlist = [\n  1\n  2\n]\n", False),
+    ("[other]\nlist = [\n,\n]\n", False),
+    ("[other]\nlist = [\n  1,\r  2,\n]\n", False),
+    ('[other]\nlist = [\n  """x""",\n]\n', False),
+    ("[compat]\ncursor = [\n {rules = true},\n]\n", False),
+    ("[x]\ns = [\n  {u = 1},\n]\n[compat]\ncursor = { rules = true }\n", False),
+    ("s = [\n 1,\n]\ncompat = { cursor = { rules = true } }\n", False),
+    ('s = [\n 1,\n]\n"compat" = { cursor = { rules = true } }\n', False),
+    ("[other]\ndoc = '''\nmulti\n'''\n", False),
+    ('[other]\ndoc = """x"""\n', False),
+    ("[compat.cursor\nrules = = true\n", False),
+    ("[other]\nfoo = bare\n", False),
+    ("[other]\nbad = \"\\q\"\n", False),
+    ("[other]\nday = 2023-02-30\n", False),
+    ("\ufeffcompat.cursor.rules = true\n", False),
+    ("a = 1 # \x01\n", False),
+    ("[compat.cursor]rules = true\n", False),
+)
+
+
+class TestGlobalRuleSharingPolicy(TopicDockTestCase):
+    """C3：compat 判定（环境变量 > config.toml > 默认）与子集/tomllib 解析一致性。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import types
+        from unittest import mock
+
+        from adapters import ADAPTER_REGISTRY
+        from adapters.base import GlobalRuleSharingPolicy
+
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("GROK_CURSOR_RULES_ENABLED", None)
+        self.policy = GlobalRuleSharingPolicy
+        self.ctx = types.SimpleNamespace(dest=None, notes=[], registry=ADAPTER_REGISTRY)
+        self.config = self.home_dir / ".grok" / "config.toml"
+
+    def _write_config(self, text: str) -> None:
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(text, encoding="utf-8")
+
+    def test_matrix_via_default_parser(self):
+        for text, expected in _COMPAT_MATRIX:
+            self.assertEqual(self.policy.compat_rules_from_text(text), expected, repr(text))
+
+    def test_matrix_via_forced_subset_parser(self):
+        for text, expected in _COMPAT_MATRIX:
+            self.assertEqual(
+                self.policy.compat_rules_from_text(text, parse=self.policy.parse_with_subset),
+                expected, repr(text),
+            )
+
+    def test_subset_parser_direct_without_prescan(self):
+        for text, expected in (
+            ("[compat.cursor]\nrules = false\n", False),
+            ("[compat]\ncursor.rules = false\n", False),
+            ("compat.cursor.rules = true\n", True),
+            ("[compat]\ncursor = { rules = true }\n", False),
+            ("[other]\nlist = [\n  1,\n]\n", True),
+            ("[other]\ndoc = '''x'''\n", False),
+            ("[compat.cursor]\nrules = maybe\n", False),
+            ("[x]\n[[y]]\n# c\n\n[compat.cursor]\nrules = true\n", True),
+            (_GROK_DEFAULT_CONFIG, True),
+            (_GROK_DEFAULT_CONFIG_COMMENTED, True),
+            (_GROK_DEFAULT_CONFIG + "\n[compat.cursor]\nrules = false\n", False),
+            (_GROK_DEFAULT_CONFIG + "\n[compat.cursor]\nrules = true\n", True),
+            ("[other]\nlist = [\n  1\n  2\n]\n", False),
+            ("[other]\nlist = [\n,\n]\n", False),
+            ("[other]\nlist = [,]\n", False),
+            ("[other]\nlist = [1,,2]\n", False),
+            ("[other]\nlist = [\n  1,\r  2,\n]\n", False),
+            ("[other]\nlist = [\n  1,\n", False),
+            ("[other]\nt = { a = [\n 1,\n], b = 2 }\n", True),
+            ("[other]\nt = {\n a = 1 }\n", False),
+        ):
+            self.assertEqual(self.policy.parse_with_subset(text), expected, repr(text))
+
+    @unittest.skipIf(sys.version_info < (3, 11), "tomllib 需要 Python ≥ 3.11")
+    def test_tomllib_and_subset_parity(self):
+        import random
+        import tomllib
+
+        from adapters.base import TomlSubsetError, _TomlSubsetParser
+
+        rng = random.Random(20261211)
+        atoms = ("[compat]", "[compat.cursor]", "[[x]]", "[x]", "rules = true",
+                 "rules = false", "cursor.rules = false", "compat.cursor.rules = true",
+                 "a = 1", "a.b = 'x'", "# c", "", "b = [1, 2]", "c = {d = 1}",
+                 "rules = 1", "e = 2023-01-01", "cursor = {rules = true}",
+                 "s = [\n  {u = 'x'},\n  # c\n  {u = 'y'},\n]", "t = [\n1,\n]",
+                 "t = [ # c\n1, # d\n2\n]", "t = [\n1\n2\n]", "t = [\n,\n]",
+                 "t = {a = [\n1,\n], b = 2}", "t = [\n1,", "t = [1,\n  ]")
+        inputs = [text for text, _expected in _COMPAT_MATRIX]
+        for _ in range(1500):
+            lines = [rng.choice(atoms) for _ in range(rng.randint(1, 6))]
+            inputs.append("\n".join(lines) + rng.choice(("", "\n")))
+        for text in inputs:
+            subset = self.policy.compat_rules_from_text(text, parse=self.policy.parse_with_subset)
+            native = self.policy.compat_rules_from_text(text, parse=self.policy.parse_with_tomllib)
+            self.assertEqual(subset, native, repr(text))
+            try:
+                _TomlSubsetParser(text).parse()
+            except TomlSubsetError:
+                continue
+            tomllib.loads(text)  # 子集解析器接受的输入 tomllib 必须同样接受
+
+    def test_missing_config_defaults_to_enabled(self):
+        self.assertTrue(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+
+    def test_config_file_drives_decision(self):
+        self._write_config("[compat.cursor]\nrules = false\n")
+        self.assertFalse(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+        self._write_config("[compat.cursor]\nrules = true\n")
+        self.assertTrue(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+
+    def test_unreadable_or_non_utf8_config_fails_safe(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_bytes(b"compat.cursor.rules = true # \xff\n")
+        self.assertFalse(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+        self.config.unlink()
+        self.config.mkdir()
+        self.assertFalse(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+
+    def test_env_decision_is_final(self):
+        self._write_config("[compat.cursor]\nrules = false\n")
+        for raw, expected in (("true", True), ("1", True), (" YES ", True),
+                              ("false", False), ("0", False), ("no", False),
+                              ("maybe", False), (" ", False)):
+            os.environ["GROK_CURSOR_RULES_ENABLED"] = raw
+            self.assertEqual(
+                self.policy.grok_compat_cursor_rules_enabled(self.ctx), expected, repr(raw)
+            )
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = ""
+        self.assertFalse(self.policy.grok_compat_cursor_rules_enabled(self.ctx),
+                         "空环境变量视为未设置，回落到 config.toml")
+        self.config.unlink()
+        self.assertTrue(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+
+    def test_dest_ignores_env_and_reads_dest_config(self):
+        self.ctx.dest = self.tmp_root / "policy-dest"
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = "false"
+        self._write_config("[compat.cursor]\nrules = false\n")
+        self.assertTrue(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+        dest_cfg = self.ctx.dest / "grok" / "config.toml"
+        dest_cfg.parent.mkdir(parents=True)
+        dest_cfg.write_text("[compat.cursor]\nrules = false\n", encoding="utf-8")
+        self.assertFalse(self.policy.grok_compat_cursor_rules_enabled(self.ctx))
+
+    def test_should_suppress_requires_sentinel_in_cursor_rule(self):
+        cursor_rule = self.home_dir / ".cursor" / "rules" / "topicdock.mdc"
+        self.assertFalse(self.policy.should_suppress_grok_rule(self.ctx))
+        cursor_rule.parent.mkdir(parents=True)
+        cursor_rule.write_text("foreign rule\n", encoding="utf-8")
+        self.assertFalse(self.policy.should_suppress_grok_rule(self.ctx))
+        cursor_rule.write_bytes(b"\xff" + SENTINEL_BEGIN.encode())
+        self.assertFalse(self.policy.should_suppress_grok_rule(self.ctx))
+        cursor_rule.write_text(f"{SENTINEL_BEGIN}\nx\n{SENTINEL_END}\n", encoding="utf-8")
+        self.assertTrue(self.policy.should_suppress_grok_rule(self.ctx))
+        os.environ["GROK_CURSOR_RULES_ENABLED"] = "no"
+        self.assertFalse(self.policy.should_suppress_grok_rule(self.ctx))
+
+
+class TestGrokDefaultConfigDedup(InstallLayoutTestCase):
+    """Grok CLI 2.0.15 默认配置（含跨行数组）不得使 cursor↔grok 去重 fail-safe 失效。"""
+
+    def _write_grok_config(self, text: str) -> None:
+        config = self.home_dir / ".grok" / "config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(text, encoding="utf-8")
+
+    def test_default_config_keeps_dedup(self):
+        self._write_grok_config(_GROK_DEFAULT_CONFIG)
+        proc = run_install("--client", "cursor,grok")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(self._cursor_rule().exists())
+        self.assertFalse(self._grok_rule().exists())
+
+    def test_default_config_with_cursor_rules_disabled_materializes_grok_rule(self):
+        self._write_grok_config(_GROK_DEFAULT_CONFIG + "\n[compat.cursor]\nrules = false\n")
+        proc = run_install("--client", "cursor,grok")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(self._cursor_rule().exists())
+        self.assertTrue(self._grok_rule().exists())
+
+
+class TestVerifyGlobalRules(InstallLayoutTestCase):
+    """M4：`--verify` 在 doctor 之外检查 cursor/grok 全局规则文件（F4）。"""
+
+    def _foreign(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# my own rule\n", encoding="utf-8")
+
+    def _verify(self, *extra: str) -> subprocess.CompletedProcess:
+        return run_install("--verify", *extra)
+
+    def test_cursor_install_verifies_ok(self):
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        proc = self._verify()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_cursor_foreign_rule_fails_verify(self):
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self._foreign(self._cursor_rule())
+        proc = self._verify()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("cursor:", proc.stderr)
+        self.assertIn(str(self._cursor_rule()), proc.stderr)
+
+    def test_cursor_missing_rule_fails_verify(self):
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self._cursor_rule().unlink()
+        proc = self._verify()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("cursor:", proc.stderr)
+
+    def test_deduplicated_grok_passes(self):
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        self.assertFalse(self._grok_rule().exists())
+        proc = self._verify()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_grok_foreign_rule_fails_verify(self):
+        self._foreign(self._grok_rule())
+        proc = run_install("--client", "grok")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._grok_rule().read_text(encoding="utf-8"), "# my own rule\n")
+        proc = self._verify()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("grok:", proc.stderr)
+
+    def test_grok_config_disabled_after_install_fails_verify(self):
+        self.assertEqual(run_install("--client", "cursor,grok").returncode, 0)
+        config = self.home_dir / ".grok" / "config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("[compat.cursor]\nrules = false\n", encoding="utf-8")
+        proc = self._verify()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("grok:", proc.stderr)
+
+    def test_dest_verify_isolated_and_detects_foreign(self):
+        dest = self.tmp_root / "verify dest"
+        self.assertEqual(run_install("--client", "all", "--dest", str(dest)).returncode, 0)
+        proc = self._verify("--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse((self.home_dir / ".cursor" / "rules").exists())
+        self.assertFalse((self.home_dir / ".grok").exists())
+        self._foreign(dest / "cursor" / "rules" / "topicdock.mdc")
+        proc = self._verify("--dest", str(dest))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("cursor:", proc.stderr)
+        self.assertFalse((self.home_dir / ".cursor" / "rules").exists())
+
+    def test_project_rule_client_unaffected(self):
+        self.assertEqual(run_install("--client", "opencode").returncode, 0)
+        proc = self._verify()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

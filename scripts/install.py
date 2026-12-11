@@ -6,23 +6,28 @@
 编排安装/升级/卸载、维护 `<state_dir>/managed-hooks.json`、执行白名单水位 GC、
 建立 `td` 软链，并在无 `--dest` 时初始化全局库。
 
-客户端契约（路径定义见 `adapters/`）：
-
+客户端契约（路径定义见 `adapters/`；共 7 个客户端）：
 - claude   → ~/.claude/skills/topicdock   + ~/.claude/commands/topicdock.md + <cwd>/CLAUDE.md
 - opencode → ~/.config/opencode/skills/topicdock + 命令模板 + <cwd>/AGENTS.md（agents_md 组）
-- cursor   → ~/.cursor/skills/topicdock   + <cwd>/AGENTS.md（agents_md 组；遗留命令清理）
-- codex    → <cwd>/.agents/skills/topicdock + <cwd>/AGENTS.md（agents_md 组）
+- cursor   → ~/.cursor/skills/topicdock   + 用户全局 ~/.cursor/rules/topicdock.mdc（`alwaysApply: true`；
+             遗留 cursor 自有 <cwd>/AGENTS.md 块自动迁移；遗留命令清理）
+- codex    → <cwd>/.agents/skills/topicdock + <cwd>/AGENTS.md（agents_md 组，现仅 opencode + codex）
 - trae     → ~/.trae/skills/topicdock     + 命令模板 + <cwd>/.trae/rules/topicdock.md（trae_rules 组）
              + ~/.trae/hooks.json（SessionStart + UserPromptSubmit）
 - trae-cn  → 同 trae，根为 ~/.trae-cn
+- grok     → ~/.grok/skills/topicdock     + ~/.grok/rules/topicdock.md（cursor 规则存在且 Grok CLI
+             `[compat.cursor] rules` 确认启用时跳过/去重）
 
 - `--dest <dir>` 完整重定向：技能 `<dir>/topicdock`、命令 `<dir>/<client>/commands/`、
   钩子 `<dir>/<client>/hooks.json`（指向 `<dir>/topicdock/scripts/topicdock_hook.py`）、
   清单 `<dir>/managed-hooks.json`；真实 HOME 不被触碰、跳过全局库初始化。
+  全局规则落 `<dir>/<client>/rules/`（`cursor/rules/topicdock.mdc`、`grok/rules/topicdock.md`，
+  grok 配置读取 `<dir>/grok/config.toml`），共享项目规则落 `<dir>/rules/`。
 - 技能目录同时复制 `topicdock.py` 与独立钩子 `topicdock_hook.py`（引擎保留 0o755）。
 - 钩子接线同意：显式 `--client` 安装默认接线，`--no-hooks` 关闭；`--upgrade-only`
   保留既有钩子状态（绝不静默新增，并提示 `--with-hooks`）。
 - 清单维护与 GC 均 fail-open：OSError 降级为一行提示，退出码不变。
+- `--verify` 除 doctor --json 外还检查已装客户端的全局规则文件（cursor/grok）。
 - 退出码 0 成功 / 1 目标不可写 / 2 参数错误。
 """
 
@@ -602,14 +607,17 @@ def _verify(args, notes: list[str]) -> int:
         )
         if not engine.is_file():
             failed.append(f"{client}: 未找到已装引擎副本 {engine}")
-            continue
-        try:
-            proc = _doctor_engine(engine, ctx.dest)
-        except (OSError, subprocess.SubprocessError) as exc:
-            failed.append(f"{client}: 自检启动失败（{exc}）")
-            continue
-        if proc.returncode != 0:
-            failed.append(f"{client}: doctor --json 非 0（exit {proc.returncode}）")
+        else:
+            try:
+                proc = _doctor_engine(engine, ctx.dest)
+            except (OSError, subprocess.SubprocessError) as exc:
+                failed.append(f"{client}: 自检启动失败（{exc}）")
+            else:
+                if proc.returncode != 0:
+                    failed.append(f"{client}: doctor --json 非 0（exit {proc.returncode}）")
+        # 全局规则文件自检与引擎自检互相独立：两者都报告。
+        for detail in ADAPTER_REGISTRY[client].verify_rules(ctx):
+            failed.append(f"{client}: {detail}")
     if failed:
         for line in failed:
             sys.stderr.write(f"install: {line}\n")
