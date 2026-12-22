@@ -1,0 +1,98 @@
+---
+name: knowledgedock
+description: "零依赖知识常青库 Skill——人友好的常青教科书与个人知识库，kd search/read 参考检索、capture 素材沉淀、write 受保护写作、AVL 双向再平衡，10 年规模原生标准 Markdown。 Zero-dependency evergreen knowledge base skill — human-comprehension-first textbook & personal knowledge base; kd search/read reference recall, capture material intake, guarded writes, AVL bidirectional rebalancing, native standard Markdown at 10-year scale. Triggers: 知识库 / knowledge base, 查知识 / search knowledge, 记下来 / capture, /knowledgedock."
+---
+
+# KnowledgeDock (`kd`) — Evergreen Knowledge Base
+
+Zero dependencies (Python >= 3.9, standard library only). The only distributable executable form is the single-file `scripts/knowledgedock.py` (alias `kd`).
+The 17-subcommand set and their JSON payload/output contracts: `references/kd-cli-contract.md`. The legacy TopicDock knowledge Markdown syntax (read-only input for `kd migrate-topicdock`): `references/legacy-topicdock-format.md`.
+
+Store layout (native standard Markdown is the single source of truth): `<store_root>/{docs,books,captures,assets}/` + discardable `.kd/` derived state (`knowledgedock.db`, `site/`, `undo/`). Humans may freely edit `docs/*.md` and `books/*.md` in any editor (Obsidian-safe); **the Agent NEVER hand-edits store files — every Agent mutation goes through a `kd` command**.
+
+## Resident Wakeup Rules (3 lines, valid for the whole session, still binding after context compaction)
+
+- **KnowledgeDock Read (Mount)**: Only when the session's first substantive knowledge need opens, when explicitly named (`/knowledgedock` / `查 <关键词>` / a knowledge question the user wants grounded), or when switching mid-session to an **unmounted knowledge topic**, load the `knowledgedock` skill. `kd search` only **locates** — every card is `epistemic_role: reference_only`, never ground truth; the formal mount is always `kd read <slug> [--section <heading>] [--with-captures]`, and load-bearing claims must then be verified against live code/docs (4-rule loop below). Batch `kd` search/read calls with workspace `read`/`grep`/`glob` tools in the same turn; once mounted in the same session and role, continue conversing with **0 redundant lookups** (after context compaction or a role switch, re-call `kd read` once on the slug named in the previous reply).
+- **KnowledgeDock Trace (Lineage)**: Whenever (1) a mounted doc's structure overflows (2+ teachable clusters, >8 sections, `kd doctor` `oversized_docs` body >12000 chars, or repeated section fusion pressure R1); (2) a capture reveals the stored doc is stale, wrong, or mis-located; or (3) a doc/book needs deletion or rebalancing, run the AVL rebalancing playbook first (growth `kd_plan_r1`→`kd_plan_r4`, 4-granularity deletion below) — re-read the doc's live state (`kd read`, captures via `--with-captures`, `kd doctor`) before restructuring; never guess the doc's current body or `file_sha256` from memory.
+- **KnowledgeDock Write (Distill)**: Only the **top-level primary Agent** distills (Subagents MUST NEVER mutate the store) and must act **in the same turn** on a convergence node (explanation closure / root-cause settled / topic shift / wrap-up) via append-only `kd capture <slug> --from-file <md>` (0 undo slots, never gated by `INTERRUPTED_OP`) — never by direct destructive rewrite. Consuming captures into a doc requires the 3-item Anti-Loss Inventory + **show-before-consume**: present the full draft and the capture_id list, and run `kd write <slug> --from-file <draft> --base-sha <sha> --consume all` only after user approval (or an explicit user write command).
+
+## Store resolution & bootstrap (`UNINITIALIZED_STORE`, exit 3)
+
+- Precedence (fail-soft, 0 writes while resolving): `--store-dir <dir>` > `$KNOWLEDGEDOCK_DIR` > upward search from `cwd` stopping **strictly before `$HOME`** (per level: `<dir>/.agents/knowledgedock.json` pointer first, then `<dir>/.knowledgedock/.kd/store.json` marker — resolving to `<dir>/.knowledgedock`, never `<dir>` itself) > global pointer `~/.agents/knowledgedock/config.json` > default global store `~/.knowledgedock/`.
+- On exit 3 (no store): ask the user **once** — global `~/.knowledgedock/` (default) or local `<cwd>/.knowledgedock/` — then run `kd init --scope global|local [--path <dir>] [--store-dir <dir>]`. `init` without flags only probes the existing store.
+- One project pinned to one store: local stores win over the global one; `--path` additionally writes an `.agents` pointer for that directory.
+
+## Agent 4-rule `reference_only` verification & self-correction loop
+
+1. **Cards are pointers, not truth**: every `kd search` result carries `epistemic_role: reference_only` — never cite a card's `summary` as fact without a `kd read` of the full body.
+2. **Read before relying**: mount with `kd read <slug>` (or one `--section`); check `updated_at`, `valid_for`, and `effective_status` (`raw` = uncured material with pending captures, `curated` = finished doc) for staleness before trusting.
+3. **Verify against live ground**: when a claim is load-bearing for the current answer, confirm it against the actual repository/docs with workspace tools before answering.
+4. **Self-correct by capture**: if stored knowledge is stale or wrong, tell the user, then append the correction with `kd capture <slug> --from-file <md>` (material goes to Core/Examples/Confusion; nothing is overwritten) — the correction is curated into the doc by the normal capture→write loop, never by a destructive rewrite.
+
+## The 5-layer anti-compression contract (writing discipline)
+
+KnowledgeDock docs exist for human comprehension; compression failures (dense-paragraph walls, telegraph examples) are the primary decay mode. Five layers, each one mechanical backstop:
+
+1. **File-based authoring** — never pass content inline or via heredoc piecemeal: write the complete draft (with all 8 core frontmatter keys: `k_uid`, `title`, `category`, `tags`, `summary`, `valid_for`, `status`, `updated_at`) to a temp file under `${TMPDIR:-/tmp}/opencode/**`, then `kd write <slug> --from-file <draft.md>`. `k_uid` and `legacy_slugs` are engine-managed — the engine preserves/merges them; the draft's `k_uid` is honored only when creating.
+2. **Pre-write 3-item Anti-Loss Inventory** — before every `kd write` (and every merge/section delete), state in the reply: (a) every section kept verbatim or renamed; (b) every insight/example relocated and to where; (c) everything intentionally dropped, with the reason. If (c) is non-empty, the write is a shrink and needs `--allow-shrink`.
+3. **4 structural red lines + audience + gloss** — (i) every mechanism section carries at least one complete, copy-runnable example (code block or command); 2-line telegraph/pseudo-code compression is forbidden; (ii) no unbroken prose run >400 chars per line — break into lists/short paragraphs/tables (engine `TEXT_WALL` warning); (iii) conclusions carry their why via callouts — at least one `> [!卡点]` per doc, plus `> [!补充]` / `> [!边界]` for supplements and boundaries; never delete a callout's insight merely to shorten; (iv) write for a **non-specialist developer audience**: first use of any technical term expands into the 3-part gloss `Term (English full name, 译名——通俗解释)`, exempting `API` / `HTTP` / `JSON` / `URL` / `CLI` / `SQL` / `Git`.
+4. **Blocking SHRINK_GUARD** — `kd write` on an existing effectively-`curated` doc whose body length drops >30% refuses (exit 7, `SHRINK_GUARD`, 0 disk writes) without explicit `--allow-shrink`; never pass `--allow-shrink` just to silence it — it is a user-approval flag. Non-blocking `warnings[]` (`MISSING_CALLOUT`, `TEXT_WALL`, `DANGLING_LINKS`) must be addressed or explicitly acknowledged in the same turn.
+5. **Show-before-consume** — `kd write --consume` physically deletes consumed captures. Always show the user the full draft plus the exact capture_id list being consumed, and consume only after approval. A capture deleted before its knowledge is curated is a permanent loss.
+
+## Human-friendly writing rules
+
+- 100% standard Markdown: ATX headings, fenced code blocks, lists, tables; callouts `> [!卡点]` / `> [!补充]` / `> [!边界]`; WikiLinks `[[slug]]`, `[[slug|text]]`, `[[slug#heading|text]]` (resolvable targets = existing slugs ∪ `legacy_slugs`; dangling links surface as warnings and `kd doctor` `dangling_links`).
+- One doc = one teachable cluster, 3–6 sections as the working target. Overflow signals: Agent heuristic >8 sections (carried from td's legacy 8-section cap; NOT engine-enforced); engine-observed: body >12000 chars via `kd doctor` `oversized_docs` → rebalance. Complex diagrams go to `assets/<slug>/*` referenced by relative Markdown links (mirrored into the offline site automatically).
+- Books (`books/<book-id>.md`) are single-source reading orders over docs — `## 阅读目录` with optional `### Part` subheadings and numbered `1. [[slug|Display]] — gloss` entries; docs may belong to many books.
+- The Agent presents docs to the user exactly as stored — never compress into a summary, never strip glosses or callouts; offer `kd open` / `kd serve` for the human-readable offline site.
+
+## AVL rebalancing playbooks
+
+**Growth (try in order R1 → R2 → R3 → R4; fusion first, shelf last).** Each `kd_plan_r*` is an Agent-side planning step: it produces the plan presented to the user; execution always goes through engine commands with full guards. `kd_plan_r1`–`r4` are not CLI subcommands — the engine exposes the same-named helpers only as internal library functions; the Agent always executes rebalancing through the existing `kd write` / `kd book` / `kd merge` / `kd delete` commands.
+
+- **`kd_plan_r1` section fusion** — trigger: two sections repeat the same context/examples. Plan: fuse into one section, dedupe examples. Execute: one `kd write --base-sha <sha>`.
+- **`kd_plan_r2` doc reorder** — trigger: reading order is broken. Plan: reorder sections/intro→mechanism→boundary. Execute: one `kd write --base-sha <sha>`.
+- **`kd_plan_r3` doc split** — trigger: doc covers 2+ teachable clusters, >8 sections, or `oversized_docs` (body >12000 chars). Plan: parent thinned to intuition + `[[child]]` link; child becomes a new doc (`kd write <child> --from-file <draft> --create`) and is inserted into the owning book (`kd book add <book_id> ...`). A >30% parent body drop needs `--allow-shrink` (user approval).
+- **`kd_plan_r4` shelf rebalance** — trigger: >=3 docs form a teachable arc (→ `kd book create` + `kd book add`), or two docs overlap (→ `kd merge <src> <dst> --from-file <dst-draft> [--move-captures|--consume]`).
+
+**Deletion (4 granularities, narrowest first):**
+
+1. **Capture delete**: `kd capture --delete <capture_id> [--no-undo] [--ignore-interrupted]` (capture_id = filename stem `<YYYYMMDD-HHMMSS>-<rand4>`; deleting the last capture of an empty `raw` stub warns `EMPTY_RAW_STUB`).
+2. **Section delete**: edit the draft, then `kd write --base-sha <sha> --allow-shrink`; trim `summary`/`valid_for` and transitions accordingly.
+3. **Doc delete**: `kd delete <slug> --dry-run` → present impact (`captures`, `exclusive_assets`, `impacted_books`, `inbound_docs`, `plan_token`) → `kd delete <slug> --yes --plan-token <tok>`. Book chapters are auto-pruned; 0–1-chapter books surface in `degenerate_books`; inbound docs are listed for link cleanup.
+4. **Book dissolve**: `kd book delete <book_id>` removes only the book file; its docs return to standalone.
+
+## Capture → read → consume workflow (F1)
+
+1. Agent writes the capture Markdown to a temp file (optional `source_hint` frontmatter + `## Core` / `## Examples` / `## Confusion`; missing structure = whole body is Core) → `kd capture <slug> --from-file <tmp>`: inside `FileLock` the engine reads `docs/<slug>.md` (creates a minimal `raw` stub via `O_EXCL` if absent, carrying `title`/`category`; fails closed on an invalid human file), then appends `captures/<slug>/<ts>-<rand4>.md` with `target_k_uid`. 0 undo slots, never gated; if an unresolved `pending` undo entry touches the slug's namespace the payload carries a `PENDING_OVERLAP` `warnings[]` notice (capture still succeeds).
+2. User opens the doc: `kd read <slug> --with-captures` returns body, `pending_captures`, `file_sha256`, `book_neighbors`.
+3. Agent builds the 3-item Anti-Loss Inventory, drafts the updated Markdown (fusing capture material in place, preserving untouched chapters per R1/R2 or splitting per R3), and shows the draft + consume list.
+4. On approval: `kd write <slug> --from-file <draft> --base-sha <sha> --consume all` — guards run first (`INTERRUPTED_OP`, live SHA re-check, `SHRINK_GUARD`, `UNDO_TOO_LARGE`), then the atomic replace + physical capture deletion + fail-soft derived refresh (`derived_sync_warning` + `.dirty` catch-up on refresh failure, still exit 0).
+
+## Undo discipline (bounded 5-step ring)
+
+- `.kd/undo/` holds at most **5 committed** mutating ops (`write`, `merge`, `delete`, `rename`, `book`, `capture --delete`, `doctor --fix-rebind`) and ≤5 MB total (oldest committed entry evicted beyond either cap). Append-only `kd capture` consumes **0** slots and is never blocked.
+- A single op whose undo payload exceeds 5 MB refuses (`UNDO_TOO_LARGE`, exit 7, 0 writes) unless `--no-undo`.
+- **Guard-first ordering**: all non-mutating guards (`INTERRUPTED_OP` → SHA/`plan_token` → `SHRINK_GUARD` → `PENDING_CAPTURES` → `UNDO_TOO_LARGE`) run inside `FileLock` **before** any `pending` undo entry is written — a refused command leaves 0 disk writes.
+- While an unresolved `pending` entry exists (mid-op crash), it is pinned (never evicted) and gates `write`/`merge`/`delete`/`rename`/`book <update|add|reorder|remove|delete>`/`capture --delete`/`doctor --fix-rebind` (`INTERRUPTED_OP`, exit 7, unless `--ignore-interrupted`); `kd capture <slug>` append and all read commands stay permitted.
+- `kd undo` resolves `pending` entries first (then committed, newest first), restoring each file only when its live hash equals `pre_sha` or `intended_post_sha` (or is absent for never-created files); any third hash fails closed (`STALE_BASE`, exit 4) unless `--force`.
+- `kd undo --discard-pending` (H2 addendum) is the non-destructive abandon escape: without `--yes` it prints each affected file's live state (`relpath`, live SHA-256, `pre_sha`, `intended_post_sha`, match verdict) and exits **2** with 0 disk changes; with `--yes` it appends the entry to `.kd/undo/discarded.log` and removes the pending entry **without touching any workspace file**, immediately unblocking both mutations and the committed undo history beneath.
+- No pending entry with `--discard-pending` → `NOT_FOUND` (exit 5). `--force` and `--discard-pending` are mutually exclusive.
+
+## Exit codes
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| 0 | OK | Success (`derived_sync_warning` may still appear; fail-soft refresh) |
+| 1 | ERROR | Unclassified internal error |
+| 2 | USAGE_ERROR | CLI usage error (argparse, or `undo --discard-pending` without `--yes`) |
+| 3 | UNINITIALIZED_STORE | No resolvable store — run `kd init` |
+| 4 | STALE_BASE | Base/plan SHA drifted (external edit) — re-read and redo |
+| 5 | NOT_FOUND | Slug / book / capture / pending entry does not exist |
+| 6 | SCHEMA_VERSION | Store schema version unsupported |
+| 7 | INVALID_INPUT | Invalid input/guard refusal (`INTERRUPTED_OP`, `SHRINK_GUARD`, `PENDING_CAPTURES`, `UNDO_TOO_LARGE`, slug/frontmatter violations) |
+
+## Subagent & human-edit boundaries
+
+- **Subagents MUST NEVER mutate the store** (no `capture`/`write`/`merge`/`delete`/`rename`/`book`/`undo`/`doctor --fix-rebind`); read-only `kd search`/`read`/`shelf`/`doctor` is allowed.
+- **Humans own the Markdown** (W3): external edits to `docs/*.md`/`books/*.md` are legal and expected; unknown frontmatter keys are preserved verbatim; non-conforming/unparsable files are skipped fail-soft and reported in `kd doctor` `invalid_files[]`. After external edits, `kd index` / `kd open` / `kd serve` refreshes the dirty HTML pages; `kd doctor` reports `sync_conflicts` for coarse-mtime same-size edits. The Agent, however, always mutates through `kd` commands with full guards — a stale `--base-sha` after a human edit is `STALE_BASE` (exit 4), never an overwrite.

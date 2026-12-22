@@ -31,13 +31,11 @@ from pathlib import Path
 
 _ID_TOPIC_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _ID_HOP_RE = re.compile(r"^H\d+$")
-_ID_KUID_RE = re.compile(r"^[0-9a-f]{32}$")
 _ID_ITEM_RE = re.compile(r"^[CRQA]\d+$")
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # 契约别名（design C1/C3 的命名面）
 _TOPIC_ID_RE = _ID_TOPIC_RE
-_KNOWLEDGE_SLUG_RE = _ID_TOPIC_RE
 _ITEM_ID_RE = _ID_ITEM_RE
 _PENDING_GLOB = ".topicdock-*-pending.json"
 _POINTER_LIMIT = 600
@@ -131,101 +129,6 @@ def _skip(status: str) -> dict:
     return {"v": 1, "status": status, "changed": False, "items": []}
 
 
-def _absorbed_target(conn, k_uid: str):
-    seen = set()
-    current = str(k_uid)
-    for _ in range(16):
-        row = conn.execute(
-            "SELECT target_k_uid FROM knowledge_absorbed WHERE absorbed_uid=?",
-            (current,),
-        ).fetchone()
-        if row is None:
-            return None
-        current = str(row[0])
-        if current in seen:
-            return current
-        seen.add(current)
-        alive = conn.execute(
-            "SELECT 1 FROM knowledge_docs WHERE k_uid=?", (current,)
-        ).fetchone()
-        if alive is not None:
-            return current
-    return current
-
-
-def _slug_of(conn, k_uid: str) -> str:
-    row = conn.execute(
-        "SELECT k_slug FROM knowledge_docs WHERE k_uid=?", (str(k_uid),)
-    ).fetchone()
-    return str(row[0]) if row is not None else ""
-
-
-def _knowledge_redirect(conn, k_uid: str):
-    """返回 (state, merged_into_uid, merged_into_slug) 或 None（存活）。"""
-    row = conn.execute(
-        "SELECT head_rev_oid, k_slug, md_sha256 FROM knowledge_docs WHERE k_uid=?",
-        (str(k_uid),),
-    ).fetchone()
-    if row is not None:
-        return None
-    target = _absorbed_target(conn, k_uid)
-    if target is not None:
-        return ("MERGED", target, _slug_of(conn, target))
-    tomb = conn.execute(
-        "SELECT merged_into_uid FROM knowledge_tombstones WHERE uid=?",
-        (str(k_uid),),
-    ).fetchone()
-    if tomb is not None:
-        merged_into = str(tomb[0] or "")
-        if merged_into:
-            return ("MERGED", merged_into, _slug_of(conn, merged_into))
-        return ("DELETED", "", "")
-    return ("MISSING_OR_MERGED", "", "")
-
-
-def _bound_entries(conn, topic_id: str, entry: dict) -> list:
-    bound = entry.get("known_bound_k")
-    if not isinstance(bound, dict):
-        return []
-    changes: list = []
-    for k_uid, signature in bound.items():
-        k_uid = _safe(k_uid, _ID_KUID_RE)
-        if not k_uid:
-            continue
-        ref = conn.execute(
-            "SELECT 1 FROM topic_knowledge_refs WHERE topic_id=? AND k_uid=?",
-            (topic_id, k_uid),
-        ).fetchone()
-        if ref is None:
-            changes.append({"k_uid": k_uid, "state": "UNBOUND"})
-            continue
-        row = conn.execute(
-            "SELECT head_rev_oid, k_slug FROM knowledge_docs WHERE k_uid=?",
-            (k_uid,),
-        ).fetchone()
-        if row is None:
-            redirect = _knowledge_redirect(conn, k_uid)
-            state = redirect[0] if redirect else "MISSING_OR_MERGED"
-            change = {"k_uid": k_uid, "state": state}
-            if redirect and redirect[1]:
-                change["merged_into"] = redirect[1]
-                change["merged_into_slug"] = redirect[2]
-            changes.append(change)
-            continue
-        rev_oid = str((signature or {}).get("rev_oid") or "") if isinstance(
-            signature, dict
-        ) else ""
-        if rev_oid and str(row["head_rev_oid"]) != rev_oid:
-            changes.append(
-                {
-                    "k_uid": k_uid,
-                    "k_slug": str(row["k_slug"]),
-                    "state": "SUSPECT",
-                }
-            )
-    return changes
-
-
 def _topic_item(conn, topic_id: str, entry: dict):
     row = conn.execute(
         "SELECT head_hop, md_sha256 FROM topics WHERE topic_id=?",
@@ -246,10 +149,9 @@ def _topic_item(conn, topic_id: str, entry: dict):
     advanced = current_head != from_head or not probe_sha_match(
         entry.get("base_sha"), row["md_sha256"]
     )
-    bound = _bound_entries(conn, topic_id, entry)
-    if not advanced and not bound and not unverified:
+    if not advanced and not unverified:
         return None
-    item = {
+    return {
         "kind": "topic",
         "topic_id": topic_id,
         "state": "ADVANCED",
@@ -258,69 +160,6 @@ def _topic_item(conn, topic_id: str, entry: dict):
         "active": active,
         "unverified": unverified,
     }
-    if bound:
-        item["bound"] = bound
-    return item
-
-
-def _knowledge_item(conn, k_uid: str, entry: dict):
-    active = bool(entry.get("active"))
-    unverified = bool(entry.get("unverified"))
-    redirect = _knowledge_redirect(conn, k_uid)
-    if redirect is not None:
-        state, merged_into, merged_slug = redirect
-        item = {
-            "kind": "knowledge",
-            "k_uid": k_uid,
-            "state": state,
-            "active": active,
-            "unverified": unverified,
-        }
-        if merged_into:
-            item["merged_into"] = merged_into
-            item["merged_into_slug"] = merged_slug
-        return item
-    row = conn.execute(
-        "SELECT head_rev_oid, k_slug, md_sha256 FROM knowledge_docs WHERE k_uid=?",
-        (k_uid,),
-    ).fetchone()
-    from_oid = str(entry.get("head_rev_oid") or "")
-    current_oid = str(row["head_rev_oid"])
-    advanced = current_oid != from_oid or not probe_sha_match(
-        entry.get("base_sha"), row["md_sha256"]
-    )
-    known = entry.get("known_extensions")
-    known_set = (
-        {str(uid) for uid in known if _ID_KUID_RE.fullmatch(str(uid))}
-        if isinstance(known, list) else set()
-    )
-    incoming = conn.execute(
-        "SELECT src_k_uid FROM knowledge_edges"
-        " WHERE dst_k_uid=? AND rel_type='extends' ORDER BY src_k_uid",
-        (k_uid,),
-    ).fetchall()
-    new_extensions = [
-        str(source[0])
-        for source in incoming
-        if str(source[0]) != k_uid
-        and _ID_KUID_RE.fullmatch(str(source[0])) is not None
-        and str(source[0]) not in known_set
-    ]
-    if not advanced and not new_extensions and not unverified:
-        return None
-    item = {
-        "kind": "knowledge",
-        "k_uid": k_uid,
-        "k_slug": _safe(row["k_slug"], _ID_TOPIC_RE),
-        "state": "ADVANCED",
-        "from": from_oid,
-        "to": current_oid,
-        "active": active,
-        "unverified": unverified,
-    }
-    if new_extensions:
-        item["new_extensions"] = new_extensions
-    return item
 
 
 def _schema_version(conn):
@@ -370,15 +209,7 @@ def probe_watermark(watermark: dict) -> dict:
                     item = _topic_item(conn, topic_id, entry)
                     if item is not None:
                         items.append(item)
-            knowledge = watermark.get("knowledge")
-            if isinstance(knowledge, dict):
-                for k_uid, entry in knowledge.items():
-                    k_uid = _safe(k_uid, _ID_KUID_RE)
-                    if not k_uid or not isinstance(entry, dict):
-                        continue
-                    item = _knowledge_item(conn, k_uid, entry)
-                    if item is not None:
-                        items.append(item)
+            # 遗留 `"knowledge"` 水位键：只读忽略（0 写/0 删除/0 崩溃），不再探测知识维
             return {
                 "v": 1,
                 "status": "OK",
@@ -411,47 +242,6 @@ def _topic_line(item: dict) -> str:
             f"{topic_id} advanced {from_head}->{to_head}"
             f" -> td use {topic_id} --trace auto"
         )
-    for change in item.get("bound") or []:
-        if not isinstance(change, dict):
-            continue
-        uid = _safe(change.get("k_uid"), _ID_KUID_RE)
-        slug = _safe(change.get("k_slug"), _ID_TOPIC_RE)
-        label = slug or (uid[:8] if uid else "")
-        if not label:
-            continue
-        state = str(change.get("state") or "SUSPECT")
-        if state == "SUSPECT":
-            line += (
-                f"; bound_knowledge {label} suspect"
-                f" -> td use {topic_id} --knowledge outline"
-            )
-        elif state in ("MERGED", "DELETED", "UNBOUND", "MISSING_OR_MERGED"):
-            line += f"; bound_knowledge {label} {state.lower()}"
-    return line
-
-
-def _knowledge_line(item: dict) -> str:
-    uid = _safe(item.get("k_uid"), _ID_KUID_RE)
-    slug = _safe(item.get("k_slug"), _ID_TOPIC_RE)
-    label = slug or (uid[:8] if uid else "")
-    if not label:
-        return ""
-    state = str(item.get("state") or "")
-    if state in ("MERGED", "DELETED", "MISSING_OR_MERGED"):
-        if state == "MERGED":
-            target_slug = _safe(item.get("merged_into_slug"), _ID_TOPIC_RE)
-            target_uid = _safe(item.get("merged_into"), _ID_KUID_RE)
-            target = target_slug or (target_uid[:8] if target_uid else "")
-            if target:
-                return f"{label} merged->{target} -> td k use {target}"
-            return f"{label} merged -> td k match"
-        return f"{label} {state.lower()} -> remount only if resuming"
-    line = f"{label} unverified -> td k use {label}" if item.get("unverified") \
-        else f"{label} advanced -> td k use {label}"
-    for uid_value in item.get("new_extensions") or []:
-        source = _safe(uid_value, _ID_KUID_RE)
-        if source:
-            line += f"; new companion {source[:8]}"
     return line
 
 
@@ -465,10 +255,8 @@ def render_pointer(result: dict) -> str:
             continue
         if item.get("kind") == "topic":
             line = _topic_line(item)
-        elif item.get("kind") == "knowledge":
-            line = _knowledge_line(item)
         else:
-            line = ""
+            line = ""  # 未知/遗留实体类型一律忽略，不产出知识维指针行
         if not line:
             continue
         if item.get("active"):

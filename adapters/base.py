@@ -12,6 +12,7 @@ JSON 宽容读取都集中在这里实现，供 `adapters/*.py` 与 `scripts/ins
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -21,23 +22,24 @@ import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+from .product import PRODUCT_SPECS, ProductSpec
+
 try:
     import tomllib as _tomllib
 except ImportError:  # Python < 3.11：走严格子集解析器
     _tomllib = None
 
-SENTINEL_BEGIN = "<!-- topicdock:begin -->"
-SENTINEL_END = "<!-- topicdock:end -->"
-COMMAND_SENTINEL = "<!-- topicdock:command-managed -->"
-RULE_MANAGED_SENTINEL = "<!-- topicdock:rule-managed -->"
-CURSOR_RULE_FRONTMATTER = (
-    "---\n"
-    "description: TopicDock cross-client topic memory resident wakeup rules\n"
-    "alwaysApply: true\n"
-    "---"
-)
-MANAGED_BY = "topicdock"
+DEFAULT_SPEC = PRODUCT_SPECS["topicdock"]
+
+# 兼容旧属性名（默认 product 的哨兵/标记），由 ProductSpec 派生。
+SENTINEL_BEGIN = DEFAULT_SPEC.sentinel_begin
+SENTINEL_END = DEFAULT_SPEC.sentinel_end
+COMMAND_SENTINEL = DEFAULT_SPEC.command_sentinel
+RULE_MANAGED_SENTINEL = DEFAULT_SPEC.rule_managed_sentinel
+CURSOR_RULE_FRONTMATTER = DEFAULT_SPEC.cursor_rule_frontmatter
+MANAGED_BY = DEFAULT_SPEC.managed_by
 MANAGED_MARKER = "--managed-by " + MANAGED_BY
+MANAGED_MANIFEST_FILE_NAME = ".managed-manifest.json"
 
 AGENTS_MD_GROUP = "agents_md"
 TRAE_RULES_GROUP = "trae_rules"
@@ -45,6 +47,25 @@ SHARED_RULE_GROUPS = {
     AGENTS_MD_GROUP: ("opencode", "codex"),
     TRAE_RULES_GROUP: ("trae", "trae-cn"),
 }
+
+
+def spec_for(ctx=None, spec=None) -> ProductSpec:
+    """解析当前操作的 ProductSpec：显式 spec > ctx.spec > 默认 topicdock。"""
+    if spec is not None:
+        return spec
+    if ctx is not None:
+        ctx_spec = getattr(ctx, "spec", None)
+        if ctx_spec is not None:
+            return ctx_spec
+    return DEFAULT_SPEC
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
 
 
 # ---------- 通用 I/O ----------
@@ -112,63 +133,142 @@ def read_json_object(path) -> dict:
 # ---------- 守则块注入 ----------
 
 
-def has_block(path) -> bool:
+def has_block(path, spec=None) -> bool:
+    spec = spec or DEFAULT_SPEC
     path = Path(path)
     if not path.is_file():
         return False
     try:
-        return SENTINEL_BEGIN in path.read_text(encoding="utf-8")
+        return spec.sentinel_begin in path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
 
 
-def _splice_block(text: str, block: str) -> str:
-    """把 `SENTINEL_BEGIN..SENTINEL_END` 切片替换为 block（text 须含 SENTINEL_BEGIN）。"""
-    begin = text.find(SENTINEL_BEGIN)
-    end = text.find(SENTINEL_END, begin)
-    if end == -1:  # 残缺块（有 begin 无 end）：丢弃 begin 起的全部内容再重挂
-        return text[:begin] + block
-    return text[:begin] + block + text[end + len(SENTINEL_END):]
+def _splice_block(text: str, block: str, begin: str = SENTINEL_BEGIN,
+                  end: str = SENTINEL_END) -> str:
+    """把 `begin..end` 切片替换为 block（text 须含 begin 与 end）。
+
+    结束哨兵缺失（残缺块）时 fail-safe：不修改原文本，绝不截断其后的内容
+    （同文件中的另一产品哨兵块必须逐字节保留）。
+    """
+    start = text.find(begin)
+    stop = text.find(end, start)
+    if stop == -1:
+        return text
+    return text[:start] + block + text[stop + len(end):]
 
 
-def inject_block(path, block: str) -> None:
-    """幂等注入/更新哨兵守则块；文件其余内容不动。"""
+def _report_incomplete_block(notes, path, spec, action: str) -> None:
+    if notes is None:
+        return
+    notes.append(
+        f"提示: {path} 中的 {spec.display_name} 守则块缺少结束哨兵 "
+        f"{spec.sentinel_end}（文件残缺）；已跳过{action}并保留原文件。"
+    )
+
+
+def _other_product_begins(begin: str) -> tuple:
+    return tuple(
+        other.sentinel_begin
+        for other in PRODUCT_SPECS.values()
+        if other.sentinel_begin != begin
+    )
+
+
+def _remove_block_slice(text: str, begin: str, end: str) -> str:
+    """移除指定产品哨兵块，并恢复其注入时加入的相邻分隔换行。
+
+    多产品共处同一守则文件（AGENTS.md / CLAUDE.md）时，移除一个产品的块必须让
+    另一个产品的块及文件其余字节保持逐字节不变。结束哨兵缺失（残缺块）时
+    fail-safe：返回原文本不变，绝不截断其后的另一产品块。
+    """
+    start = text.find(begin)
+    if start == -1:
+        return text
+    stop = text.find(end, start)
+    if stop == -1:
+        return text
+    after = stop + len(end)
+    if after < len(text) and text[after] == "\n":
+        after += 1  # 块自身尾随换行
+    prefix = text[:start]
+    suffix = text[after:]
+    for other_begin in _other_product_begins(begin):
+        if suffix.startswith("\n" + other_begin):
+            suffix = suffix[1:]  # 两产品块之间的空行分隔符
+            break
+    if suffix == "" and prefix.endswith("\n\n"):
+        prefix = prefix[:-1]  # 尾块注入时加入的 "\n\n" 分隔符
+    return prefix + suffix
+
+
+def inject_block(path, block: str, spec=None, notes=None) -> bool:
+    """幂等注入/更新哨兵守则块；文件其余内容（含其他产品块）不动。
+
+    已有本产品残缺块（缺结束哨兵）时 fail-safe 跳过并报告，返回 False；
+    成功写入返回 True。
+    """
+    spec = spec or DEFAULT_SPEC
     path = Path(path)
     text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    if SENTINEL_BEGIN in text:
-        updated = _splice_block(text, block)
+    if spec.sentinel_begin in text:
+        start = text.find(spec.sentinel_begin)
+        stop = text.find(spec.sentinel_end, start)
+        if stop == -1:
+            _report_incomplete_block(notes, path, spec, "注入/更新")
+            return False
+        block_text = block
+        if text[stop + len(spec.sentinel_end):].startswith("\n"):
+            block_text = block.rstrip("\n")
+        updated = _splice_block(
+            text, block_text, spec.sentinel_begin, spec.sentinel_end
+        )
     else:
         updated = (text.rstrip("\n") + "\n\n" + block) if text.strip() else block
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(updated, encoding="utf-8")
+    return True
 
 
-def remove_block(path) -> bool:
-    """解除守则块；文件不存在或无块返回 False。"""
+def remove_block(path, spec=None, notes=None) -> bool:
+    """解除指定产品守则块；文件不存在/无该产品块/残缺块 fail-safe 跳过返回 False。"""
+    spec = spec or DEFAULT_SPEC
     path = Path(path)
     if not path.is_file():
         return False
-    text = path.read_text(encoding="utf-8")
-    if SENTINEL_BEGIN not in text:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return False
-    updated = _splice_block(text, "")
+    if spec.sentinel_begin not in text:
+        return False
+    start = text.find(spec.sentinel_begin)
+    if text.find(spec.sentinel_end, start) == -1:
+        _report_incomplete_block(notes, path, spec, "移除")
+        return False
+    updated = _remove_block_slice(text, spec.sentinel_begin, spec.sentinel_end)
     path.write_text(
         updated.rstrip("\n") + "\n" if updated.strip() else "", encoding="utf-8"
     )
     return True
 
 
-def rule_file_for_group(group: str, ctx) -> Path:
+def rule_file_for_group(group: str, ctx, spec=None) -> Path:
     """共享守则组的规则文件。
 
-    - 默认（无 `--dest`）：项目级 `<cwd>/AGENTS.md` 或 `<cwd>/.trae/rules/topicdock.md`。
+    - 默认（无 `--dest`）：项目级 `<cwd>/AGENTS.md` 或 `<cwd>/.trae/rules/<rule>`。
     - `--dest <dir>`：重定向到 `<dir>/rules/<name>`，绝不触碰真实 cwd。
+    - 每个产品拥有独立 trae 规则文件名；AGENTS.md 由两产品独立哨兵块共存。
     """
-    name = "topicdock.md" if group == TRAE_RULES_GROUP else "AGENTS.md"
+    spec = spec_for(ctx, spec)
+    if group == TRAE_RULES_GROUP:
+        name = spec.trae_rule_filename
+    else:
+        name = "AGENTS.md"
     if ctx is not None and ctx.dest is not None:
         return ctx.dest / "rules" / name
     if group == TRAE_RULES_GROUP:
-        return Path.cwd() / ".trae" / "rules" / "topicdock.md"
+        return Path.cwd() / ".trae" / "rules" / name
     return Path.cwd() / "AGENTS.md"
 
 
@@ -197,16 +297,16 @@ def build_hook_command(python_bin, hook_script, extra_args=(), *,
     return " ".join(parts) + " ; exit 0"
 
 
-def _is_managed_hook_item(item) -> bool:
-    """单个 hook 项是否由本工具管理（命令含 `--managed-by topicdock`）。"""
+def _is_managed_hook_item(item, marker: str = MANAGED_MARKER) -> bool:
+    """单个 hook 项是否由本工具管理（命令含 `--managed-by <product>`）。"""
     return (
         isinstance(item, dict)
         and isinstance(item.get("command"), str)
-        and MANAGED_MARKER in item["command"]
+        and marker in item["command"]
     )
 
 
-def _split_groups(entries: list) -> tuple:
+def _split_groups(entries: list, marker: str = MANAGED_MARKER) -> tuple:
     """从事件数组中移除受管 hook 项并剪除空组，保留外来组/项与组级字段。
 
     事件数组元素应为 TRAE 文档化的 hook 组 `{matcher?, hooks: [...]}`；同时
@@ -218,7 +318,9 @@ def _split_groups(entries: list) -> tuple:
     for element in entries:
         if isinstance(element, dict) and isinstance(element.get("hooks"), list):
             inner = element["hooks"]
-            kept_inner = [item for item in inner if not _is_managed_hook_item(item)]
+            kept_inner = [
+                item for item in inner if not _is_managed_hook_item(item, marker)
+            ]
             if len(kept_inner) != len(inner):
                 changed = True
             if not kept_inner:
@@ -229,14 +331,14 @@ def _split_groups(entries: list) -> tuple:
                 kept.append(group)
             else:
                 kept.append(element)
-        elif _is_managed_hook_item(element):
+        elif _is_managed_hook_item(element, marker):
             changed = True  # 旧版扁平受管项：迁移时移除
         else:
             kept.append(element)
     return kept, changed
 
 
-def has_managed_hooks(data: dict) -> bool:
+def has_managed_hooks(data: dict, marker: str = MANAGED_MARKER) -> bool:
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return False
@@ -245,14 +347,15 @@ def has_managed_hooks(data: dict) -> bool:
             continue
         for element in entries:
             if isinstance(element, dict) and isinstance(element.get("hooks"), list):
-                if any(_is_managed_hook_item(item) for item in element["hooks"]):
+                if any(_is_managed_hook_item(item, marker) for item in element["hooks"]):
                     return True
-            elif _is_managed_hook_item(element):
+            elif _is_managed_hook_item(element, marker):
                 return True
     return False
 
 
-def merge_managed_hooks(path, entries_by_event: dict) -> bool:
+def merge_managed_hooks(path, entries_by_event: dict,
+                        marker: str = MANAGED_MARKER) -> bool:
     """幂等 JSON 合并：按 TRAE 文档化的组结构替换本工具的 hook 项。
 
     `hooks.<Event>` 是 **hook 组** 的数组；每组 `{matcher?, hooks: [...]}` 内的
@@ -286,7 +389,7 @@ def merge_managed_hooks(path, entries_by_event: dict) -> bool:
             existing = []
         if not isinstance(existing, list):
             return False
-        kept, _changed = _split_groups(existing)
+        kept, _changed = _split_groups(existing, marker)
         kept.extend(new_groups)
         hooks[event] = kept
     data["hooks"] = hooks
@@ -294,7 +397,7 @@ def merge_managed_hooks(path, entries_by_event: dict) -> bool:
     return True
 
 
-def remove_managed_hooks(path) -> bool:
+def remove_managed_hooks(path, marker: str = MANAGED_MARKER) -> bool:
     """卸载：从各组内移除受管 hook 项，剪除空组；空事件键一并移除。
 
     非法 JSON 原样保留并返回 False；没有本工具管理的项时返回 False。
@@ -322,7 +425,7 @@ def remove_managed_hooks(path) -> bool:
         entries = hooks[event]
         if not isinstance(entries, list):
             continue
-        kept, event_changed = _split_groups(entries)
+        kept, event_changed = _split_groups(entries, marker)
         if event_changed:
             changed = True
         if kept:
@@ -354,19 +457,156 @@ def commands_root_for(ctx, client: str, home_parts) -> Path:
     return Path.home().joinpath(*home_parts)
 
 
+def _safe_skill_child(target: Path, relpath: str) -> Path:
+    """把 manifest/`ProductSpec` 中的 skill 相对路径限制在 target 内。"""
+    if not isinstance(relpath, str) or not relpath:
+        return None
+    candidate = Path(relpath)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    return target / candidate
+
+
+def _prune_empty_parents(path: Path, stop: Path) -> None:
+    """删除因淘汰 managed 文件而变空的子目录（不越过 skill 根）。"""
+    current = path
+    while current != stop and stop in current.parents:
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        current = current.parent
+
+
+def _read_managed_manifest(target: Path):
+    """读取 `<skill_dir>/.managed-manifest.json` 的 files 映射；缺失/损坏返回 None。"""
+    path = target / MANAGED_MANIFEST_FILE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, dict):
+        return None
+    return {
+        key: value
+        for key, value in files.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _write_managed_manifest(target: Path, spec: ProductSpec, files: dict) -> None:
+    payload = {
+        "v": 1,
+        "tool": spec.tool,
+        "files": dict(sorted(files.items())),
+    }
+    atomic_write_text(
+        target / MANAGED_MANIFEST_FILE_NAME,
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+
+
+def _prune_obsolete_managed_files(target: Path, new_files: dict, prior,
+                                  spec: ProductSpec, ctx) -> list:
+    """淘汰旧版受管文件：严格按 manifest SHA-256 或首升级退役路径哨兵/哈希。
+
+    绝不删除外来文件或用户已修改的文件（当前 SHA 与 manifest 记录不符即保留）。
+    """
+    removed: list = []
+    if prior is not None:
+        for relpath, recorded_sha in sorted(prior.items()):
+            if relpath in new_files:
+                continue
+            path = _safe_skill_child(target, relpath)
+            if path is None or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                current_sha = _sha256_file(path)
+            except OSError:
+                continue
+            if current_sha != recorded_sha:
+                continue  # 用户已修改：不删除
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            removed.append(relpath)
+            _prune_empty_parents(path.parent, target)
+    else:
+        # 首升级引导（无先验 manifest）：精确退役路径仅识别候选，删除必须与
+        # 已验证历史内容 SHA-256 逐字节一致；命中哨兵但哈希不符 → 报告并保留。
+        kept_candidates: list = []
+        for entry in spec.retired_legacy_files:
+            path = _safe_skill_child(target, entry.relpath)
+            if path is None or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            has_sentinel = False
+            if entry.sentinel is not None:
+                try:
+                    has_sentinel = entry.sentinel in data.decode("utf-8")
+                except UnicodeDecodeError:
+                    has_sentinel = False
+            exact_hash = (
+                entry.sha256 is not None
+                and _sha256_bytes(data) == entry.sha256
+            )
+            if exact_hash:
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                removed.append(entry.relpath)
+                _prune_empty_parents(path.parent, target)
+            elif has_sentinel:
+                kept_candidates.append(entry.relpath)
+        if kept_candidates and ctx is not None:
+            ctx.notes.append(
+                f"提示: 保留 {spec.display_name} 旧受管路径候选 "
+                f"{', '.join(kept_candidates)}（含已知旧哨兵但内容哈希与历史版本"
+                "不符，可能为用户已修改或外来文件，未删除）。"
+            )
+    if removed and ctx is not None:
+        ctx.notes.append(
+            f"提示: 已清理 {spec.display_name} 不再分发的受管旧文件: "
+            f"{', '.join(removed)}"
+        )
+    return removed
+
+
 def install_skill_tree(adapter, ctx) -> Path:
-    """复制 SKILL.md + references/ + 引擎与独立钩子到技能目录（覆盖语义）。"""
-    target = adapter.skills_root(ctx) / "topicdock"
+    """复制 SKILL.md + references/ + 引擎（+ topicdock 钩子）到产品技能目录；
+    记录 `.managed-manifest.json`，并按 manifest/哨兵淘汰不再分发的旧受管文件。"""
+    spec = spec_for(ctx)
+    target = adapter.skills_root(ctx) / spec.skill_dir_name
     target.mkdir(parents=True, exist_ok=True)
     (target / "references").mkdir(exist_ok=True)
     (target / "scripts").mkdir(exist_ok=True)
-    shutil.copyfile(ctx.skill_md, target / "SKILL.md")
+    prior_manifest = _read_managed_manifest(target)
+    installed: dict = {}
+
+    def _copy(source: Path, relpath: str, executable: bool = False) -> None:
+        destination = target / relpath
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        if executable:
+            os.chmod(destination, 0o755)
+        installed[relpath] = _sha256_file(destination)
+
+    _copy(ctx.skill_md, "SKILL.md")
     for ref in sorted(ctx.references_dir.glob("*.md")):
-        shutil.copyfile(ref, target / "references" / ref.name)
-    engine_target = target / "scripts" / "topicdock.py"
-    shutil.copyfile(ctx.engine_path, engine_target)
-    os.chmod(engine_target, 0o755)
-    shutil.copyfile(ctx.hook_script_source, target / "scripts" / "topicdock_hook.py")
+        _copy(ref, f"references/{ref.name}")
+    engine_rel = f"scripts/{spec.engine_script_name}"
+    _copy(ctx.engine_path, engine_rel, executable=True)
+    if spec.hook_script_source is not None and spec.hook_script_name:
+        _copy(spec.hook_script_source, f"scripts/{spec.hook_script_name}")
+
+    _prune_obsolete_managed_files(target, installed, prior_manifest, spec, ctx)
+    _write_managed_manifest(target, spec, installed)
     return target
 
 
@@ -374,14 +614,18 @@ def install_skill_tree(adapter, ctx) -> Path:
 
 
 def install_command_template(adapter, ctx) -> None:
+    spec = spec_for(ctx)
     root = adapter.commands_root(ctx)
     if root is None:
         return
-    target = root / "topicdock.md"
-    if target.is_file() and COMMAND_SENTINEL not in target.read_text(encoding="utf-8"):
+    target = root / spec.command_file_name
+    if (
+        target.is_file()
+        and spec.command_sentinel not in target.read_text(encoding="utf-8")
+    ):
         ctx.notes.append(
-            f"提示: {target} 已存在且不是 TopicDock 安装的命令模板（缺少"
-            f"{COMMAND_SENTINEL} 哨兵），已跳过不覆盖；如需接管请先手动删除该文件。"
+            f"提示: {target} 已存在且不是 {spec.display_name} 安装的命令模板（缺少"
+            f"{spec.command_sentinel} 哨兵），已跳过不覆盖；如需接管请先手动删除该文件。"
         )
         return
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -389,13 +633,14 @@ def install_command_template(adapter, ctx) -> None:
 
 
 def remove_command_template(adapter, ctx) -> None:
-    """仅删除含哨兵的命令模板；外来 / 不可读（非 UTF-8）文件不动。"""
+    """仅删除含本产品哨兵的命令模板；外来 / 不可读（非 UTF-8）文件不动。"""
+    spec = spec_for(ctx)
     root = adapter.commands_root(ctx)
     if root is None:
         return
-    target = root / "topicdock.md"
+    target = root / spec.command_file_name
     try:
-        if target.is_file() and COMMAND_SENTINEL in target.read_text(encoding="utf-8"):
+        if target.is_file() and spec.command_sentinel in target.read_text(encoding="utf-8"):
             target.unlink()
     except UnicodeDecodeError:
         return
@@ -403,58 +648,61 @@ def remove_command_template(adapter, ctx) -> None:
 
 def cleanup_legacy_cursor_command(ctx) -> None:
     """cursor 命令模板下线后的安装侧自愈：清理含哨兵的遗留文件。"""
+    spec = spec_for(ctx)
     root = ctx.registry["cursor"].commands_root(ctx)
-    target = root / "topicdock.md"
+    target = root / spec.command_file_name
     try:
         if not target.is_file():
             return
-        if COMMAND_SENTINEL not in target.read_text(encoding="utf-8"):
+        if spec.command_sentinel not in target.read_text(encoding="utf-8"):
             return
         target.unlink()
     except (OSError, UnicodeDecodeError):
         ctx.notes.append(
             f"提示: {target} 读取或删除失败，已保留原样"
-            f"（可能为外来或非 UTF-8 文件）；TopicDock 不再管理 cursor 命令模板。"
+            f"（可能为外来或非 UTF-8 文件）；{spec.display_name} 不再管理 cursor 命令模板。"
         )
         return
     ctx.notes.append(
         f"提示: 已清理遗留命令模板 {target}；Cursor 2.4 起斜杠入口由 skills 承载，"
-        "TopicDock 不再安装 cursor 命令模板。"
+        f"{spec.display_name} 不再安装 cursor 命令模板。"
     )
 
 
 # ---------- 共享守则组 ----------
 
 
-def remove_shared_group_rule(adapter, ctx) -> None:
+def remove_shared_group_rule(adapter, ctx, spec=None) -> None:
     """卸载共享守则：仍有同伴存活 → 把块重写为存活同伴的引擎路径；否则移除。"""
+    spec = spec_for(ctx, spec)
     group = adapter.shared_rule_group
     if not group:
         return
-    path = rule_file_for_group(group, ctx)
+    path = rule_file_for_group(group, ctx, spec)
     remaining = [
         name
         for name in SHARED_RULE_GROUPS[group]
         if name != adapter.name
-        and ctx.registry[name].detect_topicdock_installed(ctx)
+        and ctx.registry[name].detect_installed(ctx, spec)
     ]
     if remaining:
-        if has_block(path):
+        if has_block(path, spec):
             block_factory = getattr(ctx, "block_factory", None)
             survivor = ctx.registry[remaining[0]]
-            survivor_skill = survivor.skills_root(ctx) / "topicdock"
+            survivor_skill = survivor.skills_root(ctx) / spec.skill_dir_name
             try:
                 block = block_factory(survivor_skill) if block_factory else None
             except BaseException:  # noqa: BLE001 - 卸载不得因守则提取失败而中断
                 block = None
             if block:
-                inject_block(path, block)
-            ctx.notes.append(
-                f"提示: {path} 守则块保留并改指向 {' / '.join(remaining)} 的已装引擎；"
-                "如不再使用请卸载对应客户端或手动删除该块。"
-            )
+                injected = inject_block(path, block, spec, ctx.notes)
+                if injected:
+                    ctx.notes.append(
+                        f"提示: {path} 守则块保留并改指向 {' / '.join(remaining)} 的已装引擎；"
+                        "如不再使用请卸载对应客户端或手动删除该块。"
+                    )
         return
-    remove_block(path)
+    remove_block(path, spec, ctx.notes)
     if group == TRAE_RULES_GROUP:
         try:
             if path.is_file() and not path.read_text(encoding="utf-8").strip():
@@ -485,15 +733,21 @@ class RuleDelivery(ABC):
 class SharedGroupBlockRule(RuleDelivery):
     """共享守则组（agents_md / trae_rules）：同伴感知的块注入与卸载。"""
 
-    def __init__(self, group):
+    def __init__(self, group, spec=None):
         self.group = group
+        self.spec = spec or DEFAULT_SPEC
 
     def install(self, adapter, ctx, block_factory) -> None:
-        skill_dir = adapter.skills_root(ctx) / "topicdock"
-        inject_block(rule_file_for_group(self.group, ctx), block_factory(skill_dir))
+        skill_dir = adapter.skills_root(ctx) / self.spec.skill_dir_name
+        inject_block(
+            rule_file_for_group(self.group, ctx, self.spec),
+            block_factory(skill_dir),
+            self.spec,
+            getattr(ctx, "notes", None),
+        )
 
     def uninstall(self, adapter, ctx) -> None:
-        remove_shared_group_rule(adapter, ctx)
+        remove_shared_group_rule(adapter, ctx, self.spec)
 
     def verify(self, adapter, ctx) -> list:
         return []
@@ -502,33 +756,39 @@ class SharedGroupBlockRule(RuleDelivery):
 class OwnedBlockRule(RuleDelivery):
     """客户端独占的规则文件（如 CLAUDE.md）：直接注入/移除块。"""
 
-    def __init__(self, path_fn):
+    def __init__(self, path_fn, spec=None):
         self.path_fn = path_fn
+        self.spec = spec or DEFAULT_SPEC
 
     def install(self, adapter, ctx, block_factory) -> None:
-        skill_dir = adapter.skills_root(ctx) / "topicdock"
-        inject_block(self.path_fn(ctx), block_factory(skill_dir))
+        skill_dir = adapter.skills_root(ctx) / self.spec.skill_dir_name
+        inject_block(
+            self.path_fn(ctx), block_factory(skill_dir), self.spec,
+            getattr(ctx, "notes", None),
+        )
 
     def uninstall(self, adapter, ctx) -> None:
-        remove_block(self.path_fn(ctx))
+        remove_block(self.path_fn(ctx), self.spec, getattr(ctx, "notes", None))
 
     def verify(self, adapter, ctx) -> list:
         return []
 
 
 class ManagedRuleFile(RuleDelivery):
-    """客户端规则目录下 TopicDock 独占的规则文件（哨兵所有权 + 符号链接安全）。
+    """客户端规则目录下产品独占的规则文件（哨兵所有权 + 符号链接安全）。
 
-    外来文件（SENTINEL_BEGIN 与 RULE_MANAGED_SENTINEL 皆缺，或非 UTF-8）绝不覆盖/删除；
+    外来文件（begin 与 rule-managed 标记皆缺，或非 UTF-8）绝不覆盖/删除；
     仅剩标记行的文件（余量保留卸载所留）重装时在标记行后重挂块；升级只替换哨兵切片；
     符号链接写入其真实目标，空余量卸载只移除链接本身。
     """
 
-    def __init__(self, client_name, rel_home_parts, filename, frontmatter=None):
+    def __init__(self, client_name, rel_home_parts, filename, frontmatter=None,
+                 spec=None):
         self.client_name = client_name
         self.rel_home_parts = tuple(rel_home_parts)
         self.filename = filename
         self.frontmatter = frontmatter
+        self.spec = spec or DEFAULT_SPEC
 
     def path(self, ctx) -> Path:
         if ctx.dest is not None:
@@ -537,11 +797,12 @@ class ManagedRuleFile(RuleDelivery):
 
     def _fresh_text(self, block: str) -> str:
         head = f"{self.frontmatter}\n" if self.frontmatter is not None else ""
-        return f"{head}{RULE_MANAGED_SENTINEL}\n\n{block}"
+        return f"{head}{self.spec.rule_managed_sentinel}\n\n{block}"
 
     def install(self, adapter, ctx, block_factory) -> None:
+        spec = self.spec
         path = self.path(ctx)
-        block = block_factory(adapter.skills_root(ctx) / "topicdock")
+        block = block_factory(adapter.skills_root(ctx) / spec.skill_dir_name)
         if not path.exists():  # 含悬空/环路链接：写穿链接，环路与缺目标目录抛 OSError
             symlink_safe_atomic_write(path, self._fresh_text(block))
             return
@@ -549,29 +810,42 @@ class ManagedRuleFile(RuleDelivery):
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             text = None
-        if text is not None and SENTINEL_BEGIN not in text and RULE_MANAGED_SENTINEL in text:
+        if (
+            text is not None
+            and spec.sentinel_begin not in text
+            and spec.rule_managed_sentinel in text
+        ):
             symlink_safe_atomic_write(path, self._insert_after_marker(text, block))
             return
-        if text is None or SENTINEL_BEGIN not in text:
+        if text is None or spec.sentinel_begin not in text:
             ctx.notes.append(
                 f"提示: 拒绝覆盖外来规则文件 {path}（不是 UTF-8 文本或缺少 "
-                f"{SENTINEL_BEGIN} / {RULE_MANAGED_SENTINEL} 哨兵，非 TopicDock 管理）；"
-                "如需由 TopicDock 接管，请先手动删除该文件后重新运行安装。"
+                f"{spec.sentinel_begin} / {spec.rule_managed_sentinel} 哨兵，"
+                f"非 {spec.display_name} 管理）；"
+                f"如需由 {spec.display_name} 接管，请先手动删除该文件后重新运行安装。"
             )
             return
-        begin = text.find(SENTINEL_BEGIN)
-        if text.find(SENTINEL_END, begin) != -1:
-            block = block.rstrip("\n")  # 切片止于 SENTINEL_END，原尾随换行留在切片外
-        symlink_safe_atomic_write(path, _splice_block(text, block))
+        begin = text.find(spec.sentinel_begin)
+        stop = text.find(spec.sentinel_end, begin)
+        if stop == -1:
+            # 单产品规则文件既有修复语义：从残缺 begin 到 EOF 重挂完整块
+            # （该文件只归属本产品，不含同伴产品块；共享守则文件走 fail-safe 跳过）。
+            symlink_safe_atomic_write(path, text[:begin] + block)
+            return
+        block = block.rstrip("\n")  # 切片止于 end 哨兵，原尾随换行留在切片外
+        symlink_safe_atomic_write(
+            path,
+            _splice_block(text, block, spec.sentinel_begin, spec.sentinel_end),
+        )
 
-    @staticmethod
-    def _insert_after_marker(text: str, block: str) -> str:
+    def _insert_after_marker(self, text: str, block: str) -> str:
         """余量保留卸载留下的文件：在首个标记行后空一行重挂块。
 
-        SENTINEL_END 后恒有换行；标记行后已有 ≥2 个换行时块占用其中两个，
+        end 哨兵后恒有换行；标记行后已有 ≥2 个换行时块占用其中两个，
         使 卸载→重装→卸载 字节稳定。
         """
-        line_end = text.find("\n", text.find(RULE_MANAGED_SENTINEL))
+        marker = self.spec.rule_managed_sentinel
+        line_end = text.find("\n", text.find(marker))
         if line_end == -1:
             prefix, rest = text + "\n", ""
         else:
@@ -587,52 +861,110 @@ class ManagedRuleFile(RuleDelivery):
         rest = stripped
         if self.frontmatter is not None and rest.startswith(self.frontmatter):
             rest = rest[len(self.frontmatter):]
-        return rest.replace(RULE_MANAGED_SENTINEL, "", 1).strip()
+        return rest.replace(self.spec.rule_managed_sentinel, "", 1).strip()
 
-    def uninstall(self, adapter, ctx) -> None:
+    def uninstall(self, adapter, ctx) -> bool:
+        """移除本产品规则块；返回卸载结果（False 表示块仍保留/不可判定，须 fail-safe）。"""
+        spec = self.spec
         path = self.path(ctx)
+        if not path.exists() and not path.is_symlink():
+            return True  # 文件不存在：本产品块已不在
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
-            return
-        if SENTINEL_BEGIN not in text:
-            return
-        stripped = _splice_block(text, "")
+            return False
+        if spec.sentinel_begin not in text:
+            return True  # 外来文件/无本产品块：本产品块不在
+        start = text.find(spec.sentinel_begin)
+        if text.find(spec.sentinel_end, start) == -1:
+            _report_incomplete_block(getattr(ctx, "notes", None), path, spec, "移除")
+            return False
+        stripped = _splice_block(text, "", spec.sentinel_begin, spec.sentinel_end)
         if self._user_remainder(stripped):
             symlink_safe_atomic_write(path, stripped.rstrip("\n") + "\n")
-            return
+            return True
         if not path.is_symlink():
             path.unlink()
-            return
+            return True
         target = _resolve_symlink_target(path)
         path.unlink()
         ctx.notes.append(
             f"提示: 已移除规则符号链接 {path}；其目标 {target} 保留未动"
             "（外部 dotfiles 文件请自行清理守则内容）。"
         )
+        return True
 
     def verify(self, adapter, ctx) -> list:
+        spec = self.spec
         path = self.path(ctx)
         if not path.exists():
-            return [f"TopicDock 规则文件缺失: {path}"]
+            return [f"{spec.display_name} 规则文件缺失: {path}"]
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             text = None
-        if text is not None and SENTINEL_BEGIN not in text and RULE_MANAGED_SENTINEL in text:
-            return [f"TopicDock 规则文件 {path} 缺少守则块（{SENTINEL_BEGIN}），请重新运行安装"]
-        if text is None or SENTINEL_BEGIN not in text:
+        if (
+            text is not None
+            and spec.sentinel_begin not in text
+            and spec.rule_managed_sentinel in text
+        ):
             return [
-                f"规则文件 {path} 不可读或缺少 {SENTINEL_BEGIN} 哨兵"
-                "（外来文件，未由 TopicDock 管理）"
+                f"{spec.display_name} 规则文件 {path} 缺少守则块"
+                f"（{spec.sentinel_begin}），请重新运行安装"
+            ]
+        if text is None or spec.sentinel_begin not in text:
+            return [
+                f"规则文件 {path} 不可读或缺少 {spec.sentinel_begin} 哨兵"
+                f"（外来文件，未由 {spec.display_name} 管理）"
             ]
         return []
 
 
 CURSOR_RULE_FILE = ManagedRuleFile(
-    "cursor", (".cursor", "rules"), "topicdock.mdc", CURSOR_RULE_FRONTMATTER
+    "cursor",
+    (".cursor", "rules"),
+    DEFAULT_SPEC.cursor_rule_filename,
+    CURSOR_RULE_FRONTMATTER,
+    spec=DEFAULT_SPEC,
 )
-GROK_RULE_FILE = ManagedRuleFile("grok", (".grok", "rules"), "topicdock.md")
+GROK_RULE_FILE = ManagedRuleFile(
+    "grok",
+    (".grok", "rules"),
+    DEFAULT_SPEC.grok_rule_filename,
+    spec=DEFAULT_SPEC,
+)
+_KD_SPEC = PRODUCT_SPECS["knowledgedock"]
+CURSOR_RULE_FILE_KD = ManagedRuleFile(
+    "cursor",
+    (".cursor", "rules"),
+    _KD_SPEC.cursor_rule_filename,
+    _KD_SPEC.cursor_rule_frontmatter,
+    spec=_KD_SPEC,
+)
+GROK_RULE_FILE_KD = ManagedRuleFile(
+    "grok",
+    (".grok", "rules"),
+    _KD_SPEC.grok_rule_filename,
+    spec=_KD_SPEC,
+)
+_CURSOR_RULE_FILES = {
+    DEFAULT_SPEC.tool: CURSOR_RULE_FILE,
+    _KD_SPEC.tool: CURSOR_RULE_FILE_KD,
+}
+_GROK_RULE_FILES = {
+    DEFAULT_SPEC.tool: GROK_RULE_FILE,
+    _KD_SPEC.tool: GROK_RULE_FILE_KD,
+}
+
+
+def cursor_rule_file(spec=None) -> ManagedRuleFile:
+    spec = spec or DEFAULT_SPEC
+    return _CURSOR_RULE_FILES[spec.tool]
+
+
+def grok_rule_file(spec=None) -> ManagedRuleFile:
+    spec = spec or DEFAULT_SPEC
+    return _GROK_RULE_FILES[spec.tool]
 
 
 # ---------- Grok CLI config.toml 严格子集解析（3.9/3.10 无 tomllib） ----------
@@ -1092,36 +1424,57 @@ class GlobalRuleSharingPolicy:
         return _compat_rules_from_data(data)
 
     @classmethod
-    def cursor_rule_active(cls, ctx) -> bool:
+    def cursor_rule_active(cls, ctx, spec=None) -> bool:
+        spec = spec_for(ctx, spec)
         try:
-            return SENTINEL_BEGIN in cls.cursor_rule.path(ctx).read_text(encoding="utf-8")
+            return (
+                spec.sentinel_begin
+                in cls.cursor_rule_for(spec).path(ctx).read_text(encoding="utf-8")
+            )
         except (OSError, UnicodeDecodeError):
             return False
 
     @classmethod
-    def should_suppress_grok_rule(cls, ctx) -> bool:
-        return cls.grok_compat_cursor_rules_enabled(ctx) and cls.cursor_rule_active(ctx)
+    def cursor_rule_for(cls, spec=None):
+        return cursor_rule_file(spec_for(None, spec))
+
+    @classmethod
+    def grok_rule_for(cls, spec=None):
+        return grok_rule_file(spec_for(None, spec))
+
+    @classmethod
+    def should_suppress_grok_rule(cls, ctx, spec=None) -> bool:
+        spec = spec_for(ctx, spec)
+        return cls.grok_compat_cursor_rules_enabled(ctx) and cls.cursor_rule_active(
+            ctx, spec
+        )
 
     @staticmethod
-    def installed_grok(ctx):
+    def installed_grok(ctx, spec=None):
+        spec = spec_for(ctx, spec)
         grok = ctx.registry.get("grok") if ctx.registry is not None else None
-        if grok is not None and grok.detect_topicdock_installed(ctx):
+        if grok is not None and grok.detect_installed(ctx, spec):
             return grok
         return None
 
     @classmethod
-    def dedup_note(cls, ctx) -> str:
+    def dedup_note(cls, ctx, spec=None) -> str:
+        spec = spec_for(ctx, spec)
         return (
-            f"提示: {cls.cursor_rule.path(ctx)} 已含 TopicDock 守则且 Grok CLI 兼容加载 "
-            f"cursor 规则（[compat.cursor] rules）已启用，不再保留 {cls.grok_rule.path(ctx)}"
+            f"提示: {cls.cursor_rule_for(spec).path(ctx)} 已含 {spec.display_name} 守则且 "
+            f"Grok CLI 兼容加载 cursor 规则（[compat.cursor] rules）已启用，不再保留 "
+            f"{cls.grok_rule_for(spec).path(ctx)}"
             "（避免 Grok CLI 重复加载守则）；若之后改为 [compat.cursor] rules = false"
-            f"（或设置 {GROK_CURSOR_RULES_ENV}=false），请重新运行 install.py --client grok。"
+            f"（或设置 {GROK_CURSOR_RULES_ENV}=false），请重新运行 "
+            f"install.py --client grok --tool {spec.tool}。"
         )
 
     @classmethod
-    def recovery_note(cls, ctx) -> str:
+    def recovery_note(cls, ctx, spec=None) -> str:
+        spec = spec_for(ctx, spec)
         return (
-            f"提示: cursor 规则已移除，已为仍安装的 grok 恢复 {cls.grok_rule.path(ctx)}。"
+            f"提示: cursor 规则已移除，已为仍安装的 grok 恢复 "
+            f"{cls.grok_rule_for(spec).path(ctx)}。"
         )
 
 
@@ -1140,13 +1493,15 @@ def _compat_rules_from_data(data) -> bool:
 class GrokDedupRuleDelivery(RuleDelivery):
     """grok 规则投递：cursor 规则已被 Grok CLI 兼容加载时改为保留余量的清理。"""
 
-    def __init__(self, inner):
+    def __init__(self, inner, spec=None):
         self.inner = inner
+        self.spec = spec or getattr(inner, "spec", DEFAULT_SPEC)
 
     def install(self, adapter, ctx, block_factory) -> None:
-        if GlobalRuleSharingPolicy.should_suppress_grok_rule(ctx):
-            self.inner.uninstall(adapter, ctx)
-            ctx.notes.append(GlobalRuleSharingPolicy.dedup_note(ctx))
+        if GlobalRuleSharingPolicy.should_suppress_grok_rule(ctx, self.spec):
+            removed = self.inner.uninstall(adapter, ctx)
+            if removed:
+                ctx.notes.append(GlobalRuleSharingPolicy.dedup_note(ctx, self.spec))
             return
         self.inner.install(adapter, ctx, block_factory)
 
@@ -1155,7 +1510,7 @@ class GrokDedupRuleDelivery(RuleDelivery):
 
     def verify(self, adapter, ctx) -> list:
         errors = self.inner.verify(adapter, ctx)
-        if not errors or GlobalRuleSharingPolicy.should_suppress_grok_rule(ctx):
+        if not errors or GlobalRuleSharingPolicy.should_suppress_grok_rule(ctx, self.spec):
             return []
         return errors
 
@@ -1163,33 +1518,42 @@ class GrokDedupRuleDelivery(RuleDelivery):
 class CursorDedupRuleDelivery(RuleDelivery):
     """cursor 规则投递：写入后清理已被兼容加载覆盖的 grok 规则，移除后为存活 grok 恢复。"""
 
-    def __init__(self, inner):
+    def __init__(self, inner, spec=None):
         self.inner = inner
+        self.spec = spec or getattr(inner, "spec", DEFAULT_SPEC)
 
     def install(self, adapter, ctx, block_factory) -> None:
         self.inner.install(adapter, ctx, block_factory)
-        grok = GlobalRuleSharingPolicy.installed_grok(ctx)
-        if grok is None or not GlobalRuleSharingPolicy.should_suppress_grok_rule(ctx):
+        grok = GlobalRuleSharingPolicy.installed_grok(ctx, self.spec)
+        if grok is None or not GlobalRuleSharingPolicy.should_suppress_grok_rule(
+            ctx, self.spec
+        ):
             return
-        GlobalRuleSharingPolicy.grok_rule.uninstall(grok, ctx)
-        ctx.notes.append(GlobalRuleSharingPolicy.dedup_note(ctx))
+        removed = GlobalRuleSharingPolicy.grok_rule_for(self.spec).uninstall(grok, ctx)
+        if removed:
+            ctx.notes.append(GlobalRuleSharingPolicy.dedup_note(ctx, self.spec))
 
     def uninstall(self, adapter, ctx) -> None:
-        self.inner.uninstall(adapter, ctx)
-        grok = GlobalRuleSharingPolicy.installed_grok(ctx)
+        removed = self.inner.uninstall(adapter, ctx)
+        if not removed:
+            # Cursor 块仍保留（残缺/不可判定）：绝不恢复 grok 规则，也不声称已移除。
+            return
+        grok = GlobalRuleSharingPolicy.installed_grok(ctx, self.spec)
         if grok is None:
             return
         block_factory = getattr(ctx, "block_factory", None)
         if block_factory is None:
             ctx.notes.append(
-                f"提示: 无法为仍安装的 grok 恢复 {GlobalRuleSharingPolicy.grok_rule.path(ctx)}"
-                "（缺少守则块生成器）；请重新运行 install.py --client grok。"
+                f"提示: 无法为仍安装的 grok 恢复 "
+                f"{GlobalRuleSharingPolicy.grok_rule_for(self.spec).path(ctx)}"
+                f"（缺少守则块生成器）；请重新运行 install.py --client grok "
+                f"--tool {self.spec.tool}。"
             )
             return
-        grok_rule = GlobalRuleSharingPolicy.grok_rule
+        grok_rule = GlobalRuleSharingPolicy.grok_rule_for(self.spec)
         grok_rule.install(grok, ctx, block_factory)
         if grok_rule.verify(grok, ctx) == []:
-            ctx.notes.append(GlobalRuleSharingPolicy.recovery_note(ctx))
+            ctx.notes.append(GlobalRuleSharingPolicy.recovery_note(ctx, self.spec))
 
     def verify(self, adapter, ctx) -> list:
         return self.inner.verify(adapter, ctx)
@@ -1199,11 +1563,11 @@ class CursorDedupRuleDelivery(RuleDelivery):
 
 
 class InstallContext:
-    """一次安装/卸载运行共享的路径、解释器与决策上下文。"""
+    """一次安装/卸载运行共享的路径、解释器与决策上下文（绑定单一 ProductSpec）。"""
 
     def __init__(self, *, dest, repo_root, skill_md, references_dir, engine_path,
                  hook_script_source, template_path, py_bin, hook_mode, shell,
-                 notes, registry):
+                 notes, registry, spec=None):
         self.dest = dest
         self.repo_root = repo_root
         self.skill_md = skill_md
@@ -1216,6 +1580,7 @@ class InstallContext:
         self.shell = shell
         self.notes = notes
         self.registry = registry
+        self.spec = spec or DEFAULT_SPEC
         self.selected = ()
         self.state_dir = None
         self.watermark_dir = None
@@ -1250,35 +1615,47 @@ class ClientAdapter(ABC):
             return False
         return Path.home().joinpath(*self.host_marker.split("/")).exists()
 
-    def dest_marker_path(self, ctx) -> Path:
-        """`--dest` 模式下每客户端的安装标记（共享技能根无法按客户端区分）。"""
-        return ctx.dest / self.name / ".topicdock-installed"
+    def dest_marker_path(self, ctx, spec=None) -> Path:
+        """`--dest` 模式下每客户端、每产品的安装标记（共享技能根无法按客户端区分）。"""
+        spec = spec_for(ctx, spec)
+        return ctx.dest / self.name / f".{spec.managed_by}-installed"
+
+    def detect_installed(self, ctx, spec=None) -> bool:
+        spec = spec_for(ctx, spec)
+        if ctx.dest is not None:
+            return self.dest_marker_path(ctx, spec).is_file()
+        return (self.skills_root(ctx) / spec.skill_dir_name).is_dir()
 
     def detect_topicdock_installed(self, ctx) -> bool:
-        if ctx.dest is not None:
-            return self.dest_marker_path(ctx).is_file()
-        return (self.skills_root(ctx) / "topicdock").is_dir()
+        """兼容旧方法名：默认检测 topicdock 产品安装状态。"""
+        return self.detect_installed(ctx, DEFAULT_SPEC)
 
     # ----- 安装 -----
     def install(self, ctx, block_factory):
+        spec = spec_for(ctx)
         skill_dir = install_skill_tree(self, ctx)
         if self.installs_command:
             install_command_template(self, ctx)
         self.after_install_artifacts(ctx, skill_dir, block_factory)
-        delivery = self.rule_delivery()
+        delivery = self.rule_delivery(ctx)
         if delivery is not None:
             delivery.install(self, ctx, block_factory)
-        wired = self.install_hooks(ctx, skill_dir) if self.supports_hooks else False
+        wired = (
+            self.install_hooks(ctx, skill_dir)
+            if (self.supports_hooks and spec.installs_hooks)
+            else False
+        )
         if ctx.dest is not None:
-            marker = self.dest_marker_path(ctx)
+            marker = self.dest_marker_path(ctx, spec)
             marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text("topicdock\n", encoding="utf-8")
+            marker.write_text(spec.managed_by + "\n", encoding="utf-8")
         return skill_dir, wired
 
     # ----- 卸载 -----
     def _remove_install_artifacts(self, ctx) -> None:
+        spec = spec_for(ctx)
         if ctx.dest is not None:
-            marker = self.dest_marker_path(ctx)
+            marker = self.dest_marker_path(ctx, spec)
             if marker.is_file():
                 try:
                     marker.unlink()
@@ -1294,29 +1671,30 @@ class ClientAdapter(ABC):
                     f"安装标记 {marker} 不是普通文件且无法移除；"
                     "已保留共享技能树以维持一致性"
                 )
-            shared = ctx.dest / "topicdock"
+            shared = ctx.dest / spec.skill_dir_name
             others = [
                 name
                 for name in ctx.registry
                 if name != self.name
-                and ctx.registry[name].dest_marker_path(ctx).is_file()
+                and ctx.registry[name].dest_marker_path(ctx, spec).is_file()
             ]
             if shared.is_dir() and not others:
                 shutil.rmtree(shared)
             return
-        target = self.skills_root(ctx) / "topicdock"
+        target = self.skills_root(ctx) / spec.skill_dir_name
         if target.is_dir():
             shutil.rmtree(target)
 
     def uninstall(self, ctx) -> None:
+        spec = spec_for(ctx)
         self._remove_install_artifacts(ctx)
         if self.installs_command:
             remove_command_template(self, ctx)
         self.after_uninstall_artifacts(ctx)
-        delivery = self.rule_delivery()
+        delivery = self.rule_delivery(ctx)
         if delivery is not None:
             delivery.uninstall(self, ctx)
-        if self.supports_hooks:
+        if self.supports_hooks and spec.installs_hooks:
             self.uninstall_hooks(ctx)
 
     # ----- 模板钩子（默认无操作） -----
@@ -1326,13 +1704,14 @@ class ClientAdapter(ABC):
     def after_uninstall_artifacts(self, ctx) -> None:
         return None
 
-    def rule_delivery(self):
+    def rule_delivery(self, ctx=None):
+        spec = spec_for(ctx)
         if self.shared_rule_group:
-            return SharedGroupBlockRule(self.shared_rule_group)
+            return SharedGroupBlockRule(self.shared_rule_group, spec)
         return None
 
     def verify_rules(self, ctx) -> list:
-        delivery = self.rule_delivery()
+        delivery = self.rule_delivery(ctx)
         return delivery.verify(self, ctx) if delivery is not None else []
 
     # ----- 钩子槽位（默认无） -----

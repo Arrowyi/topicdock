@@ -14,12 +14,11 @@ from pathlib import Path
 
 from .base import (
     AGENTS_MD_GROUP,
-    CURSOR_RULE_FILE,
-    SENTINEL_BEGIN,
-    SENTINEL_END,
     SHARED_RULE_GROUPS,
     ClientAdapter,
     CursorDedupRuleDelivery,
+    cleanup_legacy_cursor_command,
+    cursor_rule_file,
     cleanup_legacy_cursor_command,
     commands_root_for,
     inject_block,
@@ -27,6 +26,7 @@ from .base import (
     remove_command_template,
     rule_file_for_group,
     skills_root_for,
+    spec_for,
 )
 
 _INVOKE_PREFIX = "- **Invoke**:"
@@ -41,8 +41,9 @@ class CursorAdapter(ClientAdapter):
     def skills_root(self, ctx) -> Path:
         return skills_root_for(ctx, (".cursor", "skills"))
 
-    def rule_delivery(self):
-        return CursorDedupRuleDelivery(CURSOR_RULE_FILE)
+    def rule_delivery(self, ctx=None):
+        spec = spec_for(ctx)
+        return CursorDedupRuleDelivery(cursor_rule_file(spec), spec)
 
     def after_install_artifacts(self, ctx, skill_dir, block_factory) -> None:
         cleanup_legacy_cursor_command(ctx)
@@ -59,23 +60,29 @@ class CursorAdapter(ClientAdapter):
     # ----- 遗留 <cwd>/AGENTS.md 迁移（design C4） -----
 
     def _owns_legacy_block(self, ctx, text: str) -> bool:
-        begin = text.find(SENTINEL_BEGIN)
+        spec = spec_for(ctx)
+        begin_marker = spec.sentinel_begin
+        end_marker = spec.sentinel_end
+        begin = text.find(begin_marker)
         if begin == -1:
             return False
-        end = text.find(SENTINEL_END, begin)
+        end = text.find(end_marker, begin)
         if end == -1:
             return False
-        engine = str(self.skills_root(ctx) / "topicdock" / "scripts" / "topicdock.py")
+        engine = str(
+            self.skills_root(ctx) / spec.skill_dir_name / "scripts" / spec.engine_script_name
+        )
         return any(
             line.startswith(_INVOKE_PREFIX) and engine in line
             for line in text[begin:end].splitlines()
         )
 
     def _migrate_legacy_agents_md(self, ctx) -> None:
-        # --dest 下各客户端共享 <dest>/topicdock 引擎，无法按路径判定归属。
+        # --dest 下各客户端共享 <dest>/<product> 引擎，无法按路径判定归属。
         if ctx.dest is not None:
             return
-        path = rule_file_for_group(AGENTS_MD_GROUP, ctx)
+        spec = spec_for(ctx)
+        path = rule_file_for_group(AGENTS_MD_GROUP, ctx, spec)
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -85,21 +92,23 @@ class CursorAdapter(ClientAdapter):
         peers = [
             name
             for name in SHARED_RULE_GROUPS[AGENTS_MD_GROUP]
-            if ctx.registry[name].detect_topicdock_installed(ctx)
+            if ctx.registry[name].detect_installed(ctx, spec)
         ]
         if not peers:
-            remove_block(path)
+            remove_block(path, spec, ctx.notes)
             ctx.notes.append(
                 f"提示: 已从 {path} 移除 cursor 遗留守则块（cursor 现改用全局规则 "
-                f"{CURSOR_RULE_FILE.path(ctx)}），其余内容保留。"
+                f"{cursor_rule_file(spec).path(ctx)}），其余内容保留。"
             )
             return
         block_factory = getattr(ctx, "block_factory", None)
         if block_factory is None:
             return
-        survivor_skill = ctx.registry[peers[0]].skills_root(ctx) / "topicdock"
-        inject_block(path, block_factory(survivor_skill))
+        survivor_skill = (
+            ctx.registry[peers[0]].skills_root(ctx) / spec.skill_dir_name
+        )
+        inject_block(path, block_factory(survivor_skill), spec, ctx.notes)
         ctx.notes.append(
             f"提示: {path} 中的 cursor 遗留守则块已改指向 {peers[0]} 的已装引擎"
-            f"（cursor 现改用全局规则 {CURSOR_RULE_FILE.path(ctx)}）。"
+            f"（cursor 现改用全局规则 {cursor_rule_file(spec).path(ctx)}）。"
         )

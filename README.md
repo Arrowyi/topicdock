@@ -14,6 +14,10 @@ TopicDock changes the unit of memory from the client-bound **session** to a **to
 
 The engine uses only the Python ≥ 3.9 standard library, with no third-party dependencies. Its only executable is the single file `scripts/topicdock.py` (alias `td`).
 
+## KnowledgeDock (`kd`)
+
+The same repository also ships **KnowledgeDock** (`kd`, 17 top-level subcommands), a sibling product: a human-first evergreen knowledge base. Every doc is ordinary Markdown (`docs/<slug>.md`) and is the single source of truth — only the guarded `kd` commands (`write` / `capture` / `book` / `merge` / `delete`) may write it, with the local index derived and rebuildable. If you used the legacy knowledge dimension of an old TopicDock store (`~/.topicdock/knowledge/`), `kd migrate-topicdock` migrates it into a kd store without touching the source. Both products install with the same one-line installer — `--tool all` is the default (`--tool topicdock` installs td alone) — and the full `kd` command contract lives in [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md).
+
 ## Highlights & Core Concepts
 
 - **Orthogonal dual-track ledger (`[C/R/Q]` + `[A]`).** The *knowledge & conclusions* track holds confirmed conclusions `[C]`, rejected or overturned options `[R]`, and open questions `[Q]`. The *session actions* track holds stage-level actions `[A]`, each marked `[ ]` to do, `[~]` in progress (a breakpoint), or `[x]` done. There is no lifecycle state machine. As long as a topic is not deleted, it stays active, resumable, and open to revision.
@@ -30,7 +34,7 @@ The engine uses only the Python ≥ 3.9 standard library, with no third-party de
 
 ## Three-Pillar Workflow (Read / Trace / Write)
 
-The agent follows three habits, which the installer wires in as short resident rules. The complete workflow contract is [`SKILL.md`](SKILL.md).
+The agent follows three habits, which the installer wires in as short resident rules. The complete workflow contract is [`SKILL.md`](tools/topicdock/SKILL.md).
 
 - **Read (mount a topic).** The agent mounts a topic via `td use`, `td match`, or `/topicdock` when it opens a session's first topic, when you name a topic, or when you switch topics. Later turns in the same session and role talk directly, with zero repeated lookups. After context compaction, the agent recovers the topic from the `⚓` line of its previous message.
 - **Trace (go to the evidence).** Before answering questions about an existing `[C]`, `[R]`, `[Q]`, or `[A]` item, the agent runs `td trace <topic_id> <item_id>` to pull the full historical evidence from `hops/hop-NNN.md` instead of guessing from a one-line summary.
@@ -49,7 +53,7 @@ td save --stdin --json --amend < payload.json   # same-session increment: update
 - `--store-dir <dir>`: use this store directory explicitly.
 - `--workspace <dir>`: override the starting point of store resolution (default: the current directory).
 
-See [`SKILL.md`](SKILL.md) for the complete agent workflow contract, and [`references/cli-contract.md`](references/cli-contract.md) for all 14 top-level + 7 `td k` subcommands, JSON payload/output schemas, and exit codes `0–7`.
+See [`SKILL.md`](tools/topicdock/SKILL.md) for the complete agent workflow contract, and [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md) for all 13 top-level subcommands, JSON payload/output schemas, and exit codes `0–7`.
 
 ## The /topicdock Command
 
@@ -77,7 +81,7 @@ When TopicDock is installed for a host with hook support (OpenCode V2 via a thin
 - **Steady state costs nothing.** When no other window changed your mounted entities, the probe returns 0 bytes and injects nothing — 0 injected tokens, 0 extra tool steps, no prompt-cache invalidation. The OpenCode plugin bridge is bounded at 500ms.
 - **On a change, one ID-only pointer.** A single `[TopicDock sync] …` line (≤600 characters) is injected. It carries only validated IDs (topic/hop/item/knowledge ids) — never stored prose, never CAS credentials — plus the authoritative command to rerun, e.g. `auth-refactor advanced H001->H005 -> td use auth-refactor --trace auto`. The agent runs that remount in the same turn and continues on fresh premises.
 - **Fail-open everywhere.** A deleted script, a missing interpreter, lock contention, a busy store, or a corrupt database all exit 0 and inject nothing; a prompt is never blocked by TopicDock. Hook state is advisory: `td doctor` reports installed-hook health in its top-level `sync_hook` check (missing-script / stale-config diagnostics) without changing the exit code.
-- **Cursor has no pre-prompt injection capability** (Layer-1 fallback): on Cursor, freshness relies on the workflow discipline in [`SKILL.md`](SKILL.md) alone — no `td` behavior differs.
+- **Cursor has no pre-prompt injection capability** (Layer-1 fallback): on Cursor, freshness relies on the workflow discipline in [`SKILL.md`](tools/topicdock/SKILL.md) alone — no `td` behavior differs.
 - **TRAE note:** hooks may require a local/permitted run mode to read the store and write watermarks; fresh or subagent sessions with no recorded watermark inject nothing. `td doctor`'s `sync_hook` check surfaces missing-script or stale diagnostics — the mitigation is diagnostic visibility, not silent failure.
 
 ## Installation
@@ -103,7 +107,7 @@ python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|gr
 
 `install.py` does the following:
 
-1. Copies `SKILL.md`, `references/`, and the engine (`scripts/topicdock.py` + the sync-hook probe `scripts/topicdock_hook.py`) into the client's skill directory.
+1. Copies `tools/topicdock/SKILL.md`, `tools/topicdock/references/`, and the engine (`scripts/topicdock.py` + the sync-hook probe `scripts/topicdock_hook.py`) into the client's skill directory.
 2. Idempotently injects the resident wake-up rule block into `<cwd>/CLAUDE.md` (`claude`) or `<cwd>/AGENTS.md` (`opencode` / `codex`; `<cwd>/.trae/rules/topicdock.md` for `trae` / `trae-cn`, shared by both TRAE builds), or writes a user-global rule file: `~/.cursor/rules/topicdock.mdc` (`cursor`, `alwaysApply: true`) / `~/.grok/rules/topicdock.md` (`grok`, deduplicated against the cursor rule).
 3. Installs the `/topicdock` command file for `claude` and `opencode` (see the table below). `--dest <dir>` installs somewhere other than the default client locations, redirects command files to `<dest>/<client>/commands/`, shared rules to `<dest>/rules/` and global rules to `<dest>/<client>/rules/`, and skips creating the global store.
 4. For hook-capable clients, wires the sync hooks (OpenCode plugin directory with the recorded interpreter/script paths; TRAE `~/.trae[-cn]/hooks.json` `SessionStart` + `UserPromptSubmit` entries, idempotent JSON merge) — unless `--no-hooks`; every hook command ends with `; exit 0` so it can never block a prompt.
@@ -203,7 +207,8 @@ The store is made of ordinary files, so any backup or sync tool works on it. `to
 
 ## Documentation
 
-- [`SKILL.md`](SKILL.md): the resident rules and the complete workflow contract for the main agent
-- [`references/markdown-spec.md`](references/markdown-spec.md): exact syntax of `topics/<id>.md` and `hops/hop-NNN.md`, escaping rules, and cold-rebuild invariants
-- [`references/cli-contract.md`](references/cli-contract.md): all 14 top-level + 7 `td k` subcommands, JSON input/output schemas, exit codes `0–7`, the `STALE_BASE` absorption protocol, the sync-hook/probe contract, and the multi-client installer flags
+- [`SKILL.md`](tools/topicdock/SKILL.md): the resident rules and the complete workflow contract for the main agent
+- [`references/markdown-spec.md`](tools/topicdock/references/markdown-spec.md): exact syntax of `topics/<id>.md` and `hops/hop-NNN.md`, escaping rules, and cold-rebuild invariants
+- [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md): all 13 top-level subcommands, JSON input/output schemas, exit codes `0–7`, the `STALE_BASE` absorption protocol, the sync-hook/probe contract, and the multi-client installer flags
+- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md): the `kd` command contract — all 17 subcommands, flags, JSON schemas, and exit codes
 - [`README.zh-CN.md`](README.zh-CN.md): this page in Simplified Chinese

@@ -14,6 +14,10 @@ TopicDock 把记忆的单位从客户端绑定的「会话」换成你自己拥�
 
 引擎只用 Python ≥ 3.9 标准库，没有第三方依赖；唯一的可执行文件是单文件 `scripts/topicdock.py`（别名 `td`）。
 
+## KnowledgeDock（`kd`）
+
+同一仓库还内置姊妹产品 **KnowledgeDock**（`kd`，17 个顶层子命令）：一个「人读优先」的常青知识库。每篇文档都是普通 Markdown（`docs/<slug>.md`），是唯一事实源——只允许经带守卫的 `kd` 命令（`write` / `capture` / `book` / `merge` / `delete`）写入，本地索引为派生物、可重建。若你用过旧版 TopicDock 库中的知识维（`~/.topicdock/knowledge/`），`kd migrate-topicdock` 会将其迁移到 kd 库，且绝不改动遗留源目录。两个产品共用同一条一键安装命令（`--tool all` 为默认；`--tool topicdock` 只装 td），完整 `kd` 命令契约见 [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md)。
+
 ## 核心特性与概念
 
 - **正交双轨账本（`[C/R/Q]` + `[A]`）**：认知与定论轨记录已拍板结论 `[C]`、已排除或被推翻的方案 `[R]`、待决问题 `[Q]`；行动与进展轨记录会话级阶段行动 `[A]`（`[ ]` 待办 / `[~]` 进行中断点 / `[x]` 已完成）。没有任何生命周期状态机，主题只要没删除，就永远平权、随时可续、随时可推翻。
@@ -30,7 +34,7 @@ TopicDock 把记忆的单位从客户端绑定的「会话」换成你自己拥�
 
 ## 三支柱工作流（Read / Trace / Write）
 
-Agent 遵循三条习惯，安装器会把它们作为简短的常驻守则注入。完整的工作流契约见 [`SKILL.md`](SKILL.md)。
+Agent 遵循三条习惯，安装器会把它们作为简短的常驻守则注入。完整的工作流契约见 [`SKILL.md`](tools/topicdock/SKILL.md)。
 
 - **Read（挂载主题）**：Agent 在会话开启首个话题、你点名某个主题或你切换主题时，通过 `td use`、`td match` 或 `/topicdock` 挂载主题。同一会话同一角色的后续轮次直接对话，0 次重复查库；上下文压缩后，凭上一条消息中的 `⚓` 行恢复主题。
 - **Trace（追根溯源）**：回答关于已有 `[C]`、`[R]`、`[Q]` 或 `[A]` 条目的问题之前，Agent 会先运行 `td trace <topic_id> <item_id>`，从 `hops/hop-NNN.md` 拉取完整的历史证据，而不是凭一句话摘要臆测。
@@ -49,7 +53,7 @@ td save --stdin --json --amend < payload.json   # 同会话增量：原地更新
 - `--store-dir <dir>`：显式指定库目录。
 - `--workspace <dir>`：覆盖寻址起点（默认当前目录）。
 
-完整的 Agent 工作流契约见 [`SKILL.md`](SKILL.md)；全部 14 个顶层 + 7 个 `td k` 子命令、JSON 载荷/输出 Schema 与退出码 `0–7` 见 [`references/cli-contract.md`](references/cli-contract.md)。
+完整的 Agent 工作流契约见 [`SKILL.md`](tools/topicdock/SKILL.md)；全部 13 个顶层子命令、JSON 载荷/输出 Schema 与退出码 `0–7` 见 [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md)。
 
 ## /topicdock 单命令入口
 
@@ -77,7 +81,7 @@ td save --stdin --json --amend < payload.json   # 同会话增量：原地更新
 - **稳态零开销**：当没有其他窗口改动你挂载的实体时，探针返回 0 字节、不注入任何内容——0 注入 token、0 额外工具步骤、不破坏 prompt 缓存。OpenCode 插件桥接上限 500ms。
 - **有变化时只注入一条仅含 ID 的指针**：注入一行 `[TopicDock sync] …`（≤600 字符），只携带经校验的 ID（主题/跳/条目/知识 id）——绝不携带存储正文，绝不携带 CAS 凭证——并附上应重跑的权威命令，例如 `auth-refactor advanced H001->H005 -> td use auth-refactor --trace auto`。Agent 会在同一轮内执行该重挂载，在新鲜前提下继续。
 - **处处 fail-open**：脚本被删、解释器缺失、锁争用、存储忙、数据库损坏——一律退出码 0 且不注入任何内容；TopicDock 永远不会阻塞 prompt。钩子状态是咨询性的：`td doctor` 在顶层 `sync_hook` 检查中报告已装钩子的健康状态（缺脚本/配置失效诊断），且不改变退出码。
-- **Cursor 没有注入前提示的能力**（Layer-1 回退）：在 Cursor 上，新鲜度只依赖 [`SKILL.md`](SKILL.md) 中的工作流纪律本身；`td` 的行为不因客户端而异。
+- **Cursor 没有注入前提示的能力**（Layer-1 回退）：在 Cursor 上，新鲜度只依赖 [`SKILL.md`](tools/topicdock/SKILL.md) 中的工作流纪律本身；`td` 的行为不因客户端而异。
 - **TRAE 说明**：钩子可能需要本地/受许可的运行模式才能读取存储并写入水位；全新或子代理会话没有已记录的水位时不会注入任何内容。`td doctor` 的 `sync_hook` 检查会给出缺脚本或配置失效的诊断——缓解手段是诊断可见性，而非静默失败。
 
 ## 安装指南
@@ -103,7 +107,7 @@ python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|gr
 
 `install.py` 会依次完成：
 
-1. 把 `SKILL.md`、`references/` 和引擎（`scripts/topicdock.py` + 同步钩子探针 `scripts/topicdock_hook.py`）复制到对应客户端的技能目录。
+1. 把 `tools/topicdock/SKILL.md`、`tools/topicdock/references/` 和引擎（`scripts/topicdock.py` + 同步钩子探针 `scripts/topicdock_hook.py`）复制到对应客户端的技能目录。
 2. 向 `<cwd>/CLAUDE.md`（`claude`）或 `<cwd>/AGENTS.md`（`opencode` / `codex`；`trae` / `trae-cn` 为 `<cwd>/.trae/rules/topicdock.md`，两个 TRAE 构建共享）幂等注入常驻唤醒守则块；`cursor` / `grok` 则写入用户级全局守则文件：`~/.cursor/rules/topicdock.mdc`（`alwaysApply: true`）/ `~/.grok/rules/topicdock.md`（与 cursor 守则去重）。
 3. 为 `claude` 与 `opencode` 安装 `/topicdock` 命令文件（见下表）。`--dest <dir>` 表示装到默认客户端位置之外的目录，同时把命令文件根重定向到 `<dest>/<client>/commands/`、共享守则重定向到 `<dest>/rules/`、全局守则重定向到 `<dest>/<client>/rules/`，并跳过全局库的创建。
 4. 为支持钩子的客户端接线同步钩子（OpenCode 插件目录并记录解释器/脚本绝对路径；TRAE `~/.trae[-cn]/hooks.json` 的 `SessionStart` + `UserPromptSubmit` 条目，幂等 JSON 合并）——除非给定 `--no-hooks`；每条钩子命令都以 `; exit 0` 结尾，绝不会阻塞 prompt。
@@ -203,7 +207,8 @@ TopicDock v1 面向 macOS / Linux。Windows 用户请在 WSL 中运行一键安�
 
 ## 延伸文档
 
-- [`SKILL.md`](SKILL.md)：常驻 3 行唤醒守则与主 Agent 完整工作流契约
-- [`references/markdown-spec.md`](references/markdown-spec.md)：`topics/<id>.md` 与 `hops/hop-NNN.md` 的精确语法、转义规则与冷重建不变量
-- [`references/cli-contract.md`](references/cli-contract.md)：14 个顶层 + 7 个 `td k` 子命令参数、JSON 输入/输出 Schema、退出码（`0–7`）、`STALE_BASE` 吸收协议、同步钩子/探针契约与多客户端安装器参数
+- [`SKILL.md`](tools/topicdock/SKILL.md)：常驻 3 行唤醒守则与主 Agent 完整工作流契约
+- [`references/markdown-spec.md`](tools/topicdock/references/markdown-spec.md)：`topics/<id>.md` 与 `hops/hop-NNN.md` 的精确语法、转义规则与冷重建不变量
+- [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md)：13 个顶层子命令参数、JSON 输入/输出 Schema、退出码（`0–7`）、`STALE_BASE` 吸收协议、同步钩子/探针契约与多客户端安装器参数
+- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md)：`kd` 命令契约——全部 17 个子命令、参数、JSON Schema 与退出码
 - [`README.md`](README.md)：本页的英文版

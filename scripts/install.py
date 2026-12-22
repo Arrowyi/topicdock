@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
-"""TopicDock 跨客户端安装脚本（registry 驱动）。
+"""TopicDock / KnowledgeDock 双产品跨客户端安装脚本（registry + ProductSpec 驱动）。
 
-`adapters.ADAPTER_REGISTRY` 是客户端元数据的单一事实源；本文件负责：
-解析 `--client`（单值 / 逗号列表 / `auto` / `all`）、构建安装上下文、
-编排安装/升级/卸载、维护 `<state_dir>/managed-hooks.json`、执行白名单水位 GC、
-建立 `td` 软链，并在无 `--dest` 时初始化全局库。
+`adapters.ADAPTER_REGISTRY` 是 7 个客户端元数据的单一事实源，`adapters.product.PRODUCT_SPECS`
+是两个产品（topicdock / knowledgedock）元数据的单一事实源；本文件负责：
+- `--tool topicdock|knowledgedock|all`（默认 `all`；all 先装 knowledgedock，kd 失败即中止，
+  绝不触碰 topicdock）；`--uninstall --tool X`；
+- 解析 `--client`（单值 / 逗号列表 / `auto` / `all`）、构建安装上下文（绑定单一产品 spec）、
+  编排安装/升级/卸载、维护 `<state_dir>/managed-hooks.json`（仅 topicdock 接线钩子）、
+  执行白名单水位 GC、建立产品软链（`td` / `kd`）、在无 `--dest` 时初始化全局库；
+- 每个产品技能目录写入 `.managed-manifest.json`（路径 + SHA-256），升级按 manifest/SHA 或
+  首次升级的精确退役路径 + 哨兵/内容哈希淘汰旧受管文件，绝不删除外来或用户已改文件；
+- 产品独立哨兵块（`<!-- topicdock:begin/end -->` / `<!-- knowledgedock:begin/end -->`），
+  安装/卸载一个产品时另一产品的哨兵块、技能目录、钩子与软链保持字节不变；
+- `--tool topicdock` 单独运行且存在 `~/.topicdock/knowledge/` 但未安装 kd 时输出醒目警告
+  （非致命），指向 `--tool all` / `kd migrate-topicdock`。
 
-客户端契约（路径定义见 `adapters/`；共 7 个客户端）：
-- claude   → ~/.claude/skills/topicdock   + ~/.claude/commands/topicdock.md + <cwd>/CLAUDE.md
-- opencode → ~/.config/opencode/skills/topicdock + 命令模板 + <cwd>/AGENTS.md（agents_md 组）
-- cursor   → ~/.cursor/skills/topicdock   + 用户全局 ~/.cursor/rules/topicdock.mdc（`alwaysApply: true`；
-             遗留 cursor 自有 <cwd>/AGENTS.md 块自动迁移；遗留命令清理）
-- codex    → <cwd>/.agents/skills/topicdock + <cwd>/AGENTS.md（agents_md 组，现仅 opencode + codex）
-- trae     → ~/.trae/skills/topicdock     + 命令模板 + <cwd>/.trae/rules/topicdock.md（trae_rules 组）
-             + ~/.trae/hooks.json（SessionStart + UserPromptSubmit）
-- trae-cn  → 同 trae，根为 ~/.trae-cn
-- grok     → ~/.grok/skills/topicdock     + ~/.grok/rules/topicdock.md（cursor 规则存在且 Grok CLI
-             `[compat.cursor] rules` 确认启用时跳过/去重）
-
-- `--dest <dir>` 完整重定向：技能 `<dir>/topicdock`、命令 `<dir>/<client>/commands/`、
-  钩子 `<dir>/<client>/hooks.json`（指向 `<dir>/topicdock/scripts/topicdock_hook.py`）、
-  清单 `<dir>/managed-hooks.json`；真实 HOME 不被触碰、跳过全局库初始化。
-  全局规则落 `<dir>/<client>/rules/`（`cursor/rules/topicdock.mdc`、`grok/rules/topicdock.md`，
-  grok 配置读取 `<dir>/grok/config.toml`），共享项目规则落 `<dir>/rules/`。
-- 技能目录同时复制 `topicdock.py` 与独立钩子 `topicdock_hook.py`（引擎保留 0o755）。
-- 钩子接线同意：显式 `--client` 安装默认接线，`--no-hooks` 关闭；`--upgrade-only`
-  保留既有钩子状态（绝不静默新增，并提示 `--with-hooks`）。
-- 清单维护与 GC 均 fail-open：OSError 降级为一行提示，退出码不变。
-- `--verify` 除 doctor --json 外还检查已装客户端的全局规则文件（cursor/grok）。
-- 退出码 0 成功 / 1 目标不可写 / 2 参数错误。
+退出码 0 成功 / 1 目标不可写 / 2 参数错误。
 """
 
 from __future__ import annotations
@@ -48,32 +35,33 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from adapters import ADAPTER_REGISTRY, CLIENT_NAMES  # noqa: E402
-from adapters.base import (  # noqa: E402
-    SENTINEL_BEGIN,
-    SENTINEL_END,
-    InstallContext,
+from adapters import (  # noqa: E402
+    ADAPTER_REGISTRY,
+    CLIENT_NAMES,
+    INSTALL_TOOL_ORDER,
+    PRODUCT_NAMES,
+    PRODUCT_SPECS,
 )
+from adapters.base import InstallContext  # noqa: E402
 
 _CLIENT_NAMES = CLIENT_NAMES
-# 兼容旧属性名（外部脚本可能读取）；值由注册表派生，不再硬编码。
+# 兼容旧属性名（外部脚本可能读取）；值由注册表/spec 派生，不再硬编码。
 CLIENTS = tuple(_CLIENT_NAMES)
 
-_SKILL_MD = _REPO_ROOT / "SKILL.md"
-_REFERENCES_DIR = _REPO_ROOT / "references"
-_ENGINE = _REPO_ROOT / "scripts" / "topicdock.py"
-_HOOK_SCRIPT = _REPO_ROOT / "scripts" / "topicdock_hook.py"
+_TD_SPEC = PRODUCT_SPECS["topicdock"]
+_KD_SPEC = PRODUCT_SPECS["knowledgedock"]
+_SKILL_MD = _TD_SPEC.skill_md
+_REFERENCES_DIR = _TD_SPEC.references_dir
+_ENGINE = _TD_SPEC.engine_path
+_HOOK_SCRIPT = _TD_SPEC.hook_script_source
+_TEMPLATE = _TD_SPEC.template_path
 _BUILD = _REPO_ROOT / "scripts" / "build.py"
-_TEMPLATE = _REPO_ROOT / "scripts" / "templates" / "topicdock-command.md"
 
 EXIT_OK = 0
 EXIT_UNWRITABLE = 1
 EXIT_USAGE = 2
 
-_EXIT_CODE_LINE = (
-    "td exit codes: 0=OK / 1=ERROR / 2=USAGE_ERROR / 3=UNINITIALIZED_STORE / "
-    "4=STALE_BASE / 5=NOT_FOUND / 6=SCHEMA_VERSION / 7=INVALID_INPUT(incl. UNDO_BLOCKED)"
-)
+_EXIT_CODE_LINE = _TD_SPEC.exit_code_line
 
 _WATERMARK_FILE_RE = re.compile(r"^[a-z0-9-]+-[0-9a-f]{16}\.json$")
 _WATERMARK_LOCK_RE = re.compile(r"^[a-z0-9-]+-[0-9a-f]{16}\.json\.lock$")
@@ -89,6 +77,35 @@ class Unwritable(Exception):
 
 class UsageError(Exception):
     """参数/选择错误 → 退出码 2。"""
+
+
+def _effective_paths(spec) -> dict:
+    """产品资产路径；topicdock 绑定模块属性（保留既有 monkeypatch 契约）。"""
+    if spec.tool == _TD_SPEC.tool:
+        return {
+            "skill_md": _SKILL_MD,
+            "references_dir": _REFERENCES_DIR,
+            "engine_path": _ENGINE,
+            "hook_script_source": _HOOK_SCRIPT,
+            "template_path": _TEMPLATE,
+        }
+    return {
+        "skill_md": spec.skill_md,
+        "references_dir": spec.references_dir,
+        "engine_path": spec.engine_path,
+        "hook_script_source": spec.hook_script_source,
+        "template_path": spec.template_path,
+    }
+
+
+def _resolve_tools(tool_arg: str) -> list:
+    if tool_arg == "all":
+        return list(INSTALL_TOOL_ORDER)
+    if tool_arg not in PRODUCT_SPECS:
+        raise UsageError(
+            f"非法 --tool 值: {tool_arg}（可选 topicdock | knowledgedock | all）"
+        )
+    return [tool_arg]
 
 
 # ---------- 状态根 / 水位目录 / GC（与引擎、独立钩子同口径） ----------
@@ -171,62 +188,73 @@ def _gc_watermarks(state_dir=None, watermark_dir=None, now=None) -> dict:
 # ---------- 守则块（保留 install.py 模块属性契约） ----------
 
 
-def _wakeup_rules() -> list[str]:
-    """Extract the 3 resident wakeup rules from SKILL.md (single source of truth)."""
+def _wakeup_rules(spec=None) -> list:
+    """Extract the 3 resident wakeup rules from the product's SKILL.md."""
+    spec = spec or _TD_SPEC
+    skill_md = _effective_paths(spec)["skill_md"]
     try:
-        text = _SKILL_MD.read_text(encoding="utf-8")
+        text = Path(skill_md).read_text(encoding="utf-8")
     except OSError as exc:
         raise SystemExit(
-            f"Cannot read {_SKILL_MD}: {exc}; cannot extract the 3 resident wakeup rules."
+            f"Cannot read {skill_md}: {exc}; cannot extract the 3 resident wakeup rules."
         ) from exc
-    prefixes = (
-        "- **TopicDock Read (Mount)**:",
-        "- **TopicDock Trace (Lineage)**:",
-        "- **TopicDock Write (Distill)**:",
-    )
+    prefixes = spec.wakeup_anchors
     rules = []
     for line in text.splitlines():
         if line.startswith(prefixes):
             rules.append(line)
     if len(rules) != 3:
         raise SystemExit(
-            f"Failed to extract exactly 3 resident wakeup rules from {_SKILL_MD} "
+            f"Failed to extract exactly 3 resident wakeup rules from {skill_md} "
             f"(found {len(rules)}); check the anchor prefixes."
         )
     return rules
 
 
-def _guideline_block(engine_path: Path) -> str:
-    """Full guideline block: 3 wakeup rules + one td invoke line + one exit-code line."""
-    rules = _wakeup_rules()
+def _guideline_block(engine_path: Path, spec=None) -> str:
+    """Full guideline block: 3 wakeup rules + one invoke line + one exit-code line."""
+    spec = spec or _TD_SPEC
+    rules = _wakeup_rules(spec)
     lines = [
-        SENTINEL_BEGIN,
-        "## TopicDock Resident Rules (auto-injected by scripts/install.py; do not edit manually)",
+        spec.sentinel_begin,
+        spec.rules_heading,
         *rules,
         (
-            f"- **Invoke**: `python3 {engine_path} <subcommand> …` (alias `td`); "
-            "see skill `references/cli-contract.md` for the 14 top-level subcommands + 7 `td k` subcommands and JSON payload/output contracts."
+            f"- **Invoke**: `python3 {engine_path} <subcommand> …` (alias `{spec.command}`); "
+            f"see skill `{spec.cli_contract_reference}` for the {spec.subcommand_summary} "
+            "and JSON payload/output contracts."
         ),
-        f"- **Exit codes**: {_EXIT_CODE_LINE}",
-        SENTINEL_END,
+        f"- **Exit codes**: {spec.exit_code_line}",
+        spec.sentinel_end,
     ]
     return "\n".join(lines) + "\n"
 
 
-# ---------- 构建 / 全局库 / td 软链 ----------
+def _make_block_factory(spec):
+    return lambda target: _guideline_block(
+        target / "scripts" / spec.engine_script_name, spec
+    )
 
 
-def _ensure_engine() -> None:
+# ---------- 构建 / 全局库 / 产品软链 ----------
+
+
+def _ensure_engine(spec=None) -> None:
     """构建产物缺失时以本文件解释器自动运行 scripts/build.py。"""
-    if _ENGINE.is_file():
+    spec = spec or _TD_SPEC
+    engine = _effective_paths(spec)["engine_path"]
+    if engine.is_file():
         return
-    subprocess.run([sys.executable, str(_BUILD)], check=True)
-    if not _ENGINE.is_file():
-        raise SystemExit("构建产物 scripts/topicdock.py 生成失败")
+    subprocess.run(
+        [sys.executable, str(_BUILD), "--tool", spec.tool], check=True
+    )
+    if not engine.is_file():
+        raise SystemExit(f"构建产物 {spec.engine_output_rel} 生成失败")
 
 
-def _init_global_store(engine_path: Path, notes: list[str]) -> None:
+def _init_global_store(engine_path: Path, notes: list, spec=None) -> None:
     """以本次已装引擎副本执行 `init --scope global`（幂等，失败降级为提示）。"""
+    spec = spec or _TD_SPEC
     try:
         proc = subprocess.run(
             [sys.executable, str(engine_path), "init", "--scope", "global"],
@@ -239,7 +267,7 @@ def _init_global_store(engine_path: Path, notes: list[str]) -> None:
         )
         return
     if proc.returncode == 0:
-        notes.append(f"已初始化全局库：{Path.home() / '.topicdock'}")
+        notes.append(f"已初始化全局库：{Path.home() / spec.store_dir_name}")
         return
     detail = (proc.stderr or proc.stdout or "").strip().splitlines()
     suffix = f"（{detail[-1]}）" if detail else ""
@@ -249,59 +277,76 @@ def _init_global_store(engine_path: Path, notes: list[str]) -> None:
     )
 
 
-def _ensure_td_symlink(engine_targets: list[Path], notes: list[str]) -> None:
-    """~/.local/bin 可写时建 `td` 符号链接；否则打印 alias 指引一行。"""
+def _ensure_symlink(engine_targets: list, notes: list, spec=None) -> None:
+    """~/.local/bin 可写时建产品命令符号链接；否则打印 alias 指引一行。"""
+    spec = spec or _TD_SPEC
     candidates = [target for target in engine_targets if target.is_file()]
     if not candidates:
         return
     target = candidates[0]
     bin_dir = Path.home() / ".local" / "bin"
-    link = bin_dir / "td"
+    link = bin_dir / spec.command
     try:
         bin_dir.mkdir(parents=True, exist_ok=True)
         if link.is_symlink():
             try:
-                resolves_to_topicdock = any(
+                resolves_to_product = any(
                     link.resolve() == candidate.resolve() for candidate in candidates
                 )
             except OSError:
-                resolves_to_topicdock = False
-            if not resolves_to_topicdock:
+                resolves_to_product = False
+            if not resolves_to_product:
                 notes.append(
-                    f"提示: {link} 已存在且不指向 TopicDock，未接管；"
-                    f"请手动添加别名: alias td='python3 {target}'"
+                    f"提示: {link} 已存在且不指向 {spec.display_name}，未接管；"
+                    f"请手动添加别名: alias {spec.command}='python3 {target}'"
                 )
                 return
         elif link.exists():
             notes.append(
                 f"提示: {link} 已存在（非符号链接），未接管；"
-                f"请手动添加别名: alias td='python3 {target}'"
+                f"请手动添加别名: alias {spec.command}='python3 {target}'"
             )
             return
         if link.is_symlink() or link.exists():
             link.unlink()
         os.symlink(target, link)
     except OSError as exc:
-        notes.append(f"提示: 无法建立 {link}（{exc}）；请手动添加别名: alias td='python3 {target}'")
+        notes.append(
+            f"提示: 无法建立 {link}（{exc}）；请手动添加别名: "
+            f"alias {spec.command}='python3 {target}'"
+        )
 
 
-def _td_symlink_points_to_topicdock() -> bool:
-    link = Path.home() / ".local" / "bin" / "td"
+def _symlink_points_to_product(spec) -> bool:
+    link = Path.home() / ".local" / "bin" / spec.command
     if not link.is_symlink():
         return False
     try:
-        return "topicdock" in str(Path(os.readlink(link)))
+        return spec.tool in str(Path(os.readlink(link)))
     except OSError:
         return False
 
 
-def _remove_td_symlink(notes: list[str]) -> None:
-    link = Path.home() / ".local" / "bin" / "td"
+def _remove_symlink(notes: list, spec=None) -> None:
+    spec = spec or _TD_SPEC
+    link = Path.home() / ".local" / "bin" / spec.command
     try:
-        if _td_symlink_points_to_topicdock():
+        if _symlink_points_to_product(spec):
             link.unlink()
     except OSError as exc:
         notes.append(f"提示: 无法移除 {link}: {exc}")
+
+
+def _ensure_td_symlink(engine_targets: list, notes: list) -> None:
+    _ensure_symlink(engine_targets, notes, _TD_SPEC)
+
+
+def _td_symlink_points_to_topicdock() -> bool:
+    return _symlink_points_to_product(_TD_SPEC)
+
+
+def _remove_td_symlink(notes: list) -> None:
+    _remove_symlink(notes, _TD_SPEC)
 
 
 # ---------- 安装清单（fail-open） ----------
@@ -338,7 +383,7 @@ def _save_manifest(path: Path, data: dict) -> None:
     )
 
 
-def _manifest_upsert(ctx: InstallContext, wired: list, notes: list[str]) -> None:
+def _manifest_upsert(ctx: InstallContext, wired: list, notes: list) -> None:
     path = _manifest_path(ctx)
     if not wired and not path.is_file():
         return  # 无钩子客户端不创建空清单
@@ -351,13 +396,14 @@ def _manifest_upsert(ctx: InstallContext, wired: list, notes: list[str]) -> None
             if not (isinstance(entry, dict) and entry.get("client") in replaced)
         ]
         installed_at = _utc_now()
+        hook_name = ctx.spec.hook_script_name or "topicdock_hook.py"
         for client, skill_dir in wired:
             adapter = ADAPTER_REGISTRY[client]
             entries.append(
                 {
                     "client": client,
                     "config_path": str(adapter.hooks_config_path(ctx)),
-                    "hook_script_path": str(skill_dir / "scripts" / "topicdock_hook.py"),
+                    "hook_script_path": str(skill_dir / "scripts" / hook_name),
                     "installed_at": installed_at,
                 }
             )
@@ -368,7 +414,7 @@ def _manifest_upsert(ctx: InstallContext, wired: list, notes: list[str]) -> None
         notes.append(f"提示: 无法写入安装清单 {path}（{exc}）；安装已完成，退出码不变。")
 
 
-def _manifest_remove(ctx: InstallContext, clients, notes: list[str]) -> None:
+def _manifest_remove(ctx: InstallContext, clients, notes: list) -> None:
     path = _manifest_path(ctx)
     try:
         if not path.is_file():
@@ -388,7 +434,7 @@ def _manifest_remove(ctx: InstallContext, clients, notes: list[str]) -> None:
         notes.append(f"提示: 无法更新安装清单 {path}（{exc}）；退出码不变。")
 
 
-def _run_watermark_gc(ctx: InstallContext, notes: list[str]) -> None:
+def _run_watermark_gc(ctx: InstallContext, notes: list) -> None:
     try:
         _gc_watermarks(state_dir=ctx.state_dir, watermark_dir=ctx.watermark_dir)
     except BaseException as exc:  # noqa: BLE001 - fail-open by contract
@@ -398,52 +444,62 @@ def _run_watermark_gc(ctx: InstallContext, notes: list[str]) -> None:
 # ---------- 上下文 / 选择 ----------
 
 
-def _build_context(args, notes: list[str], hook_mode: str) -> InstallContext:
+def _build_context(args, notes: list, hook_mode: str, spec=None) -> InstallContext:
+    spec = spec or _TD_SPEC
+    paths = _effective_paths(spec)
     dest = Path(args.dest).expanduser().resolve() if args.dest else None
     state_dir = dest if dest is not None else resolve_state_dir()
     watermark_dir = (dest / "watermarks") if dest is not None else resolve_watermark_dir()
     ctx = InstallContext(
         dest=dest,
         repo_root=_REPO_ROOT,
-        skill_md=_SKILL_MD,
-        references_dir=_REFERENCES_DIR,
-        engine_path=_ENGINE,
-        hook_script_source=_HOOK_SCRIPT,
-        template_path=_TEMPLATE,
+        skill_md=paths["skill_md"],
+        references_dir=paths["references_dir"],
+        engine_path=paths["engine_path"],
+        hook_script_source=paths["hook_script_source"],
+        template_path=paths["template_path"],
         py_bin=os.path.abspath(sys.executable),
         hook_mode=hook_mode,
         shell=("powershell" if os.name == "nt" else "posix"),
         notes=notes,
         registry=ADAPTER_REGISTRY,
+        spec=spec,
     )
     ctx.state_dir = state_dir
     ctx.watermark_dir = watermark_dir
     return ctx
 
 
-def _installed_clients(ctx: InstallContext) -> list[str]:
+def _installed_clients(ctx: InstallContext) -> list:
+    spec = ctx.spec
     return [
         name
         for name in _CLIENT_NAMES
-        if ADAPTER_REGISTRY[name].detect_topicdock_installed(ctx)
+        if ADAPTER_REGISTRY[name].detect_installed(ctx, spec)
     ]
 
 
-def _available_clients() -> list[str]:
+def _available_clients() -> list:
     return [name for name in _CLIENT_NAMES if ADAPTER_REGISTRY[name].detect_host_installed()]
 
 
-def _not_installed_message() -> str:
-    lines = [
-        "未检测到已安装的 TopicDock 客户端。请带 --client 重新安装，例如：",
-        "  install.py --client auto",
-    ]
+def _not_installed_message(spec=None, combined: bool = False) -> str:
+    if combined:
+        lines = [
+            "未检测到已安装的 TopicDock 客户端（也未检测到 KnowledgeDock 客户端）。"
+            "请带 --client 重新安装，例如："
+        ]
+    else:
+        spec = spec or _TD_SPEC
+        lines = [
+            f"未检测到已安装的 {spec.display_name} 客户端。请带 --client 重新安装，例如："
+        ]
     lines.extend(f"  install.py --client {name}" for name in _CLIENT_NAMES)
     return "\n".join(lines)
 
 
-def _parse_client_list(spec: str) -> list[str]:
-    names: list[str] = []
+def _parse_client_list(spec: str) -> list:
+    names: list = []
     for raw in str(spec).split(","):
         name = raw.strip()
         if not name:
@@ -459,11 +515,12 @@ def _parse_client_list(spec: str) -> list[str]:
     return names
 
 
-def _resolve_selected(spec, ctx: InstallContext, upgrade_only: bool) -> list[str]:
-    if spec:
-        if spec == "all":
+def _resolve_selected(spec, client_spec, ctx: InstallContext, upgrade_only: bool,
+                      installed_override=None) -> list:
+    if client_spec:
+        if client_spec == "all":
             return list(_CLIENT_NAMES)
-        if spec == "auto":
+        if client_spec == "auto":
             found = _available_clients()
             if not found:
                 raise UsageError(
@@ -471,36 +528,75 @@ def _resolve_selected(spec, ctx: InstallContext, upgrade_only: bool) -> list[str
                     "请明确指定 --client <name> 或先安装对应客户端。"
                 )
             return found
-        return _parse_client_list(spec)
+        return _parse_client_list(client_spec)
     if not upgrade_only:
         raise UsageError("需要 --client <name|逗号列表|auto|all>。")
-    installed = _installed_clients(ctx)
+    installed = (
+        installed_override
+        if installed_override is not None
+        else _installed_clients(ctx)
+    )
     if not installed:
-        raise UsageError(_not_installed_message())
+        raise UsageError(_not_installed_message(spec))
     return installed
+
+
+def _select_upgrade_clients(args, notes: list, specs: list) -> list:
+    """`--upgrade-only` 无 `--client` 时的客户端选择。
+
+    单工具：仅该产品已装客户端；`--tool all`：任一产品已装客户端的并集
+    （让旧版仅装 td 的用户升级时先获得 kd）。
+    """
+    ctxs = [(spec, _build_context(args, notes, "preserve", spec)) for spec in specs]
+    if len(specs) == 1:
+        spec, ctx = ctxs[0]
+        installed = _installed_clients(ctx)
+        if not installed:
+            raise UsageError(_not_installed_message(spec))
+        return installed
+    union: list = []
+    for name in _CLIENT_NAMES:
+        if any(
+            ADAPTER_REGISTRY[name].detect_installed(ctx, spec)
+            for spec, ctx in ctxs
+        ):
+            union.append(name)
+    if not union:
+        raise UsageError(_not_installed_message(combined=True))
+    return union
+
+
+def _warn_legacy_knowledge(args, notes: list) -> None:
+    """`--tool topicdock` 单独升级时的遗留知识库警告（非致命）。"""
+    legacy = Path.home() / _TD_SPEC.store_dir_name / "knowledge"
+    if not legacy.exists():
+        return
+    ctx = _build_context(args, notes, "off", _KD_SPEC)
+    if _installed_clients(ctx):
+        return
+    notes.append(
+        f"警告: 检测到遗留知识库目录 {legacy}，但尚未安装 KnowledgeDock（kd）。"
+    )
+    notes.append(
+        "      请运行 install.py --tool all（先安装 kd 再升级 td），"
+        "或先运行 kd migrate-topicdock 迁移知识后再单独升级 TopicDock。"
+    )
 
 
 # ---------- 安装 / 卸载 ----------
 
 
-def install(args, notes: list[str]) -> int:
-    _ensure_engine()
-    if args.with_hooks:
-        hook_mode = "force"
-    elif args.no_hooks:
-        hook_mode = "off"
-    elif args.upgrade_only:
-        hook_mode = "preserve"
-    else:
-        hook_mode = "force"
-    ctx = _build_context(args, notes, hook_mode)
-    block_factory = lambda target: _guideline_block(  # noqa: E731
-        target / "scripts" / "topicdock.py"
-    )
+def _install_product(args, notes: list, spec, hook_mode: str,
+                     upgrade_clients=None) -> None:
+    _ensure_engine(spec)
+    ctx = _build_context(args, notes, hook_mode, spec)
+    block_factory = _make_block_factory(spec)
     ctx.block_factory = block_factory
-    selected = _resolve_selected(args.client, ctx, args.upgrade_only)
+    selected = _resolve_selected(
+        spec, args.client, ctx, args.upgrade_only, installed_override=upgrade_clients
+    )
     ctx.selected = tuple(selected)
-    engine_targets: list[Path] = []
+    engine_targets: list = []
     wired: list = []
     for client in selected:
         adapter = ADAPTER_REGISTRY[client]
@@ -509,16 +605,17 @@ def install(args, notes: list[str]) -> int:
             skill_dir, is_wired = adapter.install(ctx, block_factory)
         except OSError as exc:
             raise Unwritable(f"无法安装 {client}: {exc}") from exc
-        engine_targets.append(skill_dir / "scripts" / "topicdock.py")
+        engine_targets.append(skill_dir / "scripts" / spec.engine_script_name)
         if is_wired:
             wired.append((client, skill_dir))
-    _manifest_upsert(ctx, wired, notes)
-    _run_watermark_gc(ctx, notes)
+    if spec.installs_hooks:
+        _manifest_upsert(ctx, wired, notes)
+        _run_watermark_gc(ctx, notes)
     if ctx.dest is None:
-        _ensure_td_symlink(engine_targets, notes)
+        _ensure_symlink(engine_targets, notes, spec)
         if engine_targets:
-            _init_global_store(engine_targets[0], notes)
-    if args.upgrade_only and not args.with_hooks:
+            _init_global_store(engine_targets[0], notes, spec)
+    if args.upgrade_only and not args.with_hooks and spec.installs_hooks:
         hook_capable = [
             client for client in selected if ADAPTER_REGISTRY[client].supports_hooks
         ]
@@ -526,31 +623,58 @@ def install(args, notes: list[str]) -> int:
             notes.append(
                 "提示: 本次为保留式升级，未改动同步钩子；如需安装/更新钩子请加 --with-hooks。"
             )
+
+
+def install(args, notes: list) -> int:
+    tools = _resolve_tools(args.tool)
+    specs = [PRODUCT_SPECS[name] for name in tools]
+    if args.with_hooks:
+        hook_mode = "force"
+    elif args.no_hooks:
+        hook_mode = "off"
+    elif args.upgrade_only:
+        hook_mode = "preserve"
+    else:
+        hook_mode = "force"
+    upgrade_clients = None
+    if args.client is None and args.upgrade_only:
+        upgrade_clients = _select_upgrade_clients(args, notes, specs)
+    if tools == ["topicdock"]:
+        _warn_legacy_knowledge(args, notes)
+    for spec in specs:
+        notes.append(f"[{spec.tool}] {spec.display_name} ({spec.command})")
+        _install_product(args, notes, spec, hook_mode, upgrade_clients)
+        notes.append(f"[{spec.tool}] {spec.display_name} 安装/升级完成")
     return EXIT_OK
 
 
-def uninstall(args, notes: list[str]) -> int:
-    ctx = _build_context(args, notes, "off")
-    ctx.block_factory = lambda target: _guideline_block(  # noqa: E731
-        target / "scripts" / "topicdock.py"
-    )
-    selected = _resolve_selected(args.client, ctx, False)
-    ctx.selected = tuple(selected)
-    try:
-        for client in selected:
-            ADAPTER_REGISTRY[client].uninstall(ctx)
-    except OSError as exc:
-        raise Unwritable(f"卸载失败: {exc}") from exc
-    hook_clients = [client for client in selected if ADAPTER_REGISTRY[client].supports_hooks]
-    if hook_clients:
-        _manifest_remove(ctx, hook_clients, notes)
-    if ctx.dest is None:
-        _remove_td_symlink(notes)
+def uninstall(args, notes: list) -> int:
+    tools = _resolve_tools(args.tool)
+    for tool in tools:
+        spec = PRODUCT_SPECS[tool]
+        ctx = _build_context(args, notes, "off", spec)
+        ctx.block_factory = _make_block_factory(spec)
+        selected = _resolve_selected(spec, args.client, ctx, False)
+        ctx.selected = tuple(selected)
+        try:
+            for client in selected:
+                ADAPTER_REGISTRY[client].uninstall(ctx)
+        except OSError as exc:
+            raise Unwritable(f"卸载失败: {exc}") from exc
+        if spec.installs_hooks:
+            hook_clients = [
+                client for client in selected if ADAPTER_REGISTRY[client].supports_hooks
+            ]
+            if hook_clients:
+                _manifest_remove(ctx, hook_clients, notes)
+        if ctx.dest is None:
+            _remove_symlink(notes, spec)
     return EXIT_OK
 
 
-def _doctor_engine(engine: Path, dest):
+def _doctor_engine(engine: Path, dest, spec=None):
     """对已装引擎跑 `doctor --json`；`--dest` 模式在完全隔离的临时状态上验证。"""
+    spec = spec or _TD_SPEC
     if dest is None:
         return subprocess.run(
             [sys.executable, str(engine), "doctor", "--json"],
@@ -558,7 +682,7 @@ def _doctor_engine(engine: Path, dest):
         )
     base = Path(tempfile.gettempdir()) / "opencode"
     base.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix="topicdock-verify-", dir=str(base)))
+    tmp = Path(tempfile.mkdtemp(prefix=f"{spec.tool}-verify-", dir=str(base)))
     try:
         # 关键：HOME / XDG_STATE_HOME / TOPICDOCK_WATERMARK_DIR 全部重定向进
         # 一次性目录，并清空会话环境——否则 doctor 的水位 GC 与 sync_hook 咨询项
@@ -576,6 +700,7 @@ def _doctor_engine(engine: Path, dest):
             "OPENCODE_SESSION_ID",
             "TOPICDOCK_SESSION_ID",
             "TOPICDOCK_CLIENT",
+            "KNOWLEDGEDOCK_DIR",
         ):
             env.pop(key, None)
         init = subprocess.run(
@@ -584,7 +709,7 @@ def _doctor_engine(engine: Path, dest):
         )
         if init.returncode != 0:
             return init
-        store = tmp / ".topicdock"
+        store = tmp / spec.store_dir_name
         return subprocess.run(
             [sys.executable, str(engine), "doctor", "--store-dir", str(store), "--json"],
             cwd=str(tmp), capture_output=True, text=True, env=env,
@@ -593,46 +718,73 @@ def _doctor_engine(engine: Path, dest):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _verify(args, notes: list[str]) -> int:
-    ctx = _build_context(args, notes, "off")
-    installed = _installed_clients(ctx)
-    if not installed:
-        notes.append("未检测到已安装的 TopicDock 客户端，无需自检。")
-        return EXIT_OK
-    failed: list[str] = []
-    for client in installed:
-        engine = (
-            ADAPTER_REGISTRY[client].skills_root(ctx)
-            / "topicdock" / "scripts" / "topicdock.py"
-        )
-        if not engine.is_file():
-            failed.append(f"{client}: 未找到已装引擎副本 {engine}")
-        else:
-            try:
-                proc = _doctor_engine(engine, ctx.dest)
-            except (OSError, subprocess.SubprocessError) as exc:
-                failed.append(f"{client}: 自检启动失败（{exc}）")
+def _verify(args, notes: list) -> int:
+    tools = _resolve_tools(args.tool)
+    specs = [PRODUCT_SPECS[name] for name in tools]
+    failed: list = []
+    verified: list = []
+    any_installed = False
+    for spec in specs:
+        ctx = _build_context(args, notes, "off", spec)
+        installed = _installed_clients(ctx)
+        if not installed:
+            continue
+        any_installed = True
+        for client in installed:
+            engine = (
+                ADAPTER_REGISTRY[client].skills_root(ctx)
+                / spec.skill_dir_name / "scripts" / spec.engine_script_name
+            )
+            if not engine.is_file():
+                failed.append(f"{client}: 未找到已装引擎副本 {engine}")
             else:
-                if proc.returncode != 0:
-                    failed.append(f"{client}: doctor --json 非 0（exit {proc.returncode}）")
-        # 全局规则文件自检与引擎自检互相独立：两者都报告。
-        for detail in ADAPTER_REGISTRY[client].verify_rules(ctx):
-            failed.append(f"{client}: {detail}")
+                try:
+                    proc = _doctor_engine(engine, ctx.dest, spec)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    failed.append(f"{client}: 自检启动失败（{exc}）")
+                else:
+                    if proc.returncode != 0:
+                        failed.append(
+                            f"{client}: doctor --json 非 0（exit {proc.returncode}）"
+                        )
+            # 全局规则文件自检与引擎自检互相独立：两者都报告。
+            for detail in ADAPTER_REGISTRY[client].verify_rules(ctx):
+                failed.append(f"{client}: {detail}")
+        verified.append((spec, installed))
     if failed:
         for line in failed:
             sys.stderr.write(f"install: {line}\n")
         return EXIT_UNWRITABLE
-    notes.append(f"自检通过（doctor --json exit 0）: {' '.join(installed)}")
+    if not any_installed:
+        if len(specs) == 1:
+            notes.append(
+                f"未检测到已安装的 {specs[0].display_name} 客户端，无需自检。"
+            )
+        else:
+            notes.append(
+                "未检测到已安装的 TopicDock / KnowledgeDock 客户端，无需自检。"
+            )
+        return EXIT_OK
+    for spec, installed in verified:
+        notes.append(
+            f"自检通过（doctor --json exit 0）[{spec.tool}]: {' '.join(installed)}"
+        )
     return EXIT_OK
 
 
 # ---------- CLI ----------
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="install",
-        description="TopicDock registry-driven multi-client installer/uninstaller",
+        description="TopicDock / KnowledgeDock registry-driven multi-client installer/uninstaller",
+    )
+    parser.add_argument(
+        "--tool",
+        choices=(*PRODUCT_NAMES, "all"),
+        default="all",
+        help="product to install/uninstall: topicdock | knowledgedock | all (default: all)",
     )
     parser.add_argument("--client", default=None, help="<name> | comma list | auto | all")
     parser.add_argument("--dest", default=None, help="redirect every installed path under <dir>")
@@ -657,7 +809,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("install: --with-hooks 与 --no-hooks 不能同时使用\n")
         return EXIT_USAGE
 
-    notes: list[str] = []
+    notes: list = []
     if args.list_clients:
         for name in _CLIENT_NAMES:
             notes.append(name)
@@ -667,11 +819,29 @@ def main(argv: list[str] | None = None) -> int:
         _emit(_available_clients())
         return EXIT_OK
     if args.detect_installed:
-        ctx = _build_context(args, notes, "off")
-        _emit(_installed_clients(ctx))
+        try:
+            tools = _resolve_tools(args.tool)
+        except UsageError as exc:
+            sys.stderr.write(f"install: {exc}\n")
+            return EXIT_USAGE
+        specs = [PRODUCT_SPECS[name] for name in tools]
+        ctxs = [(spec, _build_context(args, notes, "off", spec)) for spec in specs]
+        installed = [
+            name
+            for name in _CLIENT_NAMES
+            if any(
+                ADAPTER_REGISTRY[name].detect_installed(ctx, spec)
+                for spec, ctx in ctxs
+            )
+        ]
+        _emit(installed)
         return EXIT_OK
     if args.verify:
-        code = _verify(args, notes)
+        try:
+            code = _verify(args, notes)
+        except UsageError as exc:
+            sys.stderr.write(f"install: {exc}\n")
+            return EXIT_USAGE
         _emit(notes)
         return code
 
@@ -687,7 +857,7 @@ def main(argv: list[str] | None = None) -> int:
     return code
 
 
-def _emit(notes: list[str]) -> None:
+def _emit(notes: list) -> None:
     for note in notes:
         sys.stdout.write(note + "\n")
 

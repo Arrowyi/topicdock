@@ -24,6 +24,7 @@ from .base import (
     commands_root_for,
     read_json_object,
     skills_root_for,
+    spec_for,
 )
 
 PLUGIN_INDEX_SENTINEL = "// topicdock:plugin-managed"
@@ -49,38 +50,46 @@ class OpenCodeAdapter(ClientAdapter):
     # ----- V2 薄插件 -----
 
     def plugin_dir(self, ctx) -> Path:
+        spec = spec_for(ctx)
         if ctx.dest is not None:
-            return ctx.dest / self.name / "plugins" / "topicdock"
-        return Path.home() / ".config" / "opencode" / "plugins" / "topicdock"
+            return ctx.dest / self.name / "plugins" / spec.managed_by
+        return (
+            Path.home() / ".config" / "opencode" / "plugins" / spec.managed_by
+        )
 
     def hooks_config_path(self, ctx):
         return self.plugin_dir(ctx) / "plugin-config.json"
 
     def hooks_present(self, ctx) -> bool:
-        return read_json_object(self.hooks_config_path(ctx)).get("managed_by") == "topicdock"
+        spec = spec_for(ctx)
+        return read_json_object(self.hooks_config_path(ctx)).get("managed_by") == spec.managed_by
 
     @staticmethod
-    def _is_plugin_owned(path: Path, name: str) -> bool:
+    def _is_plugin_owned(path: Path, name: str, managed_by: str) -> bool:
         if name == "index.js":
             try:
                 return path.read_text(encoding="utf-8").startswith(PLUGIN_INDEX_SENTINEL)
             except (OSError, UnicodeDecodeError):
                 return False
-        return read_json_object(path).get("managed_by") == "topicdock"
+        return read_json_object(path).get("managed_by") == managed_by
 
     def _plugin_config_text(self, ctx, skill_dir: Path) -> str:
+        spec = spec_for(ctx)
         return json.dumps(
             {
                 "v": 1,
-                "managed_by": "topicdock",
+                "managed_by": spec.managed_by,
                 "python_bin": ctx.py_bin,
-                "hook_script": str(skill_dir / "scripts" / "topicdock_hook.py"),
+                "hook_script": str(skill_dir / "scripts" / spec.hook_script_name),
             },
             ensure_ascii=False,
             indent=2,
         ) + "\n"
 
     def install_hooks(self, ctx, skill_dir) -> bool:
+        spec = spec_for(ctx)
+        if not spec.installs_hooks:
+            return False
         if ctx.hook_mode == "off":
             return False
         if ctx.hook_mode == "preserve" and not self.hooks_present(ctx):
@@ -88,9 +97,11 @@ class OpenCodeAdapter(ClientAdapter):
         target = self.plugin_dir(ctx)
         for name in _PLUGIN_FILES:
             path = target / name
-            if path.is_file() and not self._is_plugin_owned(path, name):
+            if path.is_file() and not self._is_plugin_owned(
+                path, name, spec.managed_by
+            ):
                 ctx.notes.append(
-                    f"提示: {path} 已存在且不是 TopicDock 管理的插件文件"
+                    f"提示: {path} 已存在且不是 {spec.display_name} 管理的插件文件"
                     f"（缺少{'首行哨兵' if name == 'index.js' else '归属标记'}），"
                     "已跳过插件安装不覆盖；如需接管请先手动删除该文件。"
                 )
@@ -102,11 +113,16 @@ class OpenCodeAdapter(ClientAdapter):
         return True
 
     def uninstall_hooks(self, ctx) -> bool:
+        spec = spec_for(ctx)
+        if not spec.installs_hooks:
+            return False
         target = self.plugin_dir(ctx)
         removed = False
         for name in (*_PLUGIN_FILES, "plugin-config.json"):
             path = target / name
-            if path.is_file() and self._is_plugin_owned(path, name):
+            if path.is_file() and self._is_plugin_owned(
+                path, name, spec.managed_by
+            ):
                 try:
                     path.unlink()
                     removed = True

@@ -11,7 +11,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .base import GROK_RULE_FILE, ClientAdapter, GrokDedupRuleDelivery, skills_root_for
+from .base import (
+    ClientAdapter,
+    GrokDedupRuleDelivery,
+    grok_rule_file,
+    skills_root_for,
+    spec_for,
+)
 
 
 class GrokAdapter(ClientAdapter):
@@ -24,5 +30,6 @@ class GrokAdapter(ClientAdapter):
     def skills_root(self, ctx) -> Path:
         return skills_root_for(ctx, (".grok", "skills"))
 
-    def rule_delivery(self):
-        return GrokDedupRuleDelivery(GROK_RULE_FILE)
+    def rule_delivery(self, ctx=None):
+        spec = spec_for(ctx)
+        return GrokDedupRuleDelivery(grok_rule_file(spec), spec)

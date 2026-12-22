@@ -11,6 +11,14 @@ from .codex import CodexAdapter
 from .cursor import CursorAdapter
 from .grok import GrokAdapter
 from .opencode import OpenCodeAdapter
+from .product import (
+    DEFAULT_PRODUCT,
+    INSTALL_TOOL_ORDER,
+    PRODUCT_NAMES,
+    PRODUCT_SPECS,
+    ProductSpec,
+    RetiredLegacyFile,
+)
 from .trae import TraeAdapter, TraeCnAdapter
 
 _ADAPTERS = (
@@ -26,4 +34,13 @@ _ADAPTERS = (
 ADAPTER_REGISTRY = {adapter.name: adapter for adapter in _ADAPTERS}
 CLIENT_NAMES = tuple(ADAPTER_REGISTRY)
 
-__all__ = ["ADAPTER_REGISTRY", "CLIENT_NAMES"]
+__all__ = [
+    "ADAPTER_REGISTRY",
+    "CLIENT_NAMES",
+    "DEFAULT_PRODUCT",
+    "INSTALL_TOOL_ORDER",
+    "PRODUCT_NAMES",
+    "PRODUCT_SPECS",
+    "ProductSpec",
+    "RetiredLegacyFile",
+]

@@ -9,10 +9,15 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-# scripts/topicdock.py 是构建产物（D5/F5 拆包，D-P36）：分片或 build.py 比产物新时
-# 自动重建（须在 import topicdock 之前执行，两种 unittest 启动方式等效）。
+# scripts/<tool>.py 是构建产物（shared/ + tools/<tool>/layers/）：分片或 build.py
+# 比产物新时自动重建（须在 import 工具模块之前执行，两种 unittest 启动方式等效）；
+# 跳过 sources 目录缺失的工具，与 build.py --tool all 的跳过规则一致。
 import build as _td_build
 
-if _td_build.is_stale():
-    _td_build.build()
-    print("tests: 分片较新，已自动重建 scripts/topicdock.py", file=sys.stderr)
+for _tool in _td_build.available_tools("all"):
+    if _td_build.is_stale(_tool):
+        _td_build.build(_tool)
+        print(
+            f"tests: 分片较新，已自动重建 scripts/{_tool}.py",
+            file=sys.stderr,
+        )

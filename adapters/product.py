@@ -1,0 +1,207 @@
+"""双产品分发元数据契约（`ProductSpec`）。
+
+`PRODUCT_SPECS` 是 `topicdock` 与 `knowledgedock` 两个产品的唯一元数据事实源：
+命令/skill 目录名、SKILL 资产与引擎路径、守则唤醒锚点、独立哨兵、命令模板、
+Cursor/Grok 规则文件名与 frontmatter、钩子接线开关、首升级退役遗留文件表。
+客户端适配器与 `scripts/install.py` 只消费 spec，不得硬编码产品表。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_TOOLS_ROOT = _REPO_ROOT / "tools"
+_SCRIPTS_ROOT = _REPO_ROOT / "scripts"
+
+DEFAULT_PRODUCT = "topicdock"
+# 安装顺序：先 knowledgedock（升级安全：kd 失败时中止，绝不触碰 topicdock）。
+INSTALL_TOOL_ORDER = ("knowledgedock", "topicdock")
+
+
+@dataclass(frozen=True)
+class RetiredLegacyFile:
+    """首升级引导（无先验 `.managed-manifest.json`）可安全清理的退役遗留文件描述。
+
+    只匹配 skill 目录内**精确相对路径**；`sentinel` 仅用于识别候选，真正删除必须
+    与已验证的历史内容 SHA-256 逐字节一致（`sha256` → 精确哈希比较）。命中哨兵但
+    哈希不符的候选视为用户已修改或外来文件，报告并保留。
+    """
+
+    relpath: str
+    sentinel: Optional[str] = None
+    sha256: Optional[str] = None
+
+
+_TOOL_NAME = "topicdock"
+_KD_TOOL_NAME = "knowledgedock"
+
+_TD_SPEC_VERSION = "13"
+_KD_SPEC_VERSION = "17"
+
+_TOPICDOCK_SKILL_MD = _TOOLS_ROOT / "topicdock" / "SKILL.md"
+_TOPICDOCK_REFERENCES_DIR = _TOOLS_ROOT / "topicdock" / "references"
+_TOPICDOCK_TEMPLATES_DIR = _TOOLS_ROOT / "topicdock" / "templates"
+_TOPICDOCK_TEMPLATE = _TOPICDOCK_TEMPLATES_DIR / "topicdock-command.md"
+_KNOWLEDGEDOCK_SKILL_MD = _TOOLS_ROOT / "knowledgedock" / "SKILL.md"
+_KNOWLEDGEDOCK_REFERENCES_DIR = _TOOLS_ROOT / "knowledgedock" / "references"
+_KNOWLEDGEDOCK_TEMPLATES_DIR = _TOOLS_ROOT / "knowledgedock" / "templates"
+_KNOWLEDGEDOCK_TEMPLATE = _KNOWLEDGEDOCK_TEMPLATES_DIR / "knowledgedock-command.md"
+
+
+def _cursor_rule_frontmatter(description: str) -> str:
+    return (
+        "---\n"
+        f"description: {description}\n"
+        "alwaysApply: true\n"
+        "---"
+    )
+
+
+@dataclass(frozen=True)
+class ProductSpec:
+    tool: str
+    display_name: str
+    command: str
+    store_dir_name: str
+    skill_dir_name: str
+    command_file_name: str
+    trae_rule_filename: str
+    skill_md: Path
+    references_dir: Path
+    templates_dir: Path
+    template_path: Path
+    engine_script_name: str
+    engine_path: Path
+    hook_script_name: Optional[str]
+    hook_script_source: Optional[Path]
+    sentinel_begin: str
+    sentinel_end: str
+    command_sentinel: str
+    rule_managed_sentinel: str
+    managed_by: str
+    wakeup_anchors: Tuple[str, str, str]
+    rules_heading: str
+    cli_contract_reference: str
+    subcommand_summary: str
+    exit_code_line: str
+    cursor_rule_filename: str
+    grok_rule_filename: str
+    cursor_rule_frontmatter: str
+    installs_hooks: bool
+    retired_legacy_files: Tuple[RetiredLegacyFile, ...] = ()
+
+    @property
+    def engine_output_rel(self) -> str:
+        """构建产物相对仓库根的路径（用于错误提示）。"""
+        return f"scripts/{self.engine_script_name}"
+
+
+_TOPICDOCK = ProductSpec(
+    tool="topicdock",
+    display_name="TopicDock",
+    command="td",
+    store_dir_name=".topicdock",
+    skill_dir_name="topicdock",
+    command_file_name="topicdock.md",
+    trae_rule_filename="topicdock.md",
+    skill_md=_TOPICDOCK_SKILL_MD,
+    references_dir=_TOPICDOCK_REFERENCES_DIR,
+    templates_dir=_TOPICDOCK_TEMPLATES_DIR,
+    template_path=_TOPICDOCK_TEMPLATE,
+    engine_script_name="topicdock.py",
+    engine_path=_SCRIPTS_ROOT / "topicdock.py",
+    hook_script_name="topicdock_hook.py",
+    hook_script_source=_SCRIPTS_ROOT / "topicdock_hook.py",
+    sentinel_begin="<!-- topicdock:begin -->",
+    sentinel_end="<!-- topicdock:end -->",
+    command_sentinel="<!-- topicdock:command-managed -->",
+    rule_managed_sentinel="<!-- topicdock:rule-managed -->",
+    managed_by="topicdock",
+    wakeup_anchors=(
+        "- **TopicDock Read (Mount)**:",
+        "- **TopicDock Trace (Lineage)**:",
+        "- **TopicDock Write (Distill)**:",
+    ),
+    rules_heading=(
+        "## TopicDock Resident Rules (auto-injected by scripts/install.py; "
+        "do not edit manually)"
+    ),
+    cli_contract_reference="references/cli-contract.md",
+    subcommand_summary=f"{_TD_SPEC_VERSION} top-level subcommands",
+    exit_code_line=(
+        "td exit codes: 0=OK / 1=ERROR / 2=USAGE_ERROR / 3=UNINITIALIZED_STORE / "
+        "4=STALE_BASE / 5=NOT_FOUND / 6=SCHEMA_VERSION / 7=INVALID_INPUT(incl. UNDO_BLOCKED)"
+    ),
+    cursor_rule_filename="topicdock.mdc",
+    grok_rule_filename="topicdock.md",
+    cursor_rule_frontmatter=_cursor_rule_frontmatter(
+        "TopicDock cross-client topic memory resident wakeup rules"
+    ),
+    installs_hooks=True,
+    # v1：尚无历史退役的受管文件；首升级引导机制保留给未来退役项。
+    retired_legacy_files=(),
+)
+
+_KNOWLEDGEDOCK = ProductSpec(
+    tool="knowledgedock",
+    display_name="KnowledgeDock",
+    command="kd",
+    store_dir_name=".knowledgedock",
+    skill_dir_name="knowledgedock",
+    command_file_name="knowledgedock.md",
+    trae_rule_filename="knowledgedock.md",
+    skill_md=_KNOWLEDGEDOCK_SKILL_MD,
+    references_dir=_KNOWLEDGEDOCK_REFERENCES_DIR,
+    templates_dir=_KNOWLEDGEDOCK_TEMPLATES_DIR,
+    template_path=_KNOWLEDGEDOCK_TEMPLATE,
+    engine_script_name="knowledgedock.py",
+    engine_path=_SCRIPTS_ROOT / "knowledgedock.py",
+    hook_script_name=None,
+    hook_script_source=None,
+    sentinel_begin="<!-- knowledgedock:begin -->",
+    sentinel_end="<!-- knowledgedock:end -->",
+    command_sentinel="<!-- knowledgedock:command-managed -->",
+    rule_managed_sentinel="<!-- knowledgedock:rule-managed -->",
+    managed_by="knowledgedock",
+    wakeup_anchors=(
+        "- **KnowledgeDock Read (Mount)**:",
+        "- **KnowledgeDock Trace (Lineage)**:",
+        "- **KnowledgeDock Write (Distill)**:",
+    ),
+    rules_heading=(
+        "## KnowledgeDock Resident Rules (auto-injected by scripts/install.py; "
+        "do not edit manually)"
+    ),
+    cli_contract_reference="references/kd-cli-contract.md",
+    subcommand_summary=f"{_KD_SPEC_VERSION} top-level subcommands",
+    exit_code_line=(
+        "kd exit codes: 0=OK / 1=ERROR / 2=USAGE_ERROR / 3=UNINITIALIZED_STORE / "
+        "4=STALE_BASE / 5=NOT_FOUND / 6=SCHEMA_VERSION / 7=INVALID_INPUT"
+    ),
+    cursor_rule_filename="knowledgedock.mdc",
+    grok_rule_filename="knowledgedock.md",
+    cursor_rule_frontmatter=_cursor_rule_frontmatter(
+        "KnowledgeDock cross-client evergreen knowledge base resident wakeup rules"
+    ),
+    installs_hooks=False,
+    # v1：尚无历史退役的受管文件；首升级引导机制保留给未来退役项。
+    retired_legacy_files=(),
+)
+
+PRODUCT_SPECS = {
+    _TOPICDOCK.tool: _TOPICDOCK,
+    _KNOWLEDGEDOCK.tool: _KNOWLEDGEDOCK,
+}
+PRODUCT_NAMES = tuple(PRODUCT_SPECS)
+
+__all__ = [
+    "DEFAULT_PRODUCT",
+    "INSTALL_TOOL_ORDER",
+    "PRODUCT_NAMES",
+    "PRODUCT_SPECS",
+    "ProductSpec",
+    "RetiredLegacyFile",
+]

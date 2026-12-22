@@ -10,6 +10,7 @@ from .base import (
     claude_rule_path,
     commands_root_for,
     skills_root_for,
+    spec_for,
 )
 
 
@@ -24,8 +25,8 @@ class ClaudeAdapter(ClientAdapter):
     def commands_root(self, ctx):
         return commands_root_for(ctx, self.name, (".claude", "commands"))
 
-    def rule_delivery(self):
-        return OwnedBlockRule(claude_rule_path)
+    def rule_delivery(self, ctx=None):
+        return OwnedBlockRule(claude_rule_path, spec_for(ctx))
 
     def memory_paths(self, ctx):
         return [claude_rule_path(ctx)]
