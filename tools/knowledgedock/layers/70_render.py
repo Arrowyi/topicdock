@@ -35,7 +35,7 @@ def kd_anchor_slug(text) -> str:
 
 
 def _kd_unique_anchor(text: str, ctx: dict) -> str:
-    base = kd_anchor_slug(text)
+    base = str(ctx.get("anchor_prefix", "")) + kd_anchor_slug(text)
     used = ctx.setdefault("used_anchors", set())
     candidate = base
     index = 2
@@ -910,13 +910,22 @@ def kd_render_markdown(
     page_prefix: str = "../",
     known_slugs=(),
     slug_aliases=None,
+    anchor_prefix: str = "",
+    used_anchors=None,
 ) -> str:
-    """渲染 Markdown 子集为安全 HTML 片段（默认转义；WikiLink 站内解析）。"""
+    """渲染 Markdown 子集为安全 HTML 片段（默认转义；WikiLink 站内解析）。
+
+    `anchor_prefix` 为标题锚点 ID 命名空间前缀（如 `cap-1-`）。默认每次调用
+    新建独立 `used_anchors` 集合；调用方也可经 `used_anchors` 传入共享集合，
+    使同一逻辑区块（如一条待整理素材的 Core/Examples/Confusion 三段渲染）
+    跨多次调用保持锚点唯一（首次 plain slug，重复追加 `-2`/`-3`…）。
+    """
     ctx = {
         "prefix": page_prefix,
         "known": set(known_slugs or ()),
         "aliases": dict(slug_aliases or {}),
-        "used_anchors": set(),
+        "used_anchors": used_anchors if used_anchors is not None else set(),
+        "anchor_prefix": str(anchor_prefix or ""),
     }
     return _kd_render_blocks(str(text or "").split("\n"), ctx)
 

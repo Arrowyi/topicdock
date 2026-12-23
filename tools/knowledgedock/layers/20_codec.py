@@ -27,6 +27,147 @@ def validate_category(value) -> str:
     return value
 
 
+# ---- 分类中文标签存储（C1）：<store_root>/categories.json v1 ----
+
+
+def kd_validate_category_label(value) -> str:
+    """分类中文标签校验：非空 str、`len(value.strip())` 在 1..64、禁换行与
+    ASCII 控制字符（`< 0x20` 或 `0x7f`）；违规抛 INVALID_INPUT。"""
+    if not isinstance(value, str):
+        raise KdInvalidInputError(f"分类标签必须是字符串: {value!r}")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise KdInvalidInputError(f"分类标签不得包含换行或控制字符: {value!r}")
+    stripped = value.strip()
+    if not (1 <= len(stripped) <= KD_CATEGORY_LABEL_MAX_CHARS):
+        raise KdInvalidInputError(
+            f"分类标签去掉首尾空白后长度须在 1..{KD_CATEGORY_LABEL_MAX_CHARS}: "
+            f"{value!r}"
+        )
+    return value
+
+
+def kd_parse_categories_labels(text: str) -> dict:
+    """严格解析 `categories.json` 文本 → `labels` 覆盖 dict（fail-closed）。
+
+    顶层键必须恰为 `schema_version`（整数 1）与 `labels`（dict）；每个键须
+    fullmatch `KD_CATEGORY_RE`；每个值须通过 `kd_validate_category_label`。
+    `schema_version` 为整数但不等于 1 → SCHEMA_VERSION；JSON 语法损坏或 schema
+    非法 → INVALID_INPUT。错误信息均指向 `kd doctor`。
+    """
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} JSON 语法损坏（{exc}）；运行 kd doctor 查看诊断"
+        )
+    if not isinstance(data, dict):
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} 顶层必须是 JSON 对象；运行 kd doctor 查看诊断"
+        )
+    version = data.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} 缺少整数 schema_version；运行 kd doctor 查看诊断"
+        )
+    if version != KD_CATEGORIES_SCHEMA_VERSION:
+        raise KdSchemaVersionError(
+            f"{KD_CATEGORIES_JSON} schema_version={version} 不受支持"
+            f"（仅支持 {KD_CATEGORIES_SCHEMA_VERSION}）；运行 kd doctor 查看诊断"
+        )
+    extra_keys = sorted(set(data) - {"schema_version", "labels"})
+    if extra_keys:
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} 含未知顶层键 {extra_keys}；运行 kd doctor 查看诊断"
+        )
+    labels_raw = data.get("labels")
+    if not isinstance(labels_raw, dict):
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} 缺少 labels 对象；运行 kd doctor 查看诊断"
+        )
+    labels = {}
+    for key, value in labels_raw.items():
+        if not isinstance(key, str) or not KD_CATEGORY_RE.fullmatch(key):
+            raise KdInvalidInputError(
+                f"{KD_CATEGORIES_JSON} 分类键违反语法"
+                f" ^[a-z0-9][a-z0-9-]{{0,31}}$: {key!r}；运行 kd doctor 查看诊断"
+            )
+        try:
+            kd_validate_category_label(value)
+        except KdInvalidInputError as exc:
+            raise KdInvalidInputError(
+                f"{KD_CATEGORIES_JSON} 分类 {key!r} 的标签非法（{exc}）；"
+                "运行 kd doctor 查看诊断"
+            )
+        labels[key] = value
+    return {key: labels[key] for key in sorted(labels)}
+
+
+def kd_render_categories_text(labels: dict) -> str:
+    """渲染 `categories.json` v1（key 排序、2 空格缩进、尾换行）。"""
+    payload = {
+        "schema_version": KD_CATEGORIES_SCHEMA_VERSION,
+        "labels": {key: labels[key] for key in sorted(labels)},
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def kd_read_categories_snapshot(store: KdStore) -> "tuple[dict, object]":
+    """单次读取并 fail-closed 解析 `categories.json` → `(labels 覆盖, live SHA|None)`。
+
+    缺失 → `({}, None)`；同一批 bytes 同时用于解析校验与 SHA 计算（不存在
+    「解析 A、另读哈希 B」的竞态窗口）。文件损坏 / schema 非法 → INVALID_INPUT；
+    `schema_version != 1` → SCHEMA_VERSION。供 `kd category list/set/remove`
+    共用（set/remove 在排他锁内 prepare 中调用并以该 SHA 作为变更 base）。
+    """
+    path = store.categories_path
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}, None
+    except IsADirectoryError:
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} 不是普通文件；运行 kd doctor 查看诊断: {path}"
+        )
+    except OSError as exc:
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} 无法读取（{_reason(exc)}）；运行 kd doctor 查看诊断"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise KdInvalidInputError(
+            f"{KD_CATEGORIES_JSON} 不是合法 UTF-8（{exc}）；运行 kd doctor 查看诊断"
+        )
+    overrides = kd_parse_categories_labels(text)
+    return overrides, hashlib.sha256(raw).hexdigest()
+
+
+def kd_load_category_labels(store: KdStore) -> "tuple[dict, object]":
+    """fail-soft 标签解析（渲染/只读路径）：返回 `(labels, invalid_reason)`。
+
+    内置默认映射为底，合法 `categories.json` 的 `labels` 覆盖之；文件缺失视为
+    合法空覆盖；损坏 / 高版本文件回退内置默认并返回原因（不抛异常）。
+    """
+    labels = dict(KD_DEFAULT_CATEGORY_LABELS)
+    path = store.categories_path
+    if not path.exists():
+        return labels, None
+    try:
+        overrides, _live_sha = kd_read_categories_snapshot(store)
+    except (KdError, OSError, UnicodeDecodeError) as exc:
+        return labels, _reason(exc)
+    labels.update(overrides)
+    return labels, None
+
+
+def kd_category_label(labels: dict, category) -> str:
+    """在解析后的标签映射中查找分类中文名；未命中 / 空值回退原 slug。"""
+    label = labels.get(category)
+    if isinstance(label, str) and label:
+        return label
+    return str(category)
+
+
 # ---- stdlib YAML 子集：标量 / flow 列表 ----
 
 _DQ_ESCAPE_MAP = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}

@@ -32,6 +32,24 @@ KD_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
 KD_CATEGORY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}\Z")
 KD_CAPTURE_STEM_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-z0-9]{4}\Z")
 
+KD_CATEGORIES_JSON = "categories.json"
+KD_CATEGORIES_SCHEMA_VERSION = 1
+KD_CATEGORY_LABEL_MAX_CHARS = 64
+KD_DEFAULT_CATEGORY_LABELS = {
+    "llm-engineering": "大模型与 Agent 工程",
+    "retrieval-and-algorithms": "信息检索与图算法",
+    "system-architecture": "系统架构与数据一致性",
+    "product-and-tooling": "交互设计与工程工具",
+    "information-retrieval": "信息检索",
+    "architecture-principles": "架构原则",
+    "concurrency": "并发编程",
+    "data-lifecycle": "数据生命周期",
+    "data-portability": "数据可移植性",
+    "interface-design": "接口设计",
+    "storage-architecture": "存储架构",
+    "general": "通用",
+}
+
 KD_STATUS_RAW = "raw"
 KD_STATUS_CURATED = "curated"
 

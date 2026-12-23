@@ -3719,12 +3719,21 @@ class TestProductSpecContract(ProductSpecInstallBase):
                 sum(1 for rule in kd_rules if rule.startswith(prefix)), 1, prefix
             )
         self.assertEqual(kd_rules[0].split("**:", 1)[0], "- **KnowledgeDock Read (Mount)")
+        # 设计 C5 收紧护栏：3 行总长 <= 2,200 codepoints（含行首 "- "）
+        total_len = sum(len(rule) for rule in kd_rules)
+        self.assertLessEqual(total_len, 2200, f"kd wakeup rules too long: {total_len}")
+        # 安全护栏子串必须存活在提取出的 3 行中
+        joined = "\n".join(kd_rules)
+        self.assertIn("Subagents MUST NEVER mutate", joined)
+        self.assertIn("epistemic_role: reference_only", joined)
+        self.assertIn("Anti-Loss", joined)
+        self.assertIn("show-before-consume", joined)
 
         kd_block = mod._guideline_block(Path("/tmp/kd/scripts/knowledgedock.py"), kd)
         self.assertIn("## KnowledgeDock Resident Rules (auto-injected by scripts/install.py; do not edit manually)", kd_block)
         self.assertIn(KD_SENTINEL_BEGIN, kd_block)
         self.assertIn(KD_SENTINEL_END, kd_block)
-        self.assertIn("17 top-level subcommands", kd_block)
+        self.assertIn("18 top-level subcommands", kd_block)
         self.assertIn("references/kd-cli-contract.md", kd_block)
         self.assertIn("kd exit codes: 0=OK", kd_block)
         self.assertIn("(alias `kd`)", kd_block)

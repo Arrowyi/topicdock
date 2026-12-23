@@ -52,6 +52,7 @@ KD_EXPORT_IMAGE_MIMES = {
 }
 KD_EXPORT_ZIP_DIRS = ("docs", "books", "captures", "assets")
 KD_EXPORT_ZIP_MANIFEST_NAME = "manifest-sha256.txt"
+KD_EXPORT_PENDING_MARKER = b'<details class="kd-pending-captures"'
 
 _KD_EXPORT_EXTRA_CSS = """\
 .kd-export { max-width: 900px; margin: 0 auto; padding: 20px 28px 60px; }
@@ -476,6 +477,19 @@ def _kd_build_serve_server(store: KdStore, host: str, port: int, lan_ips=()):
     return server
 
 
+def _kd_serve_pending_captures_present(store: KdStore) -> bool:
+    """SQLite `captures` 表是否存在任意有效行（fail-soft：不可用视为 False）。"""
+    conn = _kd_open_index_read(store)
+    if conn is None:
+        return False
+    try:
+        return conn.execute("SELECT 1 FROM captures LIMIT 1").fetchone() is not None
+    except Exception:  # 只读横幅提示：任何 DB 异常都不阻断 serve 启动
+        return False
+    finally:
+        conn.close()
+
+
 def cmd_serve(args):
     """`kd serve [--port 8765] [--lan]`：本地实时服务器（阻塞直到 Ctrl-C）。
 
@@ -506,6 +520,11 @@ def cmd_serve(args):
             f"  允许的 Host: {allowed}\n"
             f"  访问地址: {url}\n"
         )
+        if _kd_serve_pending_captures_present(store):
+            banner += (
+                "  ⚠ 待整理素材提示: 库内存在待整理素材——局域网访问者可见"
+                "未整理素材预览区块；正式分享请用 kd export --site（默认剥离）\n"
+            )
         sys.stderr.write(banner)
         sys.stderr.flush()
     if warning:
@@ -754,6 +773,8 @@ def _kd_export_book(store: KdStore, book_id: str, out_path: Path) -> dict:
     if not book_path.is_file():
         raise KdNotFoundError(f"书籍不存在: {book_id}")
     book = parse_book_text(book_path.read_text(encoding="utf-8"), book_id=book_id)
+    category_labels, _category_invalid = kd_load_category_labels(store)
+    book_category = kd_category_label(category_labels, book.category)
     docs, _invalid_docs = scan_docs(store)
     doc_by_slug = {doc.slug: doc for doc in docs}
     known = set(doc_by_slug)
@@ -866,7 +887,7 @@ def _kd_export_book(store: KdStore, book_id: str, out_path: Path) -> dict:
         f'<article class="kd-export-book" data-book-id="{kd_escape_html(book.book_id)}">'
         f"<header><h1>{kd_escape_html(book.title)}</h1>"
         '<div class="kd-doc-meta">'
-        f'<span class="kd-category">{kd_escape_html(book.category)}</span>'
+        f'<span class="kd-category">{kd_escape_html(book_category)}</span>'
         f'<span class="kd-updated">更新于 {kd_escape_html(book.updated_at)}</span>'
         "</div></header>"
         + summary_html
@@ -885,14 +906,14 @@ def _kd_export_book(store: KdStore, book_id: str, out_path: Path) -> dict:
             f'<section class="kd-export-chapter" id="{kd_escape_html(doc.slug)}">'
             f'<header class="kd-doc-header"><h1>{kd_escape_html(doc.title)}</h1>'
             '<div class="kd-doc-meta">'
-            f'<span class="kd-category">{kd_escape_html(doc.category)}</span>'
+            f'<span class="kd-category">{kd_escape_html(kd_category_label(category_labels, doc.category))}</span>'
             f'<span class="kd-status">{kd_escape_html(pending_label)}</span>'
             f'<span class="kd-updated">更新于 {kd_escape_html(doc.updated_at)}</span>'
             "</div></header>"
             f'<div class="kd-doc-body">{body_html}</div>'
             "</section>"
         )
-    title_html = kd_escape_html(f"{book.title} · {book.category} — KnowledgeDock")
+    title_html = kd_escape_html(f"{book.title} · {book_category} — KnowledgeDock")
     document = (
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
@@ -957,10 +978,212 @@ def _kd_export_site_validate_out(store: KdStore, out_dir: Path) -> None:
             )
 
 
-def _kd_export_site(store: KdStore, out_dir: Path) -> dict:
-    """`kd export --site --out <dir>`：先增量追赶，再以暂存目录整体替换目标目录。
+def _kd_export_site_doc_backlinks(conn, slug: str, current: dict, known: set) -> list:
+    """与站点刷新同口径读取 `site_edges`（kind='doc'）入链源（不含自身）。"""
+    targets = [
+        slug,
+        *[alias for alias in current[slug]["legacy"] if alias not in known],
+    ]
+    placeholders = ",".join("?" * len(targets))
+    rows = conn.execute(
+        "SELECT DISTINCT source FROM site_edges"
+        f" WHERE kind = ? AND target IN ({placeholders}) ORDER BY source",
+        (_KD_SITE_EDGE_KIND_DOC, *targets),
+    ).fetchall()
+    return [
+        row["source"]
+        for row in rows
+        if row["source"] in current and row["source"] != slug
+    ]
 
-    重复导出到同一目标时以完整新树替换旧树（旧导出里已删除的文档页面不会残留）。
+
+def _kd_export_site_media_coverage(conn):
+    """`site_asset_refs` → `(covered_media, exclusive_media)` 站点相对路径集合。
+
+    covered：任一 owner（`doc:` / `book:` / `capture:`）有行的资产映射为
+    `assets/media/<rest>`——媒体镜像完全由资产引用驱动，暂存树里没有对应行的
+    媒体文件是回滚/删除态残留（孤儿镜像），默认导出必须省略。
+    exclusive：全部 owner 均 `capture:` 前缀的资产（待整理素材独占，默认不复制）。"""
+    capture_prefix = _kd_site_owner_capture("")
+    owners_by_asset = {}
+    for row in conn.execute("SELECT asset, owner FROM site_asset_refs"):
+        owners_by_asset.setdefault(row["asset"], []).append(row["owner"])
+    covered = set()
+    exclusive = set()
+    for asset, owners in owners_by_asset.items():
+        if not owners or not asset.startswith("assets/"):
+            continue
+        rest = asset[len("assets/"):]
+        if not _kd_asset_relpath_ok(rest):
+            continue
+        relpath = "assets/media/" + rest
+        covered.add(relpath)
+        if all(owner.startswith(capture_prefix) for owner in owners):
+            exclusive.add(relpath)
+    return covered, exclusive
+
+
+def _kd_export_site_strip_plan(store: KdStore) -> dict:
+    """默认 `--site` 导出剥离计划：{slug: 剥离后文档页 HTML} + 独占媒体路径集合。
+
+    读取派生 SQLite 的 `site_docs`/`site_asset_refs` 与 `docs`/`books`/`captures`
+    快照，复用 M2 渲染契约 `_kd_site_render_doc_page(..., include_captures=False)`：
+    与本地预览页唯一的字节差是文末 `<details class="kd-pending-captures">…</details>`
+    区块（导航/元信息/反链输入同源，零漂移）。"""
+    conn = _kd_open_index_read(store)
+    if conn is None:
+        raise KdError(
+            "默认 export --site 需要派生索引判定待整理素材，但索引不可用；"
+            "请先运行 kd index，或显式使用 --include-pending"
+        )
+    try:
+        covered_media, exclusive_media = _kd_export_site_media_coverage(conn)
+        pending_labels = {
+            row["slug"]: row["category_label"]
+            for row in conn.execute(
+                "SELECT slug, category_label, captures_sig FROM site_docs"
+            )
+            if row["captures_sig"]
+        }
+        if not pending_labels:
+            return {
+                "pages": {},
+                "exclusive_media": exclusive_media,
+                "covered_media": covered_media,
+            }
+        current = _kd_site_load_current_docs(conn)
+        books = _kd_site_load_current_books(conn)
+        captures_by_slug = _kd_site_load_captures(conn)
+        titles = {slug: row["title"] for slug, row in current.items()}
+        known = set(current)
+        aliases = {}
+        for slug in sorted(current):
+            for alias in current[slug]["legacy"]:
+                if alias not in known and alias not in aliases:
+                    aliases[alias] = slug
+        resolved_books = {}
+        for book_id in sorted(books):
+            resolved_books[book_id] = _kd_site_resolve_book_entries(
+                books[book_id], known=known, aliases=aliases, titles=titles
+            )
+        book_pagers = _kd_site_book_pagers(books, resolved_books)
+        pages = {}
+        for slug in sorted(pending_labels):
+            if slug not in current:
+                continue
+            path = store.docs_dir / f"{slug}.md"
+            try:
+                doc = parse_doc_text(path.read_bytes().decode("utf-8"), slug=slug)
+            except (
+                KdYamlError,
+                KdInvalidInputError,
+                UnicodeDecodeError,
+                OSError,
+            ) as exc:
+                raise KdError(
+                    "默认 export --site 无法重渲染文档页以剥离待整理素材: "
+                    f"docs/{slug}.md 解析失败（{type(exc).__name__}: {exc}）"
+                )
+            pages[slug] = _kd_site_render_doc_page(
+                doc,
+                pending=current[slug]["pending"],
+                backlinks=_kd_export_site_doc_backlinks(
+                    conn, slug, current, known
+                ),
+                titles=titles,
+                known=known,
+                aliases=aliases,
+                category_label=pending_labels[slug],
+                pagers=book_pagers.get(slug, ()),
+                captures=captures_by_slug.get(slug, ()),
+                include_captures=False,
+            )
+        return {
+            "pages": pages,
+            "exclusive_media": exclusive_media,
+            "covered_media": covered_media,
+        }
+    except sqlite3.Error as exc:
+        raise KdError(f"默认 export --site 读取派生站点状态失败: {exc}")
+    finally:
+        conn.close()
+
+
+def _kd_export_site_prune_uncovered_media(site_root: Path, covered_media) -> None:
+    """删除暂存树 `assets/media/**` 中无 `site_asset_refs` 行覆盖的孤儿媒体文件。
+
+    镜像只由资产引用驱动；无行覆盖的媒体即回滚/删除态残留（默认导出省略）。
+    删除失败向上抛（fail-closed，暂存清理仍由外层 finally 负责）。"""
+    media_root = site_root / "assets" / "media"
+    if not media_root.is_dir():
+        return
+    removed = False
+    for path in sorted(media_root.rglob("*")):
+        if not path.is_file():
+            continue
+        relpath = path.relative_to(site_root).as_posix()
+        if relpath in covered_media:
+            continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise KdError(
+                f"默认 export --site 无法移除无引用覆盖的孤儿媒体: {relpath} ({exc})"
+            )
+        removed = True
+    if removed:
+        _kd_prune_empty_site_dirs(media_root)
+
+
+def _kd_export_site_leaked_pending_pages(site_root: Path) -> list:
+    """暂存树 `docs/*.html` 中仍含待整理素材预览标记的页面 slug（一致性哨兵）。
+
+    默认剥离重渲染过的页面必然无标记；仍有命中的页面证明站点树与派生索引状态
+    不一致（此前某次刷新在页面/媒体落盘后、SQLite COMMIT 前失败并回滚）。
+    读取失败按命中处理（fail-closed）。"""
+    docs_root = site_root / "docs"
+    if not docs_root.is_dir():
+        return []
+    leaked = []
+    for path in sorted(docs_root.glob("*.html")):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            leaked.append(path.stem)
+            continue
+        if KD_EXPORT_PENDING_MARKER in data:
+            leaked.append(path.stem)
+    return leaked
+
+
+def _kd_export_site_copy_ignore(site_dir: Path, skip_relpaths):
+    """`shutil.copytree` ignore 回调：跳过站点相对 posix 路径集合中的文件。"""
+    def ignore(directory, names):
+        rel_dir = Path(directory).relative_to(site_dir).as_posix()
+        skipped = set()
+        for name in names:
+            relpath = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if relpath in skip_relpaths:
+                skipped.add(name)
+        return skipped
+
+    return ignore
+
+
+def _kd_export_site(
+    store: KdStore, out_dir: Path, include_pending: bool = False
+) -> dict:
+    """`kd export --site --out <dir> [--include-pending]`：先增量追赶，再以暂存
+    目录整体替换目标目录。
+
+    默认（未传 `--include-pending`）剥离隐私面：含待整理素材的文档页经 M2 渲染
+    契约重渲染为无 `<details class="kd-pending-captures">` 版本，且不复制仅由
+    `capture:` 独占引用的媒体，并省略暂存树 `assets/media/**` 中无当前
+    `site_asset_refs` 行覆盖的孤儿媒体（回滚/删除态残留）；默认路径三层
+    fail-closed：派生刷新返回 warning 直接拒绝；暂存树 `docs/*.html` 仍命中
+    待整理素材标记（站点树与站点表发散）同样拒绝；无覆盖的孤儿媒体一律不进
+    输出。`--include-pending` 保留本地预览原样。重复导出到
+    同一目标时以完整新树替换旧树（旧导出里已删除的文档页面不会残留）。
     安全约束：目标与 store 根/`.kd` 状态目录/站点目录/SSOT 目录重叠时先 fail closed（exit 7，
     0 写入）；暂存目录用 `tempfile.mkdtemp` 独占创建（只清理自有路径）；完整重命名
     序列被 `BaseException` 覆盖，失败/中断时恢复旧树并清理自有暂存目录。"""
@@ -971,12 +1194,18 @@ def _kd_export_site(store: KdStore, out_dir: Path) -> dict:
     if out_dir.exists() and not out_dir.is_dir():
         raise KdInvalidInputError(f"--out 必须是目录路径: {out_dir}")
     _summary, warning = _kd_flush_derived(store)
+    if warning and not include_pending:
+        raise KdError(
+            "默认 export --site 需要完整的派生刷新（隐私剥离 fail-closed）："
+            f"{warning}；请先运行 kd index 追赶成功后重试，"
+            "或显式使用 --include-pending 导出当前本地预览快照"
+        )
     site_dir = store.site_dir
     if not (site_dir / "index.html").is_file():
         raise KdError(
             f"站点尚未生成（{site_dir}/index.html 缺失）：{warning or '刷新失败'}"
         )
-    files = [path for path in site_dir.rglob("*") if path.is_file()]
+    strip_plan = None if include_pending else _kd_export_site_strip_plan(store)
     parent = out_dir.parent
     parent.mkdir(parents=True, exist_ok=True)
     # 独占创建并拥有暂存目录（mkdtemp 原子 O_EXCL，外来同名目录不可能被误删/覆盖）
@@ -989,7 +1218,32 @@ def _kd_export_site(store: KdStore, out_dir: Path) -> dict:
     moved_old = False
     installed = False
     try:
-        shutil.copytree(site_dir, staging, dirs_exist_ok=True)
+        if strip_plan is None:
+            shutil.copytree(site_dir, staging, dirs_exist_ok=True)
+        else:
+            ignore = _kd_export_site_copy_ignore(
+                site_dir, strip_plan["exclusive_media"]
+            )
+            shutil.copytree(
+                site_dir, staging, dirs_exist_ok=True, ignore=ignore
+            )
+            for slug, page_html in strip_plan["pages"].items():
+                _kd_site_write_text(
+                    staging / "docs" / f"{slug}.html", page_html, force=True
+                )
+            _kd_export_site_prune_uncovered_media(
+                staging, strip_plan["covered_media"]
+            )
+            _kd_prune_empty_site_dirs(staging / "assets" / "media")
+            leaked_pages = _kd_export_site_leaked_pending_pages(staging)
+            if leaked_pages:
+                raise KdError(
+                    "默认 export --site 检测到站点页面与派生索引不一致"
+                    "（仍含待整理素材预览）: "
+                    + ", ".join(f"docs/{slug}.html" for slug in leaked_pages)
+                    + "；请运行 kd index --rebuild 重建站点后重试，"
+                    "或显式使用 --include-pending 导出当前本地预览快照"
+                )
         if out_dir.exists():
             backup = parent / (
                 f".{out_dir.name}.kd-export-old-{os.getpid()}-{uuid.uuid4().hex}"
@@ -1020,13 +1274,12 @@ def _kd_export_site(store: KdStore, out_dir: Path) -> dict:
             shutil.rmtree(staging, ignore_errors=True)
     if moved_old and backup is not None:
         shutil.rmtree(backup, ignore_errors=True)
-    total_bytes = sum(
-        path.stat().st_size for path in out_dir.rglob("*") if path.is_file()
-    )
+    out_files = [path for path in out_dir.rglob("*") if path.is_file()]
+    total_bytes = sum(path.stat().st_size for path in out_files)
     result = {
         "mode": "site",
         "path": str(out_dir),
-        "files_copied": len(files),
+        "files_copied": len(out_files),
         "bytes": total_bytes,
     }
     if warning:
@@ -1038,7 +1291,8 @@ def _kd_export_zip(store: KdStore, out_path: Path) -> dict:
     """`kd export --zip --out <file.zip>`：SSOT 导出备份 + manifest-sha256.txt（不含 .kd/）。
 
     边流式写入 zip 边计算该文件摘要（单次读取：manifest 描述的就是归档中的同一批
-    字节，不存在读写两次之间的竞态窗口）；条目顺序为全局排序的 store 相对路径。"""
+    字节，不存在读写两次之间的竞态窗口）；条目顺序为全局排序的 store 相对路径。
+    `categories.json`（存在时）也进入 zip 根与 manifest，供手动解压恢复分类标签。"""
     if out_path.exists() and out_path.is_dir():
         raise KdInvalidInputError(f"--out 必须是 zip 文件路径: {out_path}")
     entries = []
@@ -1050,6 +1304,9 @@ def _kd_export_zip(store: KdStore, out_path: Path) -> dict:
             if path.is_symlink() or not path.is_file():
                 continue
             entries.append((path.relative_to(store.root).as_posix(), path))
+    categories_path = store.categories_path
+    if categories_path.is_file() and not categories_path.is_symlink():
+        entries.append((KD_CATEGORIES_JSON, categories_path))
     entries.sort(key=lambda item: item[0])
     manifest_lines = []
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1090,7 +1347,8 @@ def _kd_export_zip(store: KdStore, out_path: Path) -> dict:
 
 
 def cmd_export(args):
-    """`kd export (--book <id> | --site | --zip) --out <path>`（三者互斥）。"""
+    """`kd export (--book <id> | --site [--include-pending] | --zip) --out <path>`
+    （三模式互斥；`--include-pending` 仅允许与 `--site` 组合）。"""
     store = _kd_resolve_cli_store(args)
     out = getattr(args, "out", None)
     if not out:
@@ -1098,16 +1356,21 @@ def cmd_export(args):
     book_id = getattr(args, "book", None)
     mode_site = bool(getattr(args, "site", False))
     mode_zip = bool(getattr(args, "zip", False))
+    include_pending = bool(getattr(args, "include_pending", False))
     chosen = sum(
         1 for flag in (book_id is not None, mode_site, mode_zip) if flag
     )
     if chosen != 1:
         raise KdUsageError("export 必须且只能指定 --book <id> / --site / --zip 之一")
+    if include_pending and not mode_site:
+        raise KdUsageError("--include-pending 仅可与 --site 组合")
     out_path = Path(out).expanduser()
     if book_id is not None:
         result = _kd_export_book(store, book_id, out_path)
     elif mode_site:
-        result = _kd_export_site(store, out_path)
+        result = _kd_export_site(
+            store, out_path, include_pending=include_pending
+        )
     else:
         result = _kd_export_zip(store, out_path)
     payload = {

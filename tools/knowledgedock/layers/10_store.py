@@ -28,6 +28,10 @@ class KdStore:
         return self.root / "assets"
 
     @property
+    def categories_path(self) -> Path:
+        return self.root / KD_CATEGORIES_JSON
+
+    @property
     def state_dir(self) -> Path:
         return self.root / KD_STATE_DIRNAME
 

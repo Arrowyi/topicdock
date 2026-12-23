@@ -15,8 +15,16 @@ KD_WARN_MISSING_CALLOUT = "MISSING_CALLOUT"
 KD_WARN_TEXT_WALL = "TEXT_WALL"
 KD_WARN_DANGLING_LINKS = "DANGLING_LINKS"
 KD_WARN_EMPTY_RAW_STUB = "EMPTY_RAW_STUB"
+KD_WARN_LEGACY_HEADING_MARKERS = "LEGACY_HEADING_MARKERS"
 
 KD_UNDO_RESOLUTION_PATHS = ("kd undo", "kd undo --discard-pending --yes")
+
+# C4：旧版迁移残留在标题尾部的锚点标记（doctor 只读建议与 write 告警共用；
+# 仅扫非代码块 ATX 标题，经 `_kd_iter_body_lines` 围栏感知分类）。
+_KD_LEGACY_HEADING_MARKER_RE = re.compile(
+    r"\s+\[(?:sec_id=[A-Za-z0-9_]+(?:\s+·\s+role=[A-Za-z0-9_-]+)?"
+    r"|role=[A-Za-z0-9_-]+)\]\s*$"
+)
 
 
 # ---- 时间 / 标识 / 输入文件辅助 ----
@@ -715,8 +723,23 @@ def _kd_doc_link_universe(store: KdStore, extra_slugs=(), prefer_index=False):
     return resolvable
 
 
+def _kd_legacy_heading_markers(body: str) -> list:
+    """非代码块 ATX 标题中尾部带旧版迁移标记（`[sec_id=…]` / `[role=…]`）的行。"""
+    markers = []
+    for line, kind, _mermaid in _kd_iter_body_lines(body):
+        if kind != "prose":
+            continue
+        match = _KD_ATX_HEADING_RE.match(line)
+        if match is None:
+            continue
+        if _KD_LEGACY_HEADING_MARKER_RE.search(match.group(2)):
+            markers.append(line)
+    return markers
+
+
 def _kd_write_warnings(store: KdStore, slug: str, doc: KdDoc) -> list:
-    """write 的非阻塞 warnings[]：缺 [!卡点]、>400 字符文本墙、悬空 [[slug]]。"""
+    """write 的非阻塞 warnings[]：缺 [!卡点]、>400 字符文本墙、悬空 [[slug]]、
+    标题残留旧版迁移标记。"""
     warnings = []
     classified = _kd_iter_body_lines(doc.body)
     has_callout = any(
@@ -761,6 +784,18 @@ def _kd_write_warnings(store: KdStore, slug: str, doc: KdDoc) -> list:
                 "code": KD_WARN_DANGLING_LINKS,
                 "message": "存在悬空 [[slug]] 引用: " + ", ".join(dangling),
                 "targets": dangling,
+            }
+        )
+    legacy_headings = _kd_legacy_heading_markers(doc.body)
+    if legacy_headings:
+        warnings.append(
+            {
+                "code": KD_WARN_LEGACY_HEADING_MARKERS,
+                "message": (
+                    f"正文标题残留 {len(legacy_headings)} 处旧版迁移标记"
+                    "（[sec_id=…] / [role=…]）"
+                ),
+                "headings": legacy_headings,
             }
         )
     return warnings
@@ -1343,6 +1378,125 @@ def cmd_book(args):
         store, "book", [change], plan_token=token_arg, flags=flags
     )
     return _kd_book_result(store, book_id, action, relpath, result)
+
+
+# ---- category：分类中文标签（categories.json v1；list/set/remove 全 fail-closed） ----
+
+
+def _kd_plan_category_change(store: KdStore, action: str, category: str, label):
+    """锁内重建 categories.json 变更计划（fail-closed 单次读取快照在锁内完成）：
+    解析与 base SHA 来自同一批 bytes；以该 live SHA 构造 create/replace
+    `KdFileChange`；remove 缺失键 → NOT_FOUND（0 写入）。"""
+    relpath = KD_CATEGORIES_JSON
+    overrides, existing_sha = kd_read_categories_snapshot(store)
+    if action == "set":
+        overrides[category] = label
+    else:
+        if category not in overrides:
+            raise KdNotFoundError(
+                f"{KD_CATEGORIES_JSON} 中不存在分类标签: {category}"
+                "（运行 kd category list 查看）"
+            )
+        del overrides[category]
+    text = kd_render_categories_text(overrides)
+    if existing_sha is None:
+        change = KdFileChange(
+            relpath=relpath, kind=KD_FILE_KIND_CREATE, post_text=text
+        )
+    else:
+        change = KdFileChange(
+            relpath=relpath,
+            kind=KD_FILE_KIND_REPLACE,
+            expected_sha=existing_sha,
+            post_text=text,
+        )
+    summary = {
+        "relpath": relpath,
+        "category": category,
+        "file_sha256": change.intended_post_sha,
+    }
+    if action == "set":
+        summary["label"] = label
+    return [change], summary, None
+
+
+def _kd_category_list_payload(store: KdStore, overrides: dict) -> dict:
+    merged = dict(KD_DEFAULT_CATEGORY_LABELS)
+    merged.update(overrides)
+    categories = [
+        {
+            "category": key,
+            "label": kd_category_label(merged, key),
+            "custom": key in overrides,
+        }
+        for key in sorted(merged)
+    ]
+    return {
+        "schema_version": KD_SCHEMA_VERSION,
+        "status": "OK",
+        "store_root": str(store.root),
+        "action": "list",
+        "categories": categories,
+        "count": len(categories),
+    }
+
+
+def cmd_category(args):
+    """`kd category list` / `kd category set <category> <label>` /
+    `kd category remove <category>` [--no-undo] [--ignore-interrupted]。
+
+    list 只读但同样 fail-closed（损坏 / 高版本 categories.json → exit 7 / 6）；
+    set/remove 经 `_kd_apply_with_guards`（`prepare` 锁内解析并构造变更）。
+    """
+    store = _kd_resolve_cli_store(args)
+    action = getattr(args, "category_action", None)
+    category = getattr(args, "category", None)
+    label = getattr(args, "label", None)
+    if action not in ("list", "set", "remove"):
+        raise KdUsageError(f"未知 category 动作: {action!r}")
+    if action == "list":
+        if category is not None or label is not None:
+            raise KdUsageError("category list 不接受额外参数")
+        overrides, _live_sha = kd_read_categories_snapshot(store)
+        return _kd_category_list_payload(store, overrides), KD_EXIT_OK
+    if category is None:
+        raise KdUsageError(f"category {action} 需要 <category>")
+    slug = validate_category(category)
+    if action == "set":
+        if label is None:
+            raise KdUsageError("category set 需要 <label>")
+        kd_validate_category_label(label)
+    elif label is not None:
+        raise KdUsageError("category remove 不接受 <label>")
+    state = {}
+    result = _kd_apply_with_guards(
+        store,
+        "category",
+        None,
+        flags=_kd_mutation_flags(args),
+        prepare=_kd_make_plan_prepare(
+            lambda current: _kd_plan_category_change(current, action, slug, label),
+            state,
+        ),
+    )
+    summary = state["summary"]
+    payload = {
+        "schema_version": KD_SCHEMA_VERSION,
+        "status": "OK",
+        "store_root": str(store.root),
+        "action": action,
+        "category": summary["category"],
+        "relpath": summary["relpath"],
+        "file_sha256": summary["file_sha256"],
+        "undo_entry_id": result["undo_entry_id"],
+        "undo_state": result["undo_state"],
+    }
+    if action == "set":
+        payload["label"] = summary["label"]
+    sync_warning = _kd_post_commit_sync(store)
+    if sync_warning:
+        payload["derived_sync_warning"] = sync_warning
+    return payload, KD_EXIT_OK
 
 
 # ---- 多文件变更计划构建：rename / merge / delete ----
@@ -2085,10 +2239,53 @@ def _kd_scan_capture_entries(store: KdStore) -> list:
     return entries
 
 
+def _kd_doctor_unbooked_clusters(docs, books) -> list:
+    """只读建议 `unbooked_clusters`：总文档 >= 3 且含未入书文档的分类。
+
+    入书成员按规范 slug + `legacy_slugs` 别名解析（与站点/书架同一别名规则：
+    先规范 slug，再首个未被占用的 legacy 别名）。"""
+    known = {doc.slug for doc in docs}
+    aliases = {}
+    for doc in docs:
+        for alias in doc.legacy_slugs:
+            if alias not in known and alias not in aliases:
+                aliases[alias] = doc.slug
+    booked = set()
+    for book in books:
+        for _part_title, entries in book.parts:
+            for entry in entries:
+                target = entry.target_slug
+                if target in known:
+                    booked.add(target)
+                elif aliases.get(target) in known:
+                    booked.add(aliases[target])
+    by_category = {}
+    for doc in docs:
+        by_category.setdefault(doc.category, []).append(doc.slug)
+    clusters = []
+    for category in sorted(by_category):
+        slugs = by_category[category]
+        if len(slugs) < 3:
+            continue
+        unbooked = sorted(slug for slug in slugs if slug not in booked)
+        if not unbooked:
+            continue
+        clusters.append(
+            {
+                "category": category,
+                "total_docs": len(slugs),
+                "unbooked_slugs": unbooked,
+            }
+        )
+    return clusters
+
+
 def cmd_doctor(args):
     """`kd doctor [--json]`：只读诊断（dangling_links / orphan_captures /
     degenerate_books / oversized_docs / invalid_files / interrupted_ops /
-    sync_conflicts）；不取变更锁、不受 INTERRUPTED_OP 门控、0 写入。"""
+    sync_conflicts；另附只读建议 legacy_heading_markers / unbooked_clusters，
+    不影响 `clean`；损坏/高版本 `categories.json` 计入 invalid_files）；
+    不取变更锁、不受 INTERRUPTED_OP 门控、0 写入。"""
     store = _kd_resolve_cli_store(args)
     if getattr(args, "fix_rebind", False):
         return _kd_cmd_doctor_fix_rebind(store, args)
@@ -2154,9 +2351,33 @@ def cmd_doctor(args):
         if len(doc.body) > KD_DOCTOR_OVERSIZED_DOC_CHARS
     ]
 
+    legacy_heading_markers = []
+    for doc in docs:
+        headings = _kd_legacy_heading_markers(doc.body)
+        if headings:
+            legacy_heading_markers.append(
+                {
+                    "slug": doc.slug,
+                    "relpath": f"docs/{doc.slug}.md",
+                    "headings": headings,
+                }
+            )
+    unbooked_clusters = _kd_doctor_unbooked_clusters(docs, books)
+
+    _category_labels, category_invalid = kd_load_category_labels(store)
+    category_invalid_files = (
+        [KdInvalidFile(relpath=KD_CATEGORIES_JSON, reason=str(category_invalid))]
+        if category_invalid is not None
+        else []
+    )
     invalid_files = [
         {"relpath": item.relpath, "reason": item.reason}
-        for item in (*doc_invalid, *book_invalid, *cap_invalid)
+        for item in (
+            *doc_invalid,
+            *book_invalid,
+            *cap_invalid,
+            *category_invalid_files,
+        )
     ]
 
     with FileLock(store.lock_path):
@@ -2173,6 +2394,8 @@ def cmd_doctor(args):
         "degenerate_books": degenerate_books,
         "oversized_docs": oversized_docs,
         "invalid_files": invalid_files,
+        "legacy_heading_markers": legacy_heading_markers,
+        "unbooked_clusters": unbooked_clusters,
         "interrupted_ops": interrupted_ops,
         "sync_conflicts": sync_result["changed"],
         "sync_conflicts_checked": sync_result["checked"],

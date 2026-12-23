@@ -16,7 +16,7 @@ The engine uses only the Python ≥ 3.9 standard library, with no third-party de
 
 ## KnowledgeDock (`kd`)
 
-The same repository also ships **KnowledgeDock** (`kd`, 17 top-level subcommands), a sibling product: a human-first evergreen knowledge base. Every doc is ordinary Markdown (`docs/<slug>.md`) and is the single source of truth — only the guarded `kd` commands (`write` / `capture` / `book` / `merge` / `delete`) may write it, with the local index derived and rebuildable. If you used the legacy knowledge dimension of an old TopicDock store (`~/.topicdock/knowledge/`), `kd migrate-topicdock` migrates it into a kd store without touching the source. Both products install with the same one-line installer — `--tool all` is the default (`--tool topicdock` installs td alone) — and the full `kd` command contract lives in [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md).
+The same repository also ships **KnowledgeDock** (`kd`, 18 top-level subcommands), a sibling product: a human-first evergreen knowledge base. Every doc is ordinary Markdown (`docs/<slug>.md`) and is the single source of truth — only the guarded `kd` commands (`write` / `capture` / `book` / `merge` / `delete`) may write it, with the local index derived and rebuildable. If you used the legacy knowledge dimension of an old TopicDock store (`~/.topicdock/knowledge/`), `kd migrate-topicdock` migrates it into a kd store without touching the source. Both products install with the same one-line installer — `--tool all` is the default (`--tool topicdock` installs td alone) — and the full `kd` command contract lives in [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md).
 
 ## Highlights & Core Concepts
 
@@ -210,5 +210,5 @@ The store is made of ordinary files, so any backup or sync tool works on it. `to
 - [`SKILL.md`](tools/topicdock/SKILL.md): the resident rules and the complete workflow contract for the main agent
 - [`references/markdown-spec.md`](tools/topicdock/references/markdown-spec.md): exact syntax of `topics/<id>.md` and `hops/hop-NNN.md`, escaping rules, and cold-rebuild invariants
 - [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md): all 13 top-level subcommands, JSON input/output schemas, exit codes `0–7`, the `STALE_BASE` absorption protocol, the sync-hook/probe contract, and the multi-client installer flags
-- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md): the `kd` command contract — all 17 subcommands, flags, JSON schemas, and exit codes
+- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md): the `kd` command contract — all 18 subcommands, flags, JSON schemas, and exit codes
 - [`README.zh-CN.md`](README.zh-CN.md): this page in Simplified Chinese

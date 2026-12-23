@@ -39,7 +39,7 @@ _TOOL_NAME = "topicdock"
 _KD_TOOL_NAME = "knowledgedock"
 
 _TD_SPEC_VERSION = "13"
-_KD_SPEC_VERSION = "17"
+_KD_SPEC_VERSION = "18"
 
 _TOPICDOCK_SKILL_MD = _TOOLS_ROOT / "topicdock" / "SKILL.md"
 _TOPICDOCK_REFERENCES_DIR = _TOOLS_ROOT / "topicdock" / "references"

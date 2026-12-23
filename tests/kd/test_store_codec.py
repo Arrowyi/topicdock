@@ -9,6 +9,7 @@ docs/books/captures 编解码、2 态有效状态推导、fail-soft invalid_file
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -589,6 +590,203 @@ class TestStoreScanning(KdTestCase):
         store = self._store()
         shutil.rmtree(store.docs_dir)
         self.assertEqual(kd.scan_docs(store), ([], []))
+
+
+class TestCategoryLabelsCodec(KdTestCase):
+    """C1：`categories.json` v1 解析 / 严格校验 / 默认合并 / fail-soft 与 fail-closed 入口。"""
+
+    VALID_TEXT = (
+        '{"schema_version": 1, "labels": {"retrieval-and-algorithms": "信息检索与图算法"}}'
+    )
+
+    def test_validate_category_label_bounds(self):
+        for value in ("通用", "信息检索与图算法", "a", "x" * 64, "  带空格标签  ", "A & <b>"):
+            self.assertEqual(kd.kd_validate_category_label(value), value)
+        for value in (
+            "",
+            " ",
+            "   ",
+            "a" * 65,
+            "  " + "a" * 65 + "  ",  # strip 后 65 > 64
+            "行1\n行2",
+            "行1\r行2",
+            "制表\t符",
+            "\x00标签",
+            "\x1f标签",
+            "标签\x7f",
+            123,
+            None,
+            ["标签"],
+        ):
+            with self.assertRaises(kd.KdInvalidInputError, msg=repr(value)):
+                kd.kd_validate_category_label(value)
+
+    def test_parse_categories_labels_valid_and_sorted(self):
+        labels = kd.kd_parse_categories_labels(
+            '{"schema_version": 1, "labels": {"zeta": "乙", "alpha": "甲"}}'
+        )
+        self.assertEqual(list(labels), ["alpha", "zeta"])
+        self.assertEqual(labels, {"alpha": "甲", "zeta": "乙"})
+        self.assertEqual(
+            kd.kd_parse_categories_labels('{"schema_version": 1, "labels": {}}'), {}
+        )
+
+    def test_parse_categories_rejects_corrupt_json(self):
+        for text in ("{oops", "", "not json", '{"schema_version": 1, "labels": {', "[]"):
+            with self.assertRaises(kd.KdInvalidInputError, msg=repr(text)):
+                kd.kd_parse_categories_labels(text)
+
+    def test_parse_categories_rejects_high_schema_version(self):
+        with self.assertRaises(kd.KdSchemaVersionError) as ctx:
+            kd.kd_parse_categories_labels('{"schema_version": 2, "labels": {}}')
+        self.assertIn("kd doctor", str(ctx.exception))
+        for version in (0, 3, 99):
+            with self.assertRaises(kd.KdSchemaVersionError):
+                kd.kd_parse_categories_labels(
+                    '{"schema_version": %d, "labels": {}}' % version
+                )
+
+    def test_parse_categories_rejects_schema_violations(self):
+        bad_texts = (
+            '{"labels": {}}',  # 缺 schema_version
+            '{"schema_version": "1", "labels": {}}',  # 非整数
+            '{"schema_version": true, "labels": {}}',  # bool 非整数
+            '{"schema_version": 1.0, "labels": {}}',  # float 非整数
+            '{"schema_version": null, "labels": {}}',
+            '{"schema_version": 1}',  # 缺 labels
+            '{"schema_version": 1, "labels": []}',
+            '{"schema_version": 1, "labels": {}, "extra": 1}',
+            '{"schema_version": 1, "labels": {"retrieval-and-algorithms": ""}}',
+            '{"schema_version": 1, "labels": {"retrieval-and-algorithms": "   "}}',
+            '{"schema_version": 1, "labels": {"retrieval-and-algorithms": "a\\nb"}}',
+            '{"schema_version": 1, "labels": {"retrieval-and-algorithms": "a\\u0000b"}}',
+            '{"schema_version": 1, "labels": {"retrieval-and-algorithms": "a\\u007fb"}}',
+            '{"schema_version": 1, "labels": {"retrieval-and-algorithms": 123}}',
+            '{"schema_version": 1, "labels": {"retrieval-and-algorithms": null}}',
+            '{"schema_version": 1, "labels": {"' + "a" * 65 + '": "ok"}}',
+            '{"schema_version": 1, "labels": {"' + "a" * 33 + '": "ok"}}',
+            '{"schema_version": 1, "labels": {"BadCat": "ok"}}',
+            '{"schema_version": 1, "labels": {"under_score": "ok"}}',
+            '{"schema_version": 1, "labels": {"": "ok"}}',
+            '{"schema_version": 1, "labels": {"中文": "ok"}}',
+            '{"schema_version": 1, "labels": {"abc ": "ok"}}',
+        )
+        for text in bad_texts:
+            with self.assertRaises(kd.KdInvalidInputError, msg=text):
+                kd.kd_parse_categories_labels(text)
+
+    def test_render_categories_text_format_and_roundtrip(self):
+        labels = {"zeta": "乙", "alpha": "甲"}
+        text = kd.kd_render_categories_text(labels)
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(
+            text,
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "labels": {"alpha": "甲", "zeta": "乙"},
+                },
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+        )
+        self.assertEqual(kd.kd_parse_categories_labels(text), labels)
+
+    def test_read_categories_snapshot_fail_closed(self):
+        store = self._store()
+        self.assertEqual(kd.kd_read_categories_snapshot(store), ({}, None))
+        store.categories_path.write_text(self.VALID_TEXT, encoding="utf-8")
+        expected_sha = hashlib.sha256(
+            store.categories_path.read_bytes()
+        ).hexdigest()
+        self.assertEqual(
+            kd.kd_read_categories_snapshot(store),
+            (
+                {"retrieval-and-algorithms": "信息检索与图算法"},
+                expected_sha,
+            ),
+        )
+        store.categories_path.write_text("{broken", encoding="utf-8")
+        with self.assertRaises(kd.KdInvalidInputError) as ctx:
+            kd.kd_read_categories_snapshot(store)
+        self.assertIn("kd doctor", str(ctx.exception))
+        store.categories_path.write_text(
+            '{"schema_version": 2, "labels": {}}', encoding="utf-8"
+        )
+        with self.assertRaises(kd.KdSchemaVersionError) as ctx:
+            kd.kd_read_categories_snapshot(store)
+        self.assertIn("kd doctor", str(ctx.exception))
+
+    def test_load_category_labels_fail_soft_merge_and_fallback(self):
+        store = self._store()
+        labels, invalid = kd.kd_load_category_labels(store)
+        self.assertIsNone(invalid)
+        self.assertEqual(len(labels), 12)
+        for slug in (
+            "llm-engineering",
+            "retrieval-and-algorithms",
+            "system-architecture",
+            "product-and-tooling",
+            "information-retrieval",
+            "architecture-principles",
+            "concurrency",
+            "data-lifecycle",
+            "data-portability",
+            "interface-design",
+            "storage-architecture",
+            "general",
+        ):
+            self.assertIn(slug, labels)
+            self.assertTrue(labels[slug].strip())
+        self.assertEqual(
+            kd.kd_category_label(labels, "llm-engineering"), "大模型与 Agent 工程"
+        )
+        self.assertEqual(kd.kd_category_label(labels, "unlisted"), "unlisted")
+
+        # 合法覆盖：覆盖默认键 + 新增未列出键，默认其余保留
+        store.categories_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "labels": {
+                        "llm-engineering": "自定义工程名",
+                        "new-cat": "新分类",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        labels, invalid = kd.kd_load_category_labels(store)
+        self.assertIsNone(invalid)
+        self.assertEqual(kd.kd_category_label(labels, "llm-engineering"), "自定义工程名")
+        self.assertEqual(kd.kd_category_label(labels, "new-cat"), "新分类")
+        self.assertEqual(kd.kd_category_label(labels, "general"), "通用")
+
+        # 损坏 JSON → 回退内置默认 + 原因
+        store.categories_path.write_text("{corrupt", encoding="utf-8")
+        labels, invalid = kd.kd_load_category_labels(store)
+        self.assertIsNotNone(invalid)
+        self.assertIn("kd doctor", invalid)
+        self.assertEqual(labels, kd.KD_DEFAULT_CATEGORY_LABELS)
+
+        # 高版本 → 回退内置默认 + 原因
+        store.categories_path.write_text(
+            '{"schema_version": 2, "labels": {"llm-engineering": "覆盖"}}',
+            encoding="utf-8",
+        )
+        labels, invalid = kd.kd_load_category_labels(store)
+        self.assertIsNotNone(invalid)
+        self.assertEqual(labels, kd.KD_DEFAULT_CATEGORY_LABELS)
+        self.assertEqual(
+            kd.kd_category_label(labels, "llm-engineering"), "大模型与 Agent 工程"
+        )
+
+    def test_store_categories_path_property(self):
+        store = self._store()
+        self.assertEqual(store.categories_path, store.root / "categories.json")
 
 
 class TestEffectiveStatus(KdTestCase):

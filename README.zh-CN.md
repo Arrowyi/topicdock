@@ -16,7 +16,7 @@ TopicDock 把记忆的单位从客户端绑定的「会话」换成你自己拥�
 
 ## KnowledgeDock（`kd`）
 
-同一仓库还内置姊妹产品 **KnowledgeDock**（`kd`，17 个顶层子命令）：一个「人读优先」的常青知识库。每篇文档都是普通 Markdown（`docs/<slug>.md`），是唯一事实源——只允许经带守卫的 `kd` 命令（`write` / `capture` / `book` / `merge` / `delete`）写入，本地索引为派生物、可重建。若你用过旧版 TopicDock 库中的知识维（`~/.topicdock/knowledge/`），`kd migrate-topicdock` 会将其迁移到 kd 库，且绝不改动遗留源目录。两个产品共用同一条一键安装命令（`--tool all` 为默认；`--tool topicdock` 只装 td），完整 `kd` 命令契约见 [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md)。
+同一仓库还内置姊妹产品 **KnowledgeDock**（`kd`，18 个顶层子命令）：一个「人读优先」的常青知识库。每篇文档都是普通 Markdown（`docs/<slug>.md`），是唯一事实源——只允许经带守卫的 `kd` 命令（`write` / `capture` / `book` / `merge` / `delete`）写入，本地索引为派生物、可重建。若你用过旧版 TopicDock 库中的知识维（`~/.topicdock/knowledge/`），`kd migrate-topicdock` 会将其迁移到 kd 库，且绝不改动遗留源目录。两个产品共用同一条一键安装命令（`--tool all` 为默认；`--tool topicdock` 只装 td），完整 `kd` 命令契约见 [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md)。
 
 ## 核心特性与概念
 
@@ -210,5 +210,5 @@ TopicDock v1 面向 macOS / Linux。Windows 用户请在 WSL 中运行一键安�
 - [`SKILL.md`](tools/topicdock/SKILL.md)：常驻 3 行唤醒守则与主 Agent 完整工作流契约
 - [`references/markdown-spec.md`](tools/topicdock/references/markdown-spec.md)：`topics/<id>.md` 与 `hops/hop-NNN.md` 的精确语法、转义规则与冷重建不变量
 - [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md)：13 个顶层子命令参数、JSON 输入/输出 Schema、退出码（`0–7`）、`STALE_BASE` 吸收协议、同步钩子/探针契约与多客户端安装器参数
-- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md)：`kd` 命令契约——全部 17 个子命令、参数、JSON Schema 与退出码
+- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md)：`kd` 命令契约——全部 18 个子命令、参数、JSON Schema 与退出码
 - [`README.md`](README.md)：本页的英文版

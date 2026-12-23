@@ -1733,5 +1733,629 @@ class TestExportSiteAndZip(KdServeExportTestCase):
                 self.assertEqual(actual, sha, relpath)
 
 
+class TestServeLanPendingHint(KdServeExportTestCase):
+    """C3/AC7：`serve --lan` 在存在待整理素材时输出可见非阻塞提示（回环不变）。"""
+
+    def test_lan_banner_hints_pending_captures_only_when_present(self):
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="主文档", body="正文。")
+        self.write_capture(store, "doc-a", core="待整理素材核心")
+        handle = self.start_serve(store, "--lan")
+        banner = handle.drain_stderr()
+        self.assertIn("0.0.0.0", banner)
+        self.assertIn("待整理素材", banner)
+        self.assertIn("局域网", banner)
+        self.assertEqual(handle.stop(), 0)
+
+        # 移除素材后重新启动：横幅不再提示（DB 同步后 captures 表为空）
+        capture_path = store.captures_dir / "doc-a" / f"{CAPTURE_ID_1}.md"
+        capture_path.unlink()
+        clean_handle = self.start_serve(store, "--lan")
+        clean_banner = clean_handle.drain_stderr()
+        self.assertIn("0.0.0.0", clean_banner)
+        self.assertNotIn("待整理素材", clean_banner)
+        self.assertEqual(clean_handle.stop(), 0)
+
+    def test_loopback_banner_has_no_pending_hint(self):
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="主文档", body="正文。")
+        self.write_capture(store, "doc-a", core="待整理素材核心")
+        handle = self.start_serve(store)
+        stderr = handle.drain_stderr()
+        self.assertNotIn("待整理素材", stderr)
+        self.assertEqual(handle.start_payload["host"], "127.0.0.1")
+        self.assertEqual(handle.stop(), 0)
+
+
+class TestExportSitePendingPrivacy(KdServeExportTestCase):
+    """C3/AC7：默认 `--site` 剥离待整理素材预览与 capture 独占媒体；
+    `--include-pending` 原样保留；重渲染与本地预览逐字节仅差 details 区块。"""
+
+    DETAILS_OPEN = b'<details class="kd-pending-captures">'
+
+    def build_store(self):
+        store = self.make_store()
+        self.write_asset(
+            store,
+            "assets/doc-a/owned.svg",
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+        )
+        self.write_asset(store, "assets/doc-a/shared.png", b"shared-media")
+        self.write_asset(store, "assets/doc-a/capture.png", b"capture-only-media")
+        self.write_asset(store, "assets/doc-c/only.png", b"capture-c-only-media")
+        self.write_doc(
+            store,
+            "doc-a",
+            title="主文档",
+            body=(
+                "主文档正文。\n\n"
+                "![自有](assets/doc-a/owned.svg)\n\n"
+                "![共享](assets/doc-a/shared.png)\n"
+            ),
+        )
+        self.write_doc(store, "doc-b", title="引用方", body="引用 [[doc-a]]。\n")
+        self.write_doc(store, "doc-c", title="独占素材文档", body="第三篇正文。\n")
+        self.write_book(
+            store,
+            "bk",
+            title="测试书",
+            entries=(("doc-a", "", "第一章", ""), ("doc-b", "", "第二章", "")),
+        )
+        self.write_capture(
+            store,
+            "doc-a",
+            core=(
+                "捕获核心。\n\n"
+                "![独占](assets/doc-a/capture.png)\n\n"
+                "![共享素材](assets/doc-a/shared.png)\n"
+            ),
+            examples="示例 [[doc-b]]。",
+            confusion="困惑。",
+        )
+        self.write_capture(
+            store,
+            "doc-c",
+            capture_id="20261221-101600-cd34",
+            core="独占素材 ![x](assets/doc-c/only.png)",
+            examples="示例。",
+            confusion="困惑。",
+        )
+        return store
+
+    def test_ac7_default_export_strips_pending_preview_and_exclusive_media(self):
+        store = self.build_store()
+        self.run_json(["index", "--store-dir", str(store.root), "--json"])
+        preview_docs = store.site_dir / "docs"
+        preview_a = (preview_docs / "doc-a.html").read_bytes()
+        preview_b = (preview_docs / "doc-b.html").read_bytes()
+        self.assertIn(self.DETAILS_OPEN, preview_a)
+        self.assertIn("待整理新素材".encode("utf-8"), preview_a)
+        self.assertTrue((store.site_dir / "assets/media/doc-a/capture.png").is_file())
+        self.assertTrue((store.site_dir / "assets/media/doc-a/shared.png").is_file())
+        self.assertTrue((store.site_dir / "assets/media/doc-c/only.png").is_file())
+
+        out_default = self.tmp_root / "out" / "default-site"
+        payload = self.run_json(
+            [
+                "export",
+                "--site",
+                "--out",
+                str(out_default),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(payload["mode"], "site")
+        stripped_a = (out_default / "docs" / "doc-a.html").read_bytes()
+        self.assertNotIn(b"kd-pending-captures", stripped_a)
+        self.assertNotIn("待整理新素材".encode("utf-8"), stripped_a)
+        self.assertNotIn(b"cap-1-", stripped_a)
+        self.assertNotIn(b"data-capture-id", stripped_a)
+        # 重渲染零漂移：剥离页 == 预览页仅删去 details 区块
+        start = preview_a.index(self.DETAILS_OPEN)
+        end = preview_a.index(b"</details>", start) + len(b"</details>")
+        self.assertEqual(stripped_a, preview_a[:start] + preview_a[end:])
+        self.assertIn(b"kd-book-pager", stripped_a)
+        self.assertIn(b"kd-backlinks", stripped_a)
+        self.assertEqual(
+            (out_default / "docs" / "doc-b.html").read_bytes(), preview_b
+        )
+        # capture 独占媒体不复制；doc 自有 / doc+capture 共享媒体照常复制
+        self.assertTrue((out_default / "assets/media/doc-a/owned.svg").is_file())
+        self.assertTrue((out_default / "assets/media/doc-a/shared.png").is_file())
+        self.assertFalse((out_default / "assets/media/doc-a/capture.png").exists())
+        self.assertFalse((out_default / "assets/media/doc-c/only.png").exists())
+        self.assertFalse((out_default / "assets/media/doc-c").exists())
+        out_files = [path for path in out_default.rglob("*") if path.is_file()]
+        self.assertEqual(payload["files_copied"], len(out_files))
+
+        out_full = self.tmp_root / "out" / "full-site"
+        payload_full = self.run_json(
+            [
+                "export",
+                "--site",
+                "--include-pending",
+                "--out",
+                str(out_full),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(payload_full["mode"], "site")
+        self.assertEqual(
+            (out_full / "docs" / "doc-a.html").read_bytes(), preview_a
+        )
+        self.assertEqual(
+            (out_full / "docs" / "doc-b.html").read_bytes(), preview_b
+        )
+        for name in ("owned.svg", "shared.png", "capture.png"):
+            self.assertTrue(
+                (out_full / "assets/media/doc-a" / name).is_file(), name
+            )
+        self.assertTrue((out_full / "assets/media/doc-c/only.png").is_file())
+        full_files = [path for path in out_full.rglob("*") if path.is_file()]
+        self.assertEqual(payload_full["files_copied"], len(full_files))
+
+    def test_include_pending_rejections_exit_2(self):
+        store = self.build_store()
+        store_args = ["--store-dir", str(store.root), "--json"]
+        out_root = self.tmp_root / "out"
+        for argv, out_path in (
+            (
+                [
+                    "export",
+                    "--include-pending",
+                    "--book",
+                    "bk",
+                    "--out",
+                    str(out_root / "book.html"),
+                    *store_args,
+                ],
+                out_root / "book.html",
+            ),
+            (
+                [
+                    "export",
+                    "--include-pending",
+                    "--zip",
+                    "--out",
+                    str(out_root / "backup.zip"),
+                    *store_args,
+                ],
+                out_root / "backup.zip",
+            ),
+        ):
+            payload = self.run_json(argv, expected_code=2)
+            self.assertEqual(payload["status"], "USAGE_ERROR")
+            self.assertIn("--include-pending", payload["error"])
+            self.assertFalse(out_path.exists())
+        bare_out = out_root / "bare-site"
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stderr(io.StringIO()):
+                kd.main(
+                    [
+                        "export",
+                        "--include-pending",
+                        "--out",
+                        str(bare_out),
+                        *store_args,
+                    ]
+                )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertFalse(bare_out.exists())
+
+    def _site_docs_row(self, store, slug):
+        conn = kd._kd_open_index_read(store)
+        self.assertIsNotNone(conn)
+        try:
+            row = conn.execute(
+                "SELECT pending, captures_sig FROM site_docs WHERE slug = ?",
+                (slug,),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        return dict(row)
+
+    def test_default_export_refuses_rolled_back_site_divergence(self):
+        """post-render/pre-COMMIT 刷新失败 → 页面/媒体已落盘、site 表回滚：
+        (1) 默认导出因刷新 warning 直接拒绝；(2) 回滚后的状态与当前一致时增量
+        追赶不会改写泄漏页 → 默认导出仍因暂存标记扫描拒绝；(3) --include-pending
+        按用户显式意图放行；(4) kd index --rebuild 修复后默认导出恢复干净。"""
+        store = self.make_store()
+        self.write_asset(store, "assets/doc-a/cap.png", b"capture-only-media")
+        self.write_asset(
+            store,
+            "assets/doc-a/owned.svg",
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+        )
+        self.write_doc(
+            store,
+            "doc-a",
+            title="主文档",
+            body="主文档正文。\n\n![自有](assets/doc-a/owned.svg)\n",
+        )
+        self.run_json(["index", "--store-dir", str(store.root), "--json"])
+        page_path = store.site_dir / "docs" / "doc-a.html"
+        self.assertNotIn(kd.KD_EXPORT_PENDING_MARKER, page_path.read_bytes())
+        self.write_capture(
+            store,
+            "doc-a",
+            core="核心素材 ![图](assets/doc-a/cap.png)",
+        )
+
+        # 刷新在脏页写入 + 媒体镜像之后、SQLite COMMIT 之前强制失败
+        out_div = self.tmp_root / "out-div" / "site"
+        with mock.patch.object(
+            kd,
+            "_kd_site_build_shelf_js",
+            side_effect=RuntimeError("injected post-render pre-commit failure"),
+        ):
+            payload = self.run_json(
+                [
+                    "export",
+                    "--site",
+                    "--out",
+                    str(out_div),
+                    "--store-dir",
+                    str(store.root),
+                    "--json",
+                ],
+                expected_code=1,
+            )
+        self.assertEqual(payload["status"], "ERROR")
+        self.assertIn("kd index", payload["error"])
+        self.assertIn("--include-pending", payload["error"])
+        self.assertFalse(out_div.exists())
+        self.assertFalse(out_div.parent.exists())
+        # 泄漏现场：页面带折叠区块、独占媒体已镜像；site 表已回滚（无 captures_sig）
+        self.assertIn(kd.KD_EXPORT_PENDING_MARKER, page_path.read_bytes())
+        leaked_media = store.site_dir / "assets" / "media" / "doc-a" / "cap.png"
+        self.assertTrue(leaked_media.is_file())
+        self.assertEqual(self._site_docs_row(store, "doc-a")["captures_sig"], "")
+        self.assertEqual(self._site_docs_row(store, "doc-a")["pending"], 0)
+
+        # 模拟 capture 同步也未留存（原始 capture 被撤下）：后续成功增量刷新
+        # 计算出的当前状态与回滚后的 site 行一致 → 页面不脏，泄漏区块与媒体残留
+        (store.captures_dir / "doc-a" / f"{CAPTURE_ID_1}.md").unlink()
+        self.run_json(["index", "--store-dir", str(store.root), "--json"])
+        self.assertIn(kd.KD_EXPORT_PENDING_MARKER, page_path.read_bytes())
+        self.assertTrue(leaked_media.is_file())
+        self.assertEqual(self._site_docs_row(store, "doc-a")["captures_sig"], "")
+        self.assertEqual(self._site_docs_row(store, "doc-a")["pending"], 0)
+
+        # 层 2：暂存标记扫描拒绝，不产出任何未剥离输出且无暂存残留
+        out_div_scan = self.tmp_root / "out-div-scan" / "site"
+        payload = self.run_json(
+            [
+                "export",
+                "--site",
+                "--out",
+                str(out_div_scan),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ],
+            expected_code=1,
+        )
+        self.assertEqual(payload["status"], "ERROR")
+        self.assertIn("kd index --rebuild", payload["error"])
+        self.assertIn("--include-pending", payload["error"])
+        self.assertIn("docs/doc-a.html", payload["error"])
+        self.assertFalse(out_div_scan.exists())
+        self.assertEqual(list(out_div_scan.parent.iterdir()), [])
+
+        # --include-pending：用户显式要求当前本地预览快照 → 原样放行
+        out_as_is = self.tmp_root / "out-div-as-is" / "site"
+        as_is = self.run_json(
+            [
+                "export",
+                "--site",
+                "--include-pending",
+                "--out",
+                str(out_as_is),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(as_is["mode"], "site")
+        self.assertIn(
+            kd.KD_EXPORT_PENDING_MARKER,
+            (out_as_is / "docs" / "doc-a.html").read_bytes(),
+        )
+        self.assertTrue((out_as_is / "assets/media/doc-a/cap.png").is_file())
+
+        # 审阅补洞（media-only 残留）：撤下 capture 后再改文档正文并成功增量索引
+        # → 页面被干净重渲染（无标记），capture 镜像不再进入 asset-source 重算
+        # → 孤儿媒体残留且无 site_asset_refs 行覆盖。两层拒绝均不触发 → 默认
+        # 导出成功，但孤儿媒体不进输出（doc 自有媒体照常复制）。
+        self.write_doc(
+            store,
+            "doc-a",
+            title="主文档",
+            body="修订正文。\n\n![自有](assets/doc-a/owned.svg)\n",
+        )
+        self.run_json(["index", "--store-dir", str(store.root), "--json"])
+        self.assertNotIn(kd.KD_EXPORT_PENDING_MARKER, page_path.read_bytes())
+        self.assertIn("修订正文".encode("utf-8"), page_path.read_bytes())
+        self.assertTrue(leaked_media.is_file())
+        self.assertEqual(self._site_docs_row(store, "doc-a")["captures_sig"], "")
+        conn = kd._kd_open_index_read(store)
+        self.assertIsNotNone(conn)
+        try:
+            asset_rows = [
+                row["asset"]
+                for row in conn.execute(
+                    "SELECT asset FROM site_asset_refs WHERE asset = ?",
+                    ("assets/doc-a/cap.png",),
+                )
+            ]
+        finally:
+            conn.close()
+        self.assertEqual(asset_rows, [])
+        out_media_only = self.tmp_root / "out-div-media" / "site"
+        media_only = self.run_json(
+            [
+                "export",
+                "--site",
+                "--out",
+                str(out_media_only),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(media_only["mode"], "site")
+        media_page = (out_media_only / "docs" / "doc-a.html").read_bytes()
+        self.assertNotIn(kd.KD_EXPORT_PENDING_MARKER, media_page)
+        self.assertIn("修订正文".encode("utf-8"), media_page)
+        self.assertFalse(
+            (out_media_only / "assets/media/doc-a/cap.png").exists()
+        )
+        self.assertTrue(
+            (out_media_only / "assets/media/doc-a/owned.svg").is_file()
+        )
+        self.assertTrue((out_media_only / "index.html").is_file())
+
+        # 冷重建修复站点树后默认导出恢复：无折叠区块、无孤儿/capture 媒体
+        self.run_json(
+            ["index", "--rebuild", "--store-dir", str(store.root), "--json"]
+        )
+        self.assertNotIn(kd.KD_EXPORT_PENDING_MARKER, page_path.read_bytes())
+        self.assertFalse(leaked_media.exists())
+        out_ok = self.tmp_root / "out-div-ok" / "site"
+        ok = self.run_json(
+            [
+                "export",
+                "--site",
+                "--out",
+                str(out_ok),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(ok["mode"], "site")
+        self.assertNotIn(
+            kd.KD_EXPORT_PENDING_MARKER,
+            (out_ok / "docs" / "doc-a.html").read_bytes(),
+        )
+        self.assertFalse(
+            (out_ok / "assets" / "media" / "doc-a" / "cap.png").exists()
+        )
+        self.assertTrue(
+            (out_ok / "assets" / "media" / "doc-a" / "owned.svg").is_file()
+        )
+
+    def test_default_export_refuses_flush_failure_before_html_write(self):
+        """层 1：派生刷新在页面写入前失败 → 默认导出带 kd index 提示拒绝；
+        --include-pending 仍按原样 fail-soft 放行。"""
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="主文档", body="正文。\n")
+        self.run_json(["index", "--store-dir", str(store.root), "--json"])
+        out_refused = self.tmp_root / "out-flush-fail" / "site"
+        out_as_is = self.tmp_root / "out-flush-as-is" / "site"
+        with mock.patch.object(
+            kd,
+            "_kd_sync_locked",
+            side_effect=RuntimeError("injected sync failure before site render"),
+        ):
+            payload = self.run_json(
+                [
+                    "export",
+                    "--site",
+                    "--out",
+                    str(out_refused),
+                    "--store-dir",
+                    str(store.root),
+                    "--json",
+                ],
+                expected_code=1,
+            )
+            self.assertEqual(payload["status"], "ERROR")
+            self.assertIn("kd index", payload["error"])
+            self.assertIn("--include-pending", payload["error"])
+            self.assertFalse(out_refused.exists())
+            self.assertFalse(out_refused.parent.exists())
+            as_is = self.run_json(
+                [
+                    "export",
+                    "--site",
+                    "--include-pending",
+                    "--out",
+                    str(out_as_is),
+                    "--store-dir",
+                    str(store.root),
+                    "--json",
+                ]
+            )
+        self.assertEqual(as_is["mode"], "site")
+        self.assertIn("derived_sync_warning", as_is)
+        self.assertTrue((out_as_is / "index.html").is_file())
+
+
+class TestCategoryLabelsExport(KdServeExportTestCase):
+    """C1/AC2/AC3：category 标签进入 `export --zip` 与 `export --book`（转义 + fail-soft）。"""
+
+    def set_category(self, store, category, label):
+        return self.run_json(
+            [
+                "category",
+                "set",
+                category,
+                label,
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+
+    def test_ac2_export_zip_includes_categories_json_and_manifest_line(self):
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="文档甲", body="正文")
+        self.write_book(store, "bk", title="书甲")
+        self.set_category(store, "retrieval-and-algorithms", "信息检索与图算法")
+        expected_bytes = store.categories_path.read_bytes()
+        out_zip = self.tmp_root / "out" / "backup-cat.zip"
+        payload = self.run_json(
+            [
+                "export",
+                "--zip",
+                "--out",
+                str(out_zip),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(payload["mode"], "zip")
+        self.assertEqual(payload["files"], 3)
+        self.assertEqual(payload["manifest_entries"], 3)
+        with zipfile.ZipFile(str(out_zip), "r") as archive:
+            names = archive.namelist()
+            self.assertIn("categories.json", names)
+            self.assertEqual(archive.read("categories.json"), expected_bytes)
+            manifest = archive.read("manifest-sha256.txt").decode("utf-8")
+            lines = [line for line in manifest.splitlines() if line.strip()]
+            self.assertEqual(len(lines), 3)
+            hashed = {}
+            for line in lines:
+                sha, sep, relpath = line.partition("  ")
+                self.assertEqual(sep, "  ", line)
+                hashed[relpath] = sha
+            self.assertEqual(
+                hashed["categories.json"],
+                hashlib.sha256(expected_bytes).hexdigest(),
+            )
+            for relpath, sha in hashed.items():
+                self.assertEqual(
+                    hashlib.sha256(archive.read(relpath)).hexdigest(), sha, relpath
+                )
+
+    def test_ac2_export_book_resolves_and_escapes_category_label(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "doc-a",
+            title="文档甲",
+            category="retrieval-and-algorithms",
+            body="正文",
+        )
+        self.write_doc(
+            store, "doc-b", title="文档乙", category="unlisted-cat", body="正文乙"
+        )
+        self.write_book(
+            store,
+            "bk",
+            title="书甲",
+            category="retrieval-and-algorithms",
+            entries=(("doc-a", "", "第一章", ""), ("doc-b", "", "第二章", "")),
+        )
+        label = '信息 & "图" <算法>'
+        self.set_category(store, "retrieval-and-algorithms", label)
+        out = self.tmp_root / "out" / "book-cat.html"
+        payload = self.run_json(
+            [
+                "export",
+                "--book",
+                "bk",
+                "--out",
+                str(out),
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(payload["mode"], "book")
+        self.assertEqual(payload["chapters"], 2)
+        self.assertEqual(payload["warnings"], [])
+        text = out.read_text(encoding="utf-8")
+        escaped = kd.kd_escape_html(label)
+        self.assertNotIn(label, text)
+        self.assertEqual(text.count(f'<span class="kd-category">{escaped}</span>'), 2)
+        self.assertIn(f"<title>书甲 · {escaped} — KnowledgeDock</title>", text)
+        self.assertIn('<span class="kd-category">unlisted-cat</span>', text)
+        self.assertNotIn("<算法>", text)
+        for tag in re.findall(r"<[^>]+>", text):
+            self.assertIsNone(
+                re.search(r"\son[a-z]+\s*=", tag, re.IGNORECASE), tag
+            )
+
+    def test_ac3_export_book_fail_soft_on_corrupt_and_high_version(self):
+        cases = (
+            b"{not json",
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "labels": {"retrieval-and-algorithms": "覆盖中文名"},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8"),
+        )
+        for index, content in enumerate(cases):
+            store = self.make_store()
+            self.write_doc(
+                store,
+                "doc-a",
+                title="文档甲",
+                category="retrieval-and-algorithms",
+                body="正文",
+            )
+            self.write_book(
+                store,
+                "bk",
+                title="书甲",
+                category="retrieval-and-algorithms",
+                entries=(("doc-a", "", "第一章", ""),),
+            )
+            store.categories_path.write_bytes(content)
+            before = store.categories_path.read_bytes()
+            out = self.tmp_root / "out" / f"book-failsoft-{index}.html"
+            payload = self.run_json(
+                [
+                    "export",
+                    "--book",
+                    "bk",
+                    "--out",
+                    str(out),
+                    "--store-dir",
+                    str(store.root),
+                    "--json",
+                ]
+            )
+            self.assertEqual(payload["mode"], "book")
+            self.assertEqual(payload["warnings"], [])
+            text = out.read_text(encoding="utf-8")
+            self.assertIn('<span class="kd-category">信息检索与图算法</span>', text)
+            self.assertIn(
+                "<title>书甲 · 信息检索与图算法 — KnowledgeDock</title>", text
+            )
+            self.assertNotIn("覆盖中文名", text)
+            self.assertEqual(store.categories_path.read_bytes(), before)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

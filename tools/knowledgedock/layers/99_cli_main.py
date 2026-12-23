@@ -33,6 +33,8 @@ def _format_output(payload, as_json: bool) -> str:
         "dst_slug",
         "book_id",
         "action",
+        "category",
+        "label",
         "legacy_slugs",
         "dry_run",
         "plan_token",
@@ -156,6 +158,7 @@ def _format_output(payload, as_json: bool) -> str:
                 )
     for key in (
         "targets",
+        "categories",
         "rewritten_docs",
         "rewritten_books",
         "rewritten_captures",
@@ -173,6 +176,8 @@ def _format_output(payload, as_json: bool) -> str:
         "orphan_captures",
         "oversized_docs",
         "invalid_files",
+        "legacy_heading_markers",
+        "unbooked_clusters",
         "interrupted_ops",
         "sync_conflicts",
         "migrated_docs",
@@ -389,6 +394,31 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_store_dir_flag(shelf_parser, suppress_default=True)
     _add_json_flag(shelf_parser)
     shelf_parser.set_defaults(handler=cmd_shelf)
+
+    category_parser = subparsers.add_parser(
+        "category",
+        help="分类中文标签：list 只读 / set <category> <label> / remove <category>（categories.json）",
+    )
+    category_parser.add_argument(
+        "category_action",
+        choices=("list", "set", "remove"),
+        help="category 动作",
+    )
+    category_parser.add_argument(
+        "category", nargs="?", default=None, help="分类 slug（set/remove 必填）"
+    )
+    category_parser.add_argument(
+        "label", nargs="?", default=None, help="中文标签（仅 set 必填）"
+    )
+    category_parser.add_argument(
+        "--no-undo", action="store_true", help="不写 undo 条目"
+    )
+    category_parser.add_argument(
+        "--ignore-interrupted", action="store_true", help="忽略未解决 pending 门控"
+    )
+    _add_store_dir_flag(category_parser, suppress_default=True)
+    _add_json_flag(category_parser)
+    category_parser.set_defaults(handler=cmd_category)
 
     read_parser = subparsers.add_parser(
         "read",
@@ -697,13 +727,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--zip",
         dest="zip",
         action="store_true",
-        help="导出 SSOT zip 备份（docs/books/captures/assets + manifest-sha256.txt）",
+        help="导出 SSOT zip 备份（docs/books/captures/assets + categories.json + manifest-sha256.txt）",
     )
     export_parser.add_argument(
         "--out",
         dest="out",
         required=True,
         help="输出路径（--book/--zip 为文件；--site 为目录）",
+    )
+    export_parser.add_argument(
+        "--include-pending",
+        dest="include_pending",
+        action="store_true",
+        help=(
+            "仅与 --site 组合：保留待整理素材折叠预览与对应媒体"
+            "（默认剥离预览与 capture 独占媒体）"
+        ),
     )
     _add_store_dir_flag(export_parser, suppress_default=True)
     _add_json_flag(export_parser)

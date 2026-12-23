@@ -2603,5 +2603,463 @@ class TestAdditionalCliLegs(KdCliTestCase):
         )
 
 
+class TestCategoryCli(KdCliTestCase):
+    """C1/AC1/AC3：`kd category list|set|remove` 全链、fail-closed 与人类模式输出。"""
+
+    def category_argv(self, store, *rest):
+        return ["category", *rest, "--store-dir", str(store.root), "--json"]
+
+    def test_ac1_set_list_undo_full_chain(self):
+        store = self.make_store()
+        payload = self.run_json(
+            self.category_argv(
+                store, "set", "retrieval-and-algorithms", "信息检索与图算法"
+            )
+        )
+        self.assertEqual(payload["action"], "set")
+        self.assertEqual(payload["category"], "retrieval-and-algorithms")
+        self.assertEqual(payload["label"], "信息检索与图算法")
+        self.assertEqual(payload["relpath"], "categories.json")
+        self.assertEqual(payload["undo_state"], "committed")
+        raw = store.categories_path.read_bytes()
+        self.assertEqual(
+            raw.decode("utf-8"),
+            kd.kd_render_categories_text(
+                {"retrieval-and-algorithms": "信息检索与图算法"}
+            ),
+        )
+        self.assertEqual(payload["file_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(
+            json.loads(raw.decode("utf-8")),
+            {
+                "schema_version": 1,
+                "labels": {"retrieval-and-algorithms": "信息检索与图算法"},
+            },
+        )
+        self.assertEqual(
+            [entry["op"] for entry in kd.kd_undo_committed_entries(store)],
+            ["category"],
+        )
+
+        listed = self.run_json(self.category_argv(store, "list"))
+        self.assertEqual(listed["action"], "list")
+        self.assertEqual(listed["count"], len(listed["categories"]))
+        by_cat = {row["category"]: row for row in listed["categories"]}
+        self.assertEqual(
+            by_cat["retrieval-and-algorithms"],
+            {
+                "category": "retrieval-and-algorithms",
+                "label": "信息检索与图算法",
+                "custom": True,
+            },
+        )
+        self.assertEqual(by_cat["llm-engineering"]["label"], "大模型与 Agent 工程")
+        self.assertFalse(by_cat["llm-engineering"]["custom"])
+        self.assertEqual(len(by_cat), 12)
+
+        undone = self.run_json(["undo", "--store-dir", str(store.root), "--json"])
+        self.assertEqual(undone["resolved"][0]["op"], "category")
+        self.assertFalse(store.categories_path.exists())
+        listed_after = self.run_json(self.category_argv(store, "list"))
+        by_cat_after = {row["category"]: row for row in listed_after["categories"]}
+        self.assertFalse(by_cat_after["retrieval-and-algorithms"]["custom"])
+        self.assertEqual(
+            by_cat_after["retrieval-and-algorithms"]["label"], "信息检索与图算法"
+        )
+
+    def test_set_remove_validation_zero_writes(self):
+        store = self.make_store()
+        before = self.tree(store)
+        for argv in (
+            self.category_argv(store, "set", "BadCat", "标签"),
+            self.category_argv(store, "set", "cat-a", "行1\n行2"),
+            self.category_argv(store, "set", "cat-a", "x" * 65),
+            self.category_argv(store, "set", "cat-a", ""),
+            self.category_argv(store, "set", "cat-a", "   "),
+            self.category_argv(store, "set", "cat-a", "带\t制表"),
+            self.category_argv(store, "set", "cat-a", "控\x00制"),
+            self.category_argv(store, "remove", "BadCat"),
+        ):
+            code, out = self.run_main(argv)
+            self.assertEqual(code, 7, (argv, out))
+            self.assertEqual(json.loads(out)["status"], "INVALID_INPUT")
+            self.assertFalse(store.categories_path.exists())
+            self.assertEqual(self.tree(store), before, argv)
+        for argv in (
+            self.category_argv(store, "set", "cat-a"),
+            self.category_argv(store, "set"),
+            self.category_argv(store, "remove"),
+            self.category_argv(store, "remove", "cat-a", "多余"),
+            self.category_argv(store, "list", "多余"),
+        ):
+            code, out = self.run_main(argv)
+            self.assertEqual(code, 2, (argv, out))
+        self.assertFalse(store.categories_path.exists())
+
+    def test_remove_missing_key_exit_5_and_last_key_keeps_empty_labels(self):
+        store = self.make_store()
+        code, out = self.run_main(self.category_argv(store, "remove", "general"))
+        self.assertEqual(code, 5, out)
+        self.assertEqual(json.loads(out)["status"], "NOT_FOUND")
+        self.assertFalse(store.categories_path.exists())
+
+        self.run_json(self.category_argv(store, "set", "general", "通用"))
+        self.run_json(self.category_argv(store, "set", "concurrency", "并发编程"))
+        before = store.categories_path.read_bytes()
+        code, out = self.run_main(
+            self.category_argv(store, "remove", "llm-engineering")
+        )
+        self.assertEqual(code, 5, out)
+        self.assertEqual(store.categories_path.read_bytes(), before)
+
+        removed = self.run_json(self.category_argv(store, "remove", "general"))
+        self.assertEqual(removed["action"], "remove")
+        self.assertEqual(
+            json.loads(store.categories_path.read_text(encoding="utf-8"))["labels"],
+            {"concurrency": "并发编程"},
+        )
+        removed_last = self.run_json(
+            self.category_argv(store, "remove", "concurrency")
+        )
+        self.assertEqual(removed_last["action"], "remove")
+        self.assertEqual(
+            json.loads(store.categories_path.read_text(encoding="utf-8")),
+            {"schema_version": 1, "labels": {}},
+        )
+
+    def test_ac3_fail_closed_corrupt_and_high_version_zero_writes(self):
+        cases = (
+            ("{not json", 7, "INVALID_INPUT"),
+            ('{"schema_version": 1, "labels": {"x": "y"}', 7, "INVALID_INPUT"),
+            ('{"schema_version": 1, "labels": []}', 7, "INVALID_INPUT"),
+            ('{"schema_version": 1, "labels": {"Bad": "y"}}', 7, "INVALID_INPUT"),
+            ('{"schema_version": 1, "labels": {"ok": "a\\nb"}}', 7, "INVALID_INPUT"),
+            ('{"schema_version": 1, "labels": {}', 7, "INVALID_INPUT"),
+            ('{"schema_version": 1, "labels": {}, "extra": 1}', 7, "INVALID_INPUT"),
+            ('{"schema_version": 2, "labels": {}}', 6, "SCHEMA_VERSION"),
+            ('{"schema_version": 2, "labels": {"general": "覆盖"}}', 6, "SCHEMA_VERSION"),
+        )
+        for index, (content, expected_code, expected_status) in enumerate(cases):
+            store = self.make_store(name=f"store-failclosed-{index}")
+            store.categories_path.write_text(content, encoding="utf-8")
+            before_tree = self.tree(store)
+            before_bytes = store.categories_path.read_bytes()
+            for argv in (
+                self.category_argv(store, "list"),
+                self.category_argv(store, "set", "general", "通用"),
+                self.category_argv(store, "remove", "general"),
+                self.category_argv(store, "remove", "missing-cat"),
+            ):
+                code, out = self.run_main(argv)
+                self.assertEqual(code, expected_code, (content, argv, out))
+                payload = json.loads(out)
+                self.assertEqual(payload["schema_version"], 1)
+                self.assertEqual(payload["status"], expected_status)
+                self.assertIn("kd doctor", payload["error"])
+                self.assertEqual(self.tree(store), before_tree, (content, argv))
+                self.assertEqual(store.categories_path.read_bytes(), before_bytes)
+                self.assertEqual(self.undo_entry_files(store), [])
+
+    def test_human_mode_output_exposes_category_payload_keys(self):
+        store = self.make_store()
+        code, out = self.run_main(
+            [
+                "category",
+                "set",
+                "retrieval-and-algorithms",
+                "信息检索与图算法",
+                "--store-dir",
+                str(store.root),
+            ]
+        )
+        self.assertEqual(code, 0, out)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("kd: OK"))
+        self.assertIn("  action: set", lines)
+        self.assertIn("  category: retrieval-and-algorithms", lines)
+        self.assertIn("  label: 信息检索与图算法", lines)
+        self.assertIn("  relpath: categories.json", lines)
+        self.assertTrue(any(line.strip().startswith("undo_entry_id:") for line in lines))
+        self.assertIn("  undo_state: committed", lines)
+
+        code, out = self.run_main(["category", "list", "--store-dir", str(store.root)])
+        self.assertEqual(code, 0, out)
+        lines = out.splitlines()
+        self.assertIn("  action: list", lines)
+        self.assertIn("  categories: 12", lines)
+        self.assertTrue(
+            any(
+                "retrieval-and-algorithms" in line and "信息检索与图算法" in line
+                for line in lines
+            ),
+            out,
+        )
+
+        code, out = self.run_main(
+            [
+                "category",
+                "remove",
+                "retrieval-and-algorithms",
+                "--store-dir",
+                str(store.root),
+            ]
+        )
+        self.assertEqual(code, 0, out)
+        lines = out.splitlines()
+        self.assertIn("  action: remove", lines)
+        self.assertIn("  category: retrieval-and-algorithms", lines)
+        self.assertIn("  relpath: categories.json", lines)
+        self.assertFalse(any(line.strip().startswith("label:") for line in lines))
+
+    def test_external_replacement_after_category_snapshot_is_stale_base(self):
+        """锁内快照读取 A 后、应用前外部替换为 B（合法 / 损坏 / 高版本）：
+        base SHA 绑定 A，SHA_PLAN 守卫见 live=SHA(B) != expected SHA(A) → exit 4
+        STALE_BASE，0 写入，B 字节原样保留（绝不静默覆写 B，也不误报 7/6）。"""
+        replacements = (
+            ("valid-b", kd.kd_render_categories_text({"llm-engineering": "外部覆盖"})),
+            ("corrupt-b", "{broken external write"),
+            (
+                "high-version-b",
+                '{"schema_version": 2, "labels": {"general": "覆盖"}}',
+            ),
+        )
+        for case_name, replacement in replacements:
+            with self.subTest(case=case_name):
+                store = self.make_store(name=f"store-race-{case_name}")
+                self.run_json(
+                    self.category_argv(store, "set", "general", "通用")
+                )
+                undo_before = self.undo_entry_files(store)
+                original = kd.kd_read_categories_snapshot
+                state = {"fired": False, "tree_after_b": None}
+
+                def racing_snapshot(store_arg):
+                    snapshot = original(store_arg)  # 读到 A（解析成功）
+                    if not state["fired"]:
+                        state["fired"] = True
+                        store_arg.categories_path.write_text(
+                            replacement, encoding="utf-8"
+                        )
+                        state["tree_after_b"] = self.tree(store_arg)
+                    return snapshot  # 返回 A 的快照（A 的标签与 A 的 SHA）
+
+                kd.kd_read_categories_snapshot = racing_snapshot
+                try:
+                    code, out = self.run_main(
+                        self.category_argv(
+                            store, "set", "concurrency", "并发编程"
+                        )
+                    )
+                finally:
+                    kd.kd_read_categories_snapshot = original
+                self.assertTrue(state["fired"])
+                self.assertEqual(code, 4, out)
+                payload = json.loads(out)
+                self.assertEqual(payload["schema_version"], 1)
+                self.assertEqual(payload["status"], "STALE_BASE")
+                self.assertIn("STALE_BASE", payload["error"])
+                self.assertNotIn("kd doctor", payload["error"])
+                self.assertEqual(
+                    store.categories_path.read_text(encoding="utf-8"), replacement
+                )
+                self.assertEqual(self.tree(store), state["tree_after_b"])
+                self.assertEqual(self.undo_entry_files(store), undo_before)
+
+
+class TestDoctorAdvisoryAndLegacyMarkers(KdCliTestCase):
+    """C4/AC8 + AC3-doctor：只读建议字段、损坏 categories.json 与 write 告警。"""
+
+    def _advisory_store(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "alpha-1",
+            k_uid="k-uid-alpha-1",
+            category="alpha",
+            legacy=["alpha-old"],
+            body=(
+                "> [!卡点] 有\n\n"
+                "## 机制 [sec_id=S1 · role=mechanism]\n\n正文一。\n"
+            ),
+        )
+        self.write_doc(
+            store,
+            "alpha-2",
+            k_uid="k-uid-alpha-2",
+            category="alpha",
+            body=(
+                "> [!卡点] 有\n\n"
+                "## 陷阱 [role=pitfall]\n\n正文二。\n\n"
+                "```markdown\n"
+                "## 代码样例 [sec_id=S9 · role=mechanism]\n"
+                "```\n"
+            ),
+        )
+        self.write_doc(
+            store,
+            "alpha-3",
+            k_uid="k-uid-alpha-3",
+            category="alpha",
+            body="正文三。\n",
+        )
+        self.write_doc(
+            store, "beta-1", k_uid="k-uid-beta-1", category="beta", body="乙一。\n"
+        )
+        self.write_doc(
+            store, "beta-2", k_uid="k-uid-beta-2", category="beta", body="乙二。\n"
+        )
+        self.write_doc(
+            store,
+            "gamma-1",
+            k_uid="k-uid-gamma-1",
+            category="gamma",
+            legacy=["gamma-old"],
+            body="丙一。\n",
+        )
+        self.write_doc(
+            store, "gamma-2", k_uid="k-uid-gamma-2", category="gamma", body="丙二。\n"
+        )
+        self.write_doc(
+            store, "gamma-3", k_uid="k-uid-gamma-3", category="gamma", body="丙三。\n"
+        )
+        self.write_book(
+            store,
+            "bk-alpha",
+            entries=(("alpha-old", "", "", ""), ("alpha-2", "", "", "")),
+        )
+        self.write_book(
+            store,
+            "bk-gamma",
+            entries=(
+                ("gamma-old", "", "", ""),
+                ("gamma-2", "", "", ""),
+                ("gamma-3", "", "", ""),
+            ),
+        )
+        return store
+
+    def test_ac8_doctor_advisory_fields_and_clean_semantics(self):
+        store = self._advisory_store()
+        before = self.tree(store)
+        doctor = self.cli_doctor(store)
+        self.assertEqual(self.tree(store), before)
+        markers = {
+            item["slug"]: item for item in doctor["legacy_heading_markers"]
+        }
+        self.assertEqual(sorted(markers), ["alpha-1", "alpha-2"])
+        self.assertEqual(markers["alpha-1"]["relpath"], "docs/alpha-1.md")
+        self.assertEqual(len(markers["alpha-1"]["headings"]), 1)
+        self.assertIn("sec_id=S1", markers["alpha-1"]["headings"][0])
+        self.assertIn("role=mechanism", markers["alpha-1"]["headings"][0])
+        self.assertEqual(
+            markers["alpha-2"]["headings"], ["## 陷阱 [role=pitfall]"]
+        )
+        # 代码块内同名示例文本绝不进入报告
+        self.assertNotIn(
+            "S9", json.dumps(doctor["legacy_heading_markers"], ensure_ascii=False)
+        )
+        self.assertEqual(
+            doctor["unbooked_clusters"],
+            [
+                {
+                    "category": "alpha",
+                    "total_docs": 3,
+                    "unbooked_slugs": ["alpha-3"],
+                }
+            ],
+        )
+        for key in (
+            "dangling_links",
+            "orphan_captures",
+            "degenerate_books",
+            "oversized_docs",
+            "invalid_files",
+            "interrupted_ops",
+            "sync_conflicts",
+        ):
+            self.assertEqual(doctor[key], [], key)
+        # 只读建议字段非空不翻转既有 clean 判定
+        self.assertTrue(doctor["clean"])
+        # 人类输出白名单：两个新字段在非 --json 模式同样可见
+        code, out = self.run_main(["doctor", "--store-dir", str(store.root)])
+        self.assertEqual(code, 0, out)
+        lines = out.splitlines()
+        self.assertIn("  legacy_heading_markers: 2", lines)
+        self.assertIn("  unbooked_clusters: 1", lines)
+
+    def test_ac3_doctor_corrupt_categories_json_in_invalid_files(self):
+        cases = (
+            "{broken categories",
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "labels": {"general": "覆盖"},
+                },
+                ensure_ascii=False,
+            ),
+        )
+        for index, content in enumerate(cases):
+            store = self.make_store(name=f"store-cat-invalid-{index}")
+            self.write_doc(
+                store,
+                "doc-ok",
+                k_uid="k-uid-ok",
+                body="> [!卡点] 有\n\n正文。\n",
+            )
+            store.categories_path.write_text(content, encoding="utf-8")
+            before_bytes = store.categories_path.read_bytes()
+            before_tree = self.tree(store)
+            doctor = self.cli_doctor(store)
+            self.assertEqual(self.tree(store), before_tree)
+            self.assertEqual(store.categories_path.read_bytes(), before_bytes)
+            invalid = {
+                item["relpath"]: item for item in doctor["invalid_files"]
+            }
+            self.assertIn("categories.json", invalid, content)
+            self.assertTrue(invalid["categories.json"]["reason"])
+            self.assertFalse(doctor["clean"])
+
+    def test_write_legacy_heading_markers_warning_non_blocking(self):
+        store = self.make_store()
+        body = (
+            "> [!卡点] 注意\n\n"
+            "## 机制 [sec_id=S1 · role=mechanism]\n\n"
+            "短正文。\n\n"
+            "```markdown\n"
+            "## 示例 [sec_id=S9 · role=mechanism]\n"
+            "```\n"
+        )
+        draft = self.write_draft(store, "legacy-doc", body, status="curated")
+        payload = self.cli_write(store, "legacy-doc", draft, "--create")
+        self.assertEqual(payload["status"], "OK")
+        self.assertEqual(
+            [warning["code"] for warning in payload["warnings"]],
+            [kd.KD_WARN_LEGACY_HEADING_MARKERS],
+        )
+        headings = payload["warnings"][0]["headings"]
+        self.assertEqual(headings, ["## 机制 [sec_id=S1 · role=mechanism]"])
+        self.assertNotIn("S9", " ".join(headings))
+        self.assertTrue((store.docs_dir / "legacy-doc.md").is_file())
+        self.assertEqual(
+            payload["file_sha256"], self.doc_sha(store, "legacy-doc")
+        )
+        # 仅代码块内含旧标记不告警
+        clean_body = (
+            "> [!卡点] 注意\n\n"
+            "## 普通标题\n\n"
+            "短正文。\n\n"
+            "```markdown\n"
+            "## 代码内 [sec_id=S9 · role=mechanism]\n"
+            "```\n"
+        )
+        clean_draft = self.write_draft(
+            store, "clean-doc", clean_body, name="clean-doc-draft.md"
+        )
+        clean_payload = self.cli_write(
+            store, "clean-doc", clean_draft, "--create"
+        )
+        self.assertEqual(clean_payload["warnings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

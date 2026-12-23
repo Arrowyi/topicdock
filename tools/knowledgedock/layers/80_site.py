@@ -3,14 +3,19 @@
 # assets/{shelf.js, style.css, app.js}、assets/search-<category>.js、
 # assets/media/<slug>/*。全部为纯派生缓存：Markdown 是唯一事实源。
 # 脏集 = changed_docs ∪ backlink_delta_docs ∪ inbound_linkers(created ∪ deleted ∪
-# renamed) + affected_books + shelf.js + affected search-<cat>.js。
+# renamed) ∪ 书籍成员差分（old_members ∪ new_members）∪ 标题变更直接邻章 ∪
+# 分类中文名变化 ∪ captures_sig 变化 + affected_books + shelf.js + affected
+# search-<cat>.js。
 # 经典脚本，0 fetch()/0 storage/0 ESM；状态记录在派生 SQLite 的 site_* 表。
 
 import shutil  # 标准库：站点重置/资产复制回退
 import webbrowser  # 标准库：kd open 调用默认浏览器
 
-KD_SITE_SCHEMA_VERSION = 2
+KD_SITE_SCHEMA_VERSION = 3
 KD_SITE_MEDIA_PREFIX = "assets/media/"
+KD_PENDING_CAPTURE_CHAR_LIMIT = 8000
+_KD_SITE_EDGE_KIND_DOC = "doc"
+_KD_SITE_EDGE_KIND_CAPTURE = "capture"
 
 _KD_SITE_DDL = (
     "CREATE TABLE IF NOT EXISTS site_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -19,22 +24,27 @@ _KD_SITE_DDL = (
         k_uid TEXT NOT NULL,
         source_sha TEXT NOT NULL,
         category TEXT NOT NULL,
+        category_label TEXT NOT NULL DEFAULT '',
         title TEXT NOT NULL,
         status_bit INTEGER NOT NULL,
         pending INTEGER NOT NULL,
         legacy TEXT NOT NULL,
         links TEXT NOT NULL,
-        assets TEXT NOT NULL
+        assets TEXT NOT NULL,
+        captures_sig TEXT NOT NULL DEFAULT ''
     )""",
     """CREATE TABLE IF NOT EXISTS site_books (
         book_id TEXT PRIMARY KEY,
         source_sha TEXT NOT NULL,
-        category TEXT NOT NULL
+        category TEXT NOT NULL,
+        category_label TEXT NOT NULL DEFAULT '',
+        members TEXT NOT NULL DEFAULT '[]'
     )""",
     """CREATE TABLE IF NOT EXISTS site_edges (
         target TEXT NOT NULL,
         source TEXT NOT NULL,
-        PRIMARY KEY (target, source)
+        kind TEXT NOT NULL CHECK (kind IN ('doc', 'capture')),
+        PRIMARY KEY (target, source, kind)
     )""",
     """CREATE TABLE IF NOT EXISTS site_asset_refs (
         asset TEXT NOT NULL,
@@ -90,6 +100,20 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "P
 .kd-mermaid-cluster-label { font-family: inherit; }
 .kd-mermaid-label { font-family: inherit; }
 .kd-backlinks { margin-top: 32px; border-top: 1px solid #d0d7de; padding-top: 12px; }
+.kd-book-pager { margin: 12px 0 18px; padding: 8px 12px; border: 1px solid #d0d7de; border-radius: 6px; font-size: 13px; background: #f6f8fa; }
+.kd-pager-book { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.kd-book-link { color: #0969da; text-decoration: none; font-weight: 600; }
+.kd-pager-position { color: #57606a; }
+.kd-pager-links { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 6px; }
+.kd-pager-prev, .kd-pager-next { color: #0969da; text-decoration: none; }
+.kd-pending-captures { margin-top: 24px; border: 1px dashed #9a6700; border-radius: 6px; padding: 8px 12px; background: #fff8c5; }
+.kd-pending-captures summary { cursor: pointer; font-weight: 600; }
+.kd-pending-capture-list { list-style: decimal; padding-left: 22px; }
+.kd-pending-capture { margin: 12px 0; }
+.kd-capture-meta { color: #57606a; font-size: 12px; }
+.kd-capture-meta span { margin-right: 10px; }
+.kd-capture-section-title { margin: 8px 0 4px; font-size: 13px; }
+.kd-capture-truncated { color: #9a6700; font-size: 12px; }
 .kd-book-toc { list-style: decimal; }
 .kd-book-part { font-weight: 600; margin-top: 16px; }
 .kd-book-gloss { color: #57606a; font-size: 13px; }
@@ -122,6 +146,18 @@ _KD_SITE_APP_JS = """\
   }
   function bookHref(bookId) { return root + "/books/" + bookId + ".html"; }
   function shelfData() { return window.KD_SHELF || null; }
+  function docTitleMap(data) {
+    var map = Object.create(null);
+    var docs = (data && data.docs) || [];
+    for (var i = 0; i < docs.length; i++) map[docs[i][0]] = docs[i][1];
+    return map;
+  }
+  function titleFor(map, slug) {
+    return Object.prototype.hasOwnProperty.call(map, slug) ? map[slug] : slug;
+  }
+  function labelFor(labels, cat) {
+    return Object.prototype.hasOwnProperty.call(labels, cat) ? labels[cat] : cat;
+  }
   function renderShelf() {
     var host = document.getElementById("kd-shelf");
     var data = shelfData();
@@ -131,6 +167,8 @@ _KD_SITE_APP_JS = """\
     var cats = data.categories || [];
     var docs = data.docs || [];
     var books = data.books || [];
+    var titles = docTitleMap(data);
+    var labels = data.category_labels || Object.create(null);
     if (books.length) {
       var bookSection = make("section", "kd-shelf-books", null);
       bookSection.appendChild(make("h3", "kd-shelf-heading", "书籍"));
@@ -146,7 +184,7 @@ _KD_SITE_APP_JS = """\
           var list = make("ul", "kd-shelf-list", null);
           for (var e = 0; e < entries.length; e++) {
             var entry = make("li", "kd-shelf-item", null);
-            var entryLink = make("a", "kd-link", entries[e]);
+            var entryLink = make("a", "kd-link", titleFor(titles, entries[e]));
             entryLink.setAttribute("href", docHref(entries[e], ""));
             entryLink.setAttribute("data-kd-doc", entries[e]);
             entry.appendChild(entryLink);
@@ -165,7 +203,7 @@ _KD_SITE_APP_JS = """\
       }
       if (!rows.length) continue;
       var section = make("section", "kd-shelf-category", null);
-      section.appendChild(make("h3", "kd-shelf-heading", cats[c]));
+      section.appendChild(make("h3", "kd-shelf-heading", labelFor(labels, cats[c])));
       var ul = make("ul", "kd-shelf-list", null);
       for (var r = 0; r < rows.length; r++) {
         var row = rows[r];
@@ -184,9 +222,13 @@ _KD_SITE_APP_JS = """\
       host.appendChild(section);
     }
   }
-  var loadedShards = {};
+  var loadedShards = Object.create(null);
   function loadShard(cat, done) {
-    if (loadedShards[cat] || (window.KD_SEARCH_SHARDS && window.KD_SEARCH_SHARDS[cat])) {
+    if (
+      Object.prototype.hasOwnProperty.call(loadedShards, cat) ||
+      (window.KD_SEARCH_SHARDS &&
+        Object.prototype.hasOwnProperty.call(window.KD_SEARCH_SHARDS, cat))
+    ) {
       loadedShards[cat] = true;
       done();
       return;
@@ -248,7 +290,10 @@ _KD_SITE_APP_JS = """\
     loadShards(cats, function () {
       var items = [];
       for (var c = 0; c < cats.length; c++) {
-        var shard = (window.KD_SEARCH_SHARDS && window.KD_SEARCH_SHARDS[cats[c]]) || [];
+        var shard = (window.KD_SEARCH_SHARDS &&
+          Object.prototype.hasOwnProperty.call(window.KD_SEARCH_SHARDS, cats[c]))
+          ? window.KD_SEARCH_SHARDS[cats[c]]
+          : [];
         for (var i = 0; i < shard.length; i++) items.push(shard[i]);
       }
       renderSearchResults(items, query);
@@ -301,8 +346,9 @@ _KD_SITE_APP_JS = """\
     if (!host) return;
     clearNode(host);
     var hops = parseTrail();
+    var titles = docTitleMap(shelfData());
     for (var i = 0; i < hops.length; i++) {
-      var link = make("a", "kd-trail-link", hops[i].slug);
+      var link = make("a", "kd-trail-link", titleFor(titles, hops[i].slug));
       link.setAttribute("href", docHref(hops[i].slug, hops[i].anchor));
       host.appendChild(link);
       if (i < hops.length - 1) host.appendChild(make("span", "kd-trail-sep", " / "));
@@ -476,6 +522,15 @@ def _kd_site_owner_book(book_id: str) -> str:
     return "book:" + book_id
 
 
+def _kd_site_owner_capture(slug: str) -> str:
+    return "capture:" + slug
+
+
+# 独占媒体判定（M3 `export --site` 默认剥离复用此规则）：一个资产仅当其在
+# `site_asset_refs` 中的全部 owner 均以 `capture:` 为前缀时，才视为仅由待整理
+# 素材独占引用（不由正式文档/书籍页面引用）；默认导出据此跳过复制/删除。
+
+
 def _kd_site_load_current_docs(conn) -> dict:
     current = {}
     for row in conn.execute(
@@ -530,8 +585,8 @@ def _kd_site_load_current_books(conn) -> dict:
 def _kd_site_load_prev_docs(conn) -> dict:
     prev = {}
     for row in conn.execute(
-        "SELECT slug, k_uid, source_sha, category, title, status_bit, pending,"
-        " legacy FROM site_docs"
+        "SELECT slug, k_uid, source_sha, category, category_label, title,"
+        " status_bit, pending, legacy, captures_sig FROM site_docs"
     ):
         try:
             legacy = json.loads(row["legacy"])
@@ -541,22 +596,67 @@ def _kd_site_load_prev_docs(conn) -> dict:
             "k_uid": row["k_uid"],
             "source_sha": row["source_sha"],
             "category": row["category"],
+            "category_label": row["category_label"],
             "title": row["title"],
             "status_bit": int(row["status_bit"]),
             "pending": int(row["pending"]),
             "legacy": legacy if isinstance(legacy, list) else [],
+            "captures_sig": row["captures_sig"],
         }
     return prev
 
 
 def _kd_site_load_prev_books(conn) -> dict:
-    return {
-        row["book_id"]: {
+    prev = {}
+    for row in conn.execute(
+        "SELECT book_id, source_sha, category, category_label, members"
+        " FROM site_books"
+    ):
+        try:
+            members = json.loads(row["members"])
+        except (TypeError, ValueError):
+            members = []
+        prev[row["book_id"]] = {
             "source_sha": row["source_sha"],
             "category": row["category"],
+            "category_label": row["category_label"],
+            "members": [str(item) for item in members]
+            if isinstance(members, list)
+            else [],
         }
-        for row in conn.execute("SELECT book_id, source_sha, category FROM site_books")
-    }
+    return prev
+
+
+def _kd_site_load_captures(conn) -> dict:
+    """按目录 slug 读取 SQLite `captures` 有效记录（capture_id ASC 归组）。"""
+    grouped = {}
+    for row in conn.execute(
+        "SELECT slug, capture_id, captured_at, source_hint, core, examples,"
+        " confusion, sha256 FROM captures ORDER BY slug, capture_id ASC"
+    ):
+        grouped.setdefault(row["slug"], []).append(
+            {
+                "capture_id": row["capture_id"],
+                "captured_at": row["captured_at"],
+                "source_hint": row["source_hint"],
+                "core": row["core"],
+                "examples": row["examples"],
+                "confusion": row["confusion"],
+                "sha256": row["sha256"],
+            }
+        )
+    return grouped
+
+
+def _kd_site_captures_sig(rows) -> str:
+    """目录 slug 有效 capture 的 `(capture_id, sha256)` 序列 → SHA-256；无记录为 ''。"""
+    if not rows:
+        return ""
+    payload = [[row["capture_id"], row["sha256"]] for row in rows]
+    encoded = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _kd_site_doc_detail(conn, slug: str):
@@ -707,6 +807,175 @@ def _kd_site_book_refs(book: dict) -> set:
     return refs
 
 
+def _kd_site_resolve_book_entries(
+    book: dict, *, known: set, aliases: dict, titles: dict
+) -> list:
+    """统一书籍条目解析（书架 / 书籍页 / 文档上下章导航共享）。
+
+    条目 target 按 `known` → `aliases`（`legacy_slugs`）解析为规范 slug；
+    无法解析的悬空目标跳过；按首次出现去重；显示名取
+    `entry.display or titles[resolved_slug]`。
+    """
+    resolved = []
+    seen = set()
+    for entry in book.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_target = entry.get("target_slug")
+        if not isinstance(raw_target, str) or not raw_target:
+            continue
+        if raw_target in known:
+            slug = raw_target
+        else:
+            candidate = aliases.get(raw_target)
+            slug = candidate if candidate in known else None
+        if slug is None or slug in seen:
+            continue
+        seen.add(slug)
+        display = entry.get("display") or titles.get(slug) or slug
+        resolved.append(
+            {
+                "slug": slug,
+                "display": str(display),
+                "heading": str(entry.get("heading") or ""),
+                "gloss": str(entry.get("gloss") or ""),
+                "part": str(entry.get("part") or ""),
+                "ordinal": entry.get("ordinal", 0),
+            }
+        )
+    return resolved
+
+
+def _kd_site_book_pagers(books: dict, resolved_books: dict) -> dict:
+    """slug → 所属书籍上下文列表（book_id ASC 顺序，含 prev/next 解析后条目）。"""
+    pagers = {}
+    for book_id in sorted(books):
+        entries = resolved_books.get(book_id) or []
+        total = len(entries)
+        for index, entry in enumerate(entries):
+            ctx = {
+                "book_id": book_id,
+                "book_title": str(books[book_id].get("title") or ""),
+                "position": index + 1,
+                "total": total,
+                "prev": entries[index - 1] if index > 0 else None,
+                "next": entries[index + 1] if index + 1 < total else None,
+            }
+            pagers.setdefault(entry["slug"], []).append(ctx)
+    return pagers
+
+
+def _kd_site_render_book_pagers(pagers) -> str:
+    parts = []
+    for ctx in pagers or ():
+        book_id = ctx["book_id"]
+        parts.append(
+            '<nav class="kd-book-pager" data-book-id="'
+            + kd_escape_html(book_id)
+            + '">'
+        )
+        parts.append(
+            '<div class="kd-pager-book"><a class="kd-book-link" href="../books/'
+            + kd_escape_html(book_id + ".html")
+            + '">'
+            + kd_escape_html(ctx.get("book_title") or "")
+            + '</a> <span class="kd-pager-position">'
+            + f'{ctx["position"]} / {ctx["total"]}'
+            + "</span></div>"
+        )
+        links = []
+        prev_entry = ctx.get("prev")
+        if prev_entry is not None:
+            links.append(
+                '<a class="kd-pager-prev" href="../docs/'
+                + kd_escape_html(prev_entry["slug"] + ".html")
+                + '">上一篇：'
+                + kd_escape_html(prev_entry["display"])
+                + "</a>"
+            )
+        next_entry = ctx.get("next")
+        if next_entry is not None:
+            links.append(
+                '<a class="kd-pager-next" href="../docs/'
+                + kd_escape_html(next_entry["slug"] + ".html")
+                + '">下一篇：'
+                + kd_escape_html(next_entry["display"])
+                + "</a>"
+            )
+        if links:
+            parts.append('<div class="kd-pager-links">' + "".join(links) + "</div>")
+        parts.append("</nav>")
+    return "".join(parts)
+
+
+def _kd_site_render_pending_captures(
+    captures: list, *, known: set, aliases: dict
+) -> str:
+    """文末默认折叠的待整理素材安全预览（M2 本地预览块；M3 默认导出剥离）。"""
+    if not captures:
+        return ""
+    parts = [
+        '<details class="kd-pending-captures">',
+        f"<summary>待整理新素材（{len(captures)} 条）</summary>",
+        '<ol class="kd-pending-capture-list">',
+    ]
+    for index, capture in enumerate(captures, 1):
+        anchor_prefix = f"cap-{index}-"
+        used_anchors = set()
+        parts.append(
+            '<li class="kd-pending-capture" data-capture-id="'
+            + kd_escape_html(capture.get("capture_id") or "")
+            + '">'
+        )
+        parts.append(
+            '<div class="kd-capture-meta"><span class="kd-capture-time">'
+            + kd_escape_html(capture.get("captured_at") or "")
+            + '</span><span class="kd-capture-hint">'
+            + kd_escape_html(capture.get("source_hint") or "")
+            + "</span></div>"
+        )
+        remaining = KD_PENDING_CAPTURE_CHAR_LIMIT
+        truncated = False
+        for label, key in (
+            ("Core", "core"),
+            ("Examples", "examples"),
+            ("Confusion", "confusion"),
+        ):
+            raw = capture.get(key)
+            text = raw if isinstance(raw, str) else ""
+            if not text.strip():
+                continue
+            if remaining <= 0:
+                truncated = True
+                continue
+            if len(text) > remaining:
+                text = text[:remaining]
+                truncated = True
+            remaining -= len(text)
+            section_html = kd_render_markdown(
+                text,
+                page_prefix="../",
+                known_slugs=known,
+                slug_aliases=aliases,
+                anchor_prefix=anchor_prefix,
+                used_anchors=used_anchors,
+            )
+            parts.append(
+                f'<section class="kd-capture-section" data-section="{key}">'
+                f'<h4 class="kd-capture-section-title">{label}</h4>'
+                f'<div class="kd-capture-body">{section_html}</div>'
+                "</section>"
+            )
+        if truncated:
+            parts.append(
+                '<p class="kd-capture-truncated">内容较长，单条仅展示前 '
+                f"{KD_PENDING_CAPTURE_CHAR_LIMIT:,} 字符（已截断）。</p>"
+            )
+        parts.append("</li>")
+    parts.append("</ol></details>")
+    return "".join(parts)
+
+
 def _kd_site_render_doc_page(
     doc: KdDoc,
     *,
@@ -715,17 +984,28 @@ def _kd_site_render_doc_page(
     titles: dict,
     known: set,
     aliases: dict,
+    category_label: str = "",
+    pagers: list = (),
+    captures: list = (),
+    include_captures: bool = True,
 ) -> str:
+    """渲染文档页。
+
+    `include_captures=False` 时仅省略文末 `<details class="kd-pending-captures">`
+    区块，导航/元信息/反链与 `True` 版本逐字节一致（M3 默认导出剥离复用）。
+    """
     effective = derive_effective_status(doc.status, pending)
     pending_label = (
         f"待整理 (+{pending} 条新素材)" if pending > 0 else ("待整理" if effective == KD_STATUS_RAW else "已整理")
     )
+    shown_category = category_label or doc.category
     body_html = kd_render_markdown(
         doc.body,
         page_prefix="../",
         known_slugs=known,
         slug_aliases=aliases,
     )
+    pager_html = _kd_site_render_book_pagers(pagers)
     backlinks_html = ""
     if backlinks:
         parts = ['<section class="kd-backlinks"><h2>被引用</h2><ul>']
@@ -739,9 +1019,14 @@ def _kd_site_render_doc_page(
             )
         parts.append("</ul></section>")
         backlinks_html = "".join(parts)
+    captures_html = ""
+    if include_captures:
+        captures_html = _kd_site_render_pending_captures(
+            captures, known=known, aliases=aliases
+        )
     meta = (
         '<div class="kd-doc-meta">'
-        f'<span class="kd-category">{kd_escape_html(doc.category)}</span>'
+        f'<span class="kd-category">{kd_escape_html(shown_category)}</span>'
         f'<span class="kd-status">{kd_escape_html(pending_label)}</span>'
         f'<span class="kd-updated">更新于 {kd_escape_html(doc.updated_at)}</span>'
         "</div>"
@@ -749,11 +1034,13 @@ def _kd_site_render_doc_page(
     content = (
         f'<article class="kd-doc" data-slug="{kd_escape_html(doc.slug)}">'
         f"<header class=\"kd-doc-header\"><h1>{kd_escape_html(doc.title)}</h1>{meta}</header>"
+        f"{pager_html}"
         f'<div class="kd-doc-body">{body_html}</div>'
-        f"{backlinks_html}</article>"
+        f"{backlinks_html}"
+        f"{captures_html}</article>"
     )
     return _kd_site_page(
-        f"{doc.title} · {doc.category} — KnowledgeDock",
+        f"{doc.title} · {shown_category} — KnowledgeDock",
         "..",
         doc.slug,
         doc.category,
@@ -768,6 +1055,8 @@ def _kd_site_render_book_page(
     titles: dict,
     known: set,
     aliases: dict,
+    category_label: str = "",
+    resolved_entries: list = None,
 ) -> str:
     intro_html = kd_render_markdown(
         book.get("intro") or "",
@@ -775,14 +1064,16 @@ def _kd_site_render_book_page(
         known_slugs=known,
         slug_aliases=aliases,
     )
-    entries = [
-        entry for entry in (book.get("entries") or []) if isinstance(entry, dict)
-    ]
+    shown_category = category_label or book["category"]
+    if resolved_entries is None:
+        resolved_entries = _kd_site_resolve_book_entries(
+            book, known=known, aliases=aliases, titles=titles
+        )
     toc_parts = []
     current_part = None
     open_list = False
-    for entry in entries:
-        part = entry.get("part") or ""
+    for entry in resolved_entries:
+        part = entry["part"]
         if part != current_part:
             if open_list:
                 toc_parts.append("</ol>")
@@ -794,23 +1085,18 @@ def _kd_site_render_book_page(
             toc_parts.append('<ol class="kd-book-toc">')
             open_list = True
             current_part = part
-        target = entry.get("target_slug") or ""
-        heading = entry.get("heading") or ""
-        display = entry.get("display") or titles.get(target, target)
-        gloss = entry.get("gloss") or ""
-        anchor = ""
-        if heading:
-            anchor = "#" + kd_anchor_slug(heading)
-        if KD_SLUG_RE.fullmatch(target) and target in known:
-            link = (
-                '<a class="kd-link" href="../docs/'
-                + kd_escape_html(target + ".html" + anchor)
-                + '">'
-                + kd_escape_html(display)
-                + "</a>"
-            )
-        else:
-            link = '<span class="kd-dangling">' + kd_escape_html(display) + "</span>"
+        target = entry["slug"]
+        heading = entry["heading"]
+        display = entry["display"]
+        gloss = entry["gloss"]
+        anchor = ("#" + kd_anchor_slug(heading)) if heading else ""
+        link = (
+            '<a class="kd-link" href="../docs/'
+            + kd_escape_html(target + ".html" + anchor)
+            + '">'
+            + kd_escape_html(display)
+            + "</a>"
+        )
         gloss_html = (
             ' <span class="kd-book-gloss">— ' + kd_escape_html(gloss) + "</span>"
             if gloss
@@ -828,7 +1114,7 @@ def _kd_site_render_book_page(
         f'<article class="kd-book" data-book-id="{kd_escape_html(book_id)}">'
         f'<header><h1>{kd_escape_html(book["title"])}</h1>'
         '<div class="kd-doc-meta">'
-        f'<span>{kd_escape_html(book["category"])}</span>'
+        f'<span class="kd-category">{kd_escape_html(shown_category)}</span>'
         "</div></header>"
         + summary_html
         + f'<div class="kd-book-intro">{intro_html}</div>'
@@ -837,7 +1123,7 @@ def _kd_site_render_book_page(
         + "</nav></article>"
     )
     return _kd_site_page(
-        f"{book['title']} · {book['category']} — KnowledgeDock",
+        f"{book['title']} · {shown_category} — KnowledgeDock",
         "..",
         "",
         book["category"],
@@ -845,8 +1131,11 @@ def _kd_site_render_book_page(
     )
 
 
-def _kd_site_build_shelf_js(conn) -> str:
-    """紧凑拆分索引：分类表 + 书籍树 + 紧凑位置数组 [slug,title,cat,status,pending]。"""
+def _kd_site_build_shelf_js(
+    conn, *, category_labels: dict, book_members: dict
+) -> str:
+    """紧凑拆分索引：分类表 + 分类中文映射 + 书籍树 + 紧凑位置数组
+    [slug,title,cat,status,pending]。"""
     doc_rows = conn.execute(
         "SELECT slug, title, category, status, pending_captures"
         " FROM docs ORDER BY category, slug"
@@ -860,7 +1149,6 @@ def _kd_site_build_shelf_js(conn) -> str:
         | {row["category"] for row in book_rows}
     )
     cat_idx = {cat: index for index, cat in enumerate(categories)}
-    doc_slugs = set()
     docs_array = []
     for row in doc_rows:
         pending = int(row["pending_captures"])
@@ -869,29 +1157,25 @@ def _kd_site_build_shelf_js(conn) -> str:
             if derive_effective_status(row["status"], pending) == KD_STATUS_RAW
             else 0
         )
-        doc_slugs.add(row["slug"])
         docs_array.append(
             [row["slug"], row["title"], cat_idx[row["category"]], status_bit, pending]
         )
     books_array = []
     for row in book_rows:
-        try:
-            entries = json.loads(row["entries"])
-        except (TypeError, ValueError):
-            entries = []
-        slugs = []
-        for entry in entries if isinstance(entries, list) else []:
-            if not isinstance(entry, dict):
-                continue
-            target = entry.get("target_slug")
-            if isinstance(target, str) and target in doc_slugs and target not in slugs:
-                slugs.append(target)
         books_array.append(
-            [row["book_id"], row["title"], cat_idx[row["category"]], slugs]
+            [
+                row["book_id"],
+                row["title"],
+                cat_idx[row["category"]],
+                list(book_members.get(row["book_id"], [])),
+            ]
         )
     payload = {
         "v": 1,
         "categories": categories,
+        "category_labels": {
+            cat: kd_category_label(category_labels, cat) for cat in categories
+        },
         "books": books_array,
         "docs": docs_array,
     }
@@ -919,7 +1203,7 @@ def _kd_site_build_search_shard_js(conn, category: str) -> str:
             }
         )
     return (
-        "window.KD_SEARCH_SHARDS = window.KD_SEARCH_SHARDS || {};\n"
+        "window.KD_SEARCH_SHARDS = window.KD_SEARCH_SHARDS || Object.create(null);\n"
         f"window.KD_SEARCH_SHARDS[{json.dumps(category)}] = "
         + _kd_json_for_js(items)
         + ";\n"
@@ -982,6 +1266,35 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
         prev = {} if full else _kd_site_load_prev_docs(conn)
         prev_books = {} if full else _kd_site_load_prev_books(conn)
 
+        category_labels, _category_invalid = kd_load_category_labels(store)
+
+        def label_for(category):
+            return kd_category_label(category_labels, category)
+
+        captures_by_slug = _kd_site_load_captures(conn)
+        captures_sig = {
+            slug: _kd_site_captures_sig(rows)
+            for slug, rows in captures_by_slug.items()
+        }
+
+        titles = {slug: row["title"] for slug, row in current.items()}
+        known = set(current)
+        aliases = {}
+        for slug in sorted(current):
+            for alias in current[slug]["legacy"]:
+                if alias not in known and alias not in aliases:
+                    aliases[alias] = slug
+
+        resolved_books = {}
+        book_members = {}
+        for book_id in sorted(books):
+            resolved = _kd_site_resolve_book_entries(
+                books[book_id], known=known, aliases=aliases, titles=titles
+            )
+            resolved_books[book_id] = resolved
+            book_members[book_id] = [entry["slug"] for entry in resolved]
+        book_pagers = _kd_site_book_pagers(books, resolved_books)
+
         if full:
             created = set(current)
             deleted = set()
@@ -1018,6 +1331,32 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
                     or cur["category"] != prev_books[book_id]["category"]
                 )
             }
+
+        # 状态差分：标题变更 / captures_sig 变更 / 分类中文名变更
+        title_changed = {
+            slug
+            for slug in changed
+            if slug in prev and prev[slug]["title"] != current[slug]["title"]
+        }
+        captures_changed = {
+            slug
+            for slug in current
+            if slug in prev
+            and captures_sig.get(slug, "") != prev[slug]["captures_sig"]
+        }
+        label_changed_docs = {
+            slug
+            for slug in current
+            if slug in prev
+            and label_for(current[slug]["category"]) != prev[slug]["category_label"]
+        }
+        label_changed_books = {
+            book_id
+            for book_id in books
+            if book_id in prev_books
+            and label_for(books[book_id]["category"])
+            != prev_books[book_id]["category_label"]
+        }
 
         # 解析变化/新建文档（提取外链与资产引用）；解析失败的文件暂缓到下轮
         parsed = {}
@@ -1091,11 +1430,6 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
                 ):
                     inbound_linkers.add(row[0])
 
-        dirty_docs = (
-            (changed | created | backlink_delta | inbound_linkers)
-            & (set(current) - unparsed)
-        )
-
         # 书籍脏集：自身变化 + 引用了 新建/删除/重命名/标题或分类/别名解析变化 的键
         # （书籍 intro/条目按原始写入文本保存；新建/删除/别名增删都改变 `[[alias]]`
         # 的解析态，因此解析键必须同时包含当前与先前的 legacy 别名，而非仅规范 slug）
@@ -1122,12 +1456,61 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
                 changed_for_books.add(slug)
                 changed_for_books.update(cur["legacy"])
                 changed_for_books.update(old["legacy"])
-        dirty_books = set(created_books) | set(changed_books)
-        for book_id, book in books.items():
+
+        # 书籍成员状态差分：`old_members != new_members` / 书新建删除 / source_sha
+        # （标题、display、序号、Part、intro 等任何书文件改写）或分类变更 → 一律
+        # 标脏 `old_members ∪ new_members`（保守超集，0 过期导航/`i / N`）。
+        member_dirty_docs = set()
+        book_dirty_by_members = set()
+        for book_id in sorted(set(books) | set(prev_books)):
+            old_members = list(
+                (prev_books.get(book_id) or {}).get("members") or []
+            )
+            new_members = book_members.get(book_id, [])
+            if (
+                book_id in created_books
+                or book_id in deleted_books
+                or book_id in changed_books
+                or old_members != new_members
+            ):
+                member_dirty_docs.update(old_members)
+                member_dirty_docs.update(new_members)
+                if book_id in books:
+                    book_dirty_by_members.add(book_id)
+
+        # 仅文档标题变更：标脏该章在所属各书中的直接前/后邻章（每书 <= 2）+ 书页
+        neighbor_dirty_docs = set()
+        dirty_books = (
+            set(created_books)
+            | set(changed_books)
+            | set(label_changed_books)
+            | book_dirty_by_members
+        )
+        for slug in sorted(title_changed):
+            for ctx in book_pagers.get(slug, ()):
+                dirty_books.add(ctx["book_id"])
+                prev_entry = ctx.get("prev")
+                if prev_entry is not None:
+                    neighbor_dirty_docs.add(prev_entry["slug"])
+                next_entry = ctx.get("next")
+                if next_entry is not None:
+                    neighbor_dirty_docs.add(next_entry["slug"])
+        for book_id in sorted(books):
             if book_id in dirty_books:
                 continue
-            if _kd_site_book_refs(book) & changed_for_books:
+            if _kd_site_book_refs(books[book_id]) & changed_for_books:
                 dirty_books.add(book_id)
+
+        dirty_docs = (
+            changed
+            | created
+            | backlink_delta
+            | inbound_linkers
+            | member_dirty_docs
+            | neighbor_dirty_docs
+            | captures_changed
+            | label_changed_docs
+        ) & (set(current) - unparsed)
 
         # 分类搜索分片脏集（仅搜索元数据可能变化者）
         dirty_categories = set()
@@ -1144,29 +1527,49 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
                 row["category"] for row in books.values()
             }
 
-        # 别名映射与标题表
-        titles = {slug: row["title"] for slug, row in current.items()}
-        known = set(current)
-        aliases = {}
-        for slug, row in current.items():
-            for alias in row["legacy"]:
-                if alias not in known and alias not in aliases:
-                    aliases[alias] = slug
-
-        # 更新出边表（变化/新建/删除文档）
+        # 更新出边表（变化/新建/删除文档；文档边仅 kind='doc' 作用域）
         for slug in sorted(deleted):
             conn.execute("DELETE FROM site_edges WHERE source = ?", (slug,))
         for slug in sorted(changed | created):
             old_links = set(_kd_site_doc_detail(conn, slug)[0]) if slug in prev else set()
             new_targets = set(new_links.get(slug, ()))
             if slug in created or old_links != new_targets:
-                conn.execute("DELETE FROM site_edges WHERE source = ?", (slug,))
+                conn.execute(
+                    "DELETE FROM site_edges WHERE source = ? AND kind = ?",
+                    (slug, _KD_SITE_EDGE_KIND_DOC),
+                )
                 for target in sorted(new_targets):
                     conn.execute(
-                        "INSERT OR IGNORE INTO site_edges (target, source)"
-                        " VALUES (?, ?)",
-                        (target, slug),
+                        "INSERT OR IGNORE INTO site_edges (target, source, kind)"
+                        " VALUES (?, ?, ?)",
+                        (target, slug, _KD_SITE_EDGE_KIND_DOC),
                     )
+
+        # 捕获预览边（kind='capture'）：captures_sig 变化 / 新建文档 / 全量重建时
+        # 从 SQLite captures 表按目录 slug 重算并替换，与正式 doc 边严格隔离。
+        capture_edge_sources = set(created) | set(captures_changed)
+        if full:
+            capture_edge_sources |= set(current)
+        for slug in sorted(capture_edge_sources & set(current)):
+            if not full:
+                conn.execute(
+                    "DELETE FROM site_edges WHERE source = ? AND kind = ?",
+                    (slug, _KD_SITE_EDGE_KIND_CAPTURE),
+                )
+            capture_targets = []
+            seen_capture_targets = set()
+            for row in captures_by_slug.get(slug, ()):
+                for key in ("core", "examples", "confusion"):
+                    for target in _kd_extract_wikilinks(row.get(key) or ""):
+                        if target not in seen_capture_targets:
+                            seen_capture_targets.add(target)
+                            capture_targets.append(target)
+            for target in capture_targets:
+                conn.execute(
+                    "INSERT OR IGNORE INTO site_edges (target, source, kind)"
+                    " VALUES (?, ?, ?)",
+                    (target, slug, _KD_SITE_EDGE_KIND_CAPTURE),
+                )
 
         def backlinks_for(slug: str) -> list:
             targets = [slug, *[
@@ -1177,8 +1580,9 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
             placeholders = ",".join("?" * len(targets))
             rows = conn.execute(
                 "SELECT DISTINCT source FROM site_edges"
-                f" WHERE target IN ({placeholders}) ORDER BY source",
-                targets,
+                f" WHERE kind = ? AND target IN ({placeholders})"
+                " ORDER BY source",
+                (_KD_SITE_EDGE_KIND_DOC, *targets),
             ).fetchall()
             return [
                 row["source"]
@@ -1215,6 +1619,10 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
                 titles=titles,
                 known=known,
                 aliases=aliases,
+                category_label=label_for(current[slug]["category"]),
+                pagers=book_pagers.get(slug, ()),
+                captures=captures_by_slug.get(slug, ()),
+                include_captures=True,
             )
             _kd_site_write_text(
                 site_dir / "docs" / f"{slug}.html", page, force=True
@@ -1229,20 +1637,22 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
             old_assets = _kd_site_doc_detail(conn, slug)[1] if slug in prev else []
             conn.execute(
                 "INSERT OR REPLACE INTO site_docs ("
-                "slug, k_uid, source_sha, category, title, status_bit, pending,"
-                " legacy, links, assets"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "slug, k_uid, source_sha, category, category_label, title,"
+                " status_bit, pending, legacy, links, assets, captures_sig"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     slug,
                     current[slug]["k_uid"],
                     current[slug]["sha"],
                     current[slug]["category"],
+                    label_for(current[slug]["category"]),
                     current[slug]["title"],
                     current[slug]["status_bit"],
                     current[slug]["pending"],
                     json.dumps(current[slug]["legacy"], ensure_ascii=False),
                     json.dumps(links_list, ensure_ascii=False),
                     json.dumps(assets_list, ensure_ascii=False),
+                    captures_sig.get(slug, ""),
                 ),
             )
             if slug in changed or slug in created:
@@ -1265,7 +1675,35 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
                     if _kd_mirror_asset(store, site_dir, asset):
                         media_mirrored += 1
 
-        # 删除文档的页面/状态/边/资产引用
+        # 待整理素材内资产引用（owner='capture:<slug>'，复用镜像/refcount 清理）
+        capture_asset_sources = (set(created) | set(captures_changed)) & (
+            set(current) - unparsed
+        )
+        for slug in sorted(capture_asset_sources):
+            owner = _kd_site_owner_capture(slug)
+            old_capture_assets = _kd_site_owner_assets(conn, owner)
+            capture_assets = set()
+            for row in captures_by_slug.get(slug, ()):
+                for key in ("core", "examples", "confusion"):
+                    capture_assets.update(
+                        kd_extract_asset_refs(row.get(key) or "")
+                    )
+            capture_assets_sorted = sorted(capture_assets)
+            conn.execute(
+                "DELETE FROM site_asset_refs WHERE owner = ?", (owner,)
+            )
+            for asset in capture_assets_sorted:
+                conn.execute(
+                    "INSERT OR IGNORE INTO site_asset_refs (asset, owner)"
+                    " VALUES (?, ?)",
+                    (asset, owner),
+                )
+                if _kd_mirror_asset(store, site_dir, asset):
+                    media_mirrored += 1
+            for asset in set(old_capture_assets) - set(capture_assets_sorted):
+                removed_assets.append((asset, False))
+
+        # 删除文档的页面/状态/边/资产引用（含残留 captures 目录的 capture 持有者）
         for slug in sorted(deleted):
             try:
                 (site_dir / "docs" / f"{slug}.html").unlink()
@@ -1279,6 +1717,13 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
             )
             for asset in old_assets:
                 removed_assets.append((asset, True))
+            capture_owner = _kd_site_owner_capture(slug)
+            old_capture_assets = _kd_site_owner_assets(conn, capture_owner)
+            conn.execute(
+                "DELETE FROM site_asset_refs WHERE owner = ?", (capture_owner,)
+            )
+            for asset in old_capture_assets:
+                removed_assets.append((asset, False))
 
         # 渲染脏书籍页 + 书籍 intro 资产引用（owner 独立于同名 doc slug）
         rendered_books = 0
@@ -1287,15 +1732,30 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
             if book is None:
                 continue
             page = _kd_site_render_book_page(
-                book_id, book, titles=titles, known=known, aliases=aliases
+                book_id,
+                book,
+                titles=titles,
+                known=known,
+                aliases=aliases,
+                category_label=label_for(book["category"]),
+                resolved_entries=resolved_books.get(book_id, ()),
             )
             _kd_site_write_text(
                 site_dir / "books" / f"{book_id}.html", page, force=True
             )
             conn.execute(
-                "INSERT OR REPLACE INTO site_books (book_id, source_sha, category)"
-                " VALUES (?, ?, ?)",
-                (book_id, book["sha"], book["category"]),
+                "INSERT OR REPLACE INTO site_books ("
+                "book_id, source_sha, category, category_label, members"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (
+                    book_id,
+                    book["sha"],
+                    book["category"],
+                    label_for(book["category"]),
+                    json.dumps(
+                        book_members.get(book_id, []), ensure_ascii=False
+                    ),
+                ),
             )
             owner = _kd_site_owner_book(book_id)
             old_book_assets = _kd_site_owner_assets(conn, owner)
@@ -1351,7 +1811,11 @@ def _kd_refresh_site_locked(store: KdStore, rebuild: bool = False) -> dict:
         media_removed += recheck_removed
 
         # shelf.js（每次刷新重写）+ 受影响分类搜索分片
-        shelf_js = _kd_site_build_shelf_js(conn)
+        shelf_js = _kd_site_build_shelf_js(
+            conn,
+            category_labels=category_labels,
+            book_members=book_members,
+        )
         _kd_site_write_text(
             site_dir / "assets" / "shelf.js", shelf_js, force=True
         )

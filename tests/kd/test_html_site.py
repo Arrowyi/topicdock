@@ -285,6 +285,28 @@ class KdSiteTestCase(unittest.TestCase):
     def site_file(self, store, relpath):
         return store.site_dir / relpath
 
+    def site_edges_rows(self, store):
+        conn = sqlite3.connect(str(store.db_path))
+        try:
+            return sorted(
+                (row[0], row[1], row[2])
+                for row in conn.execute(
+                    "SELECT target, source, kind FROM site_edges"
+                )
+            )
+        finally:
+            conn.close()
+
+    def site_asset_ref_rows(self, store):
+        conn = sqlite3.connect(str(store.db_path))
+        try:
+            return sorted(
+                (row[0], row[1])
+                for row in conn.execute("SELECT asset, owner FROM site_asset_refs")
+            )
+        finally:
+            conn.close()
+
     def site_html_snapshot(self, store):
         """站点全部 HTML 文件 → SHA-256（相对路径）。"""
         snap = {}
@@ -2204,6 +2226,924 @@ class TestCjkHtmlPerformance3000(KdSiteTestCase):
             "新的正文内容 explaining 更新 leaf write。",
             (site / "docs" / f"{self.leaf_slug}.html").read_text(encoding="utf-8"),
         )
+
+
+# ---- M2：C2 离线站点 v3（书籍导航 / 分类中文名 / 差分脏集 / 待整理预览） ----
+
+
+class TestSiteV3BooksAndCategories(KdSiteTestCase):
+    def _three_chapter_store(self, book_entries=None, displays=None):
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="甲章", category="python", body="甲正文。")
+        self.write_doc(store, "doc-b", title="乙章", category="python", body="乙正文。")
+        self.write_doc(store, "doc-c", title="丙章", category="python", body="丙正文。")
+        self.write_doc(store, "doc-d", title="丁文档", category="database", body="丁正文。")
+        if book_entries is None:
+            if displays is None:
+                displays = ("", "", "")
+            book_entries = (
+                ("doc-a", "", displays[0] or "第一章", ""),
+                ("doc-b", "", displays[1], ""),
+                ("doc-c", "", displays[2] or "第三章", ""),
+            )
+        self.write_book(
+            store,
+            "bk",
+            title="测试书",
+            category="python",
+            entries=book_entries,
+        )
+        self.cli_index(store)
+        return store
+
+    def test_ac4_multi_book_pager_alias_resolution_and_shelf_labels(self):
+        store = self.make_store()
+        self.write_doc(
+            store, "doc-a", title="甲章", category="data-lifecycle", body="甲正文。"
+        )
+        self.write_doc(
+            store, "doc-b", title="乙章", category="data-lifecycle", body="乙正文。"
+        )
+        self.write_doc(
+            store, "doc-c", title="丙章", category="data-lifecycle", body="丙正文。"
+        )
+        self.write_doc(
+            store,
+            "canon-full",
+            title="规范章",
+            category="llm-engineering",
+            legacy=["old-alias-chapter"],
+            body="规范正文。",
+        )
+        self.write_book(
+            store,
+            "bk1",
+            title="架构书",
+            category="data-lifecycle",
+            entries=(
+                ("doc-a", "", "第一章", ""),
+                ("doc-b", "", "", ""),
+                ("doc-c", "", "第三章", ""),
+            ),
+        )
+        self.write_book(
+            store,
+            "bk2",
+            title="算法书",
+            category="llm-engineering",
+            entries=(
+                ("doc-b", "", "共享乙章", ""),
+                ("old-alias-chapter", "", "", ""),
+            ),
+        )
+        self.cli_index(store)
+
+        doc_b_html = self.site_file(store, "docs/doc-b.html").read_text(
+            encoding="utf-8"
+        )
+        navs = re.findall(
+            r'<nav class="kd-book-pager".*?</nav>', doc_b_html, re.DOTALL
+        )
+        self.assertEqual(len(navs), 2)
+        self.assertIn('data-book-id="bk1"', navs[0])
+        self.assertIn('href="../books/bk1.html">架构书</a>', navs[0])
+        self.assertIn("2 / 3", navs[0])
+        self.assertIn('href="../docs/doc-a.html">上一篇：第一章</a>', navs[0])
+        self.assertIn('href="../docs/doc-c.html">下一篇：第三章</a>', navs[0])
+        self.assertIn('data-book-id="bk2"', navs[1])
+        self.assertIn('href="../books/bk2.html">算法书</a>', navs[1])
+        self.assertIn("1 / 2", navs[1])
+        self.assertNotIn("上一篇", navs[1])
+        self.assertIn('href="../docs/canon-full.html">下一篇：规范章</a>', navs[1])
+        # bk1 中 doc-b 的 display 为空 → 回退 titles[doc-b]；bk2 中为自定义显示名
+        doc_a_html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("1 / 3", doc_a_html)
+        self.assertIn('href="../docs/doc-b.html">下一篇：乙章</a>', doc_a_html)
+        doc_c_html = self.site_file(store, "docs/doc-c.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("3 / 3", doc_c_html)
+        self.assertIn('href="../docs/doc-b.html">上一篇：乙章</a>', doc_c_html)
+        canon_html = self.site_file(store, "docs/canon-full.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("2 / 2", canon_html)
+        self.assertIn(
+            'href="../docs/doc-b.html">上一篇：共享乙章</a>', canon_html
+        )
+
+        bk2_html = self.site_file(store, "books/bk2.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('href="../docs/doc-b.html"', bk2_html)
+        self.assertIn('href="../docs/canon-full.html"', bk2_html)
+        self.assertIn("共享乙章", bk2_html)
+        self.assertIn("规范章", bk2_html)
+        self.assertNotIn("old-alias-chapter", bk2_html)
+
+        shelf = self.shelf_payload(store)
+        self.assertEqual(
+            shelf["categories"], ["data-lifecycle", "llm-engineering"]
+        )
+        self.assertEqual(
+            shelf["category_labels"],
+            {
+                "data-lifecycle": "数据生命周期",
+                "llm-engineering": "大模型与 Agent 工程",
+            },
+        )
+        books = {row[0]: row for row in shelf["books"]}
+        self.assertEqual(books["bk1"][3], ["doc-a", "doc-b", "doc-c"])
+        self.assertEqual(books["bk2"][3], ["doc-b", "canon-full"])
+        docs = {row[0]: row for row in shelf["docs"]}
+        self.assertEqual(docs["canon-full"][1], "规范章")
+        app_js = self.site_file(store, "assets/app.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("category_labels", app_js)
+        self.assertIn("docTitleMap", app_js)
+
+    def test_ac5_body_only_edit_rewrites_only_own_page(self):
+        store = self._three_chapter_store()
+        before = self.site_html_snapshot(store)
+        draft = self.input_file(
+            "draft-body.md",
+            make_doc_text(
+                k_uid="k-uid-doc-b",
+                title="乙章",
+                category="python",
+                body="乙正文改（仅正文）。",
+            ),
+        )
+        self.cli_write(
+            store, "doc-b", draft, "--base-sha", self.doc_sha(store, "doc-b")
+        )
+        after = self.site_html_snapshot(store)
+        changed = [
+            rel
+            for rel in sorted(set(before) | set(after))
+            if before.get(rel) != after.get(rel)
+        ]
+        self.assertEqual(changed, ["docs/doc-b.html"])
+        self.assertEqual(after["books/bk.html"], before["books/bk.html"])
+        self.assertEqual(after["docs/doc-a.html"], before["docs/doc-a.html"])
+        self.assertEqual(after["docs/doc-c.html"], before["docs/doc-c.html"])
+
+    def test_ac5_title_edit_rewrites_doc_book_and_direct_neighbors(self):
+        store = self._three_chapter_store()
+        before = self.site_html_snapshot(store)
+        draft = self.input_file(
+            "draft-title.md",
+            make_doc_text(
+                k_uid="k-uid-doc-b",
+                title="乙章新",
+                category="python",
+                body="乙正文。",
+            ),
+        )
+        self.cli_write(
+            store, "doc-b", draft, "--base-sha", self.doc_sha(store, "doc-b")
+        )
+        after = self.site_html_snapshot(store)
+        changed = sorted(
+            rel
+            for rel in set(before) | set(after)
+            if before.get(rel) != after.get(rel)
+        )
+        self.assertEqual(
+            changed,
+            sorted(
+                [
+                    "books/bk.html",
+                    "docs/doc-a.html",
+                    "docs/doc-b.html",
+                    "docs/doc-c.html",
+                ]
+            ),
+        )
+        doc_a = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        doc_c = self.site_file(store, "docs/doc-c.html").read_text(
+            encoding="utf-8"
+        )
+        bk_html = self.site_file(store, "books/bk.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('href="../docs/doc-b.html">下一篇：乙章新</a>', doc_a)
+        self.assertIn('href="../docs/doc-b.html">上一篇：乙章新</a>', doc_c)
+        self.assertIn("乙章新", bk_html)
+        self.assertNotIn("乙章<", bk_html)
+        self.assertEqual(after["docs/doc-d.html"], before["docs/doc-d.html"])
+
+    def test_ac5_membership_differential_dangling_to_resolvable_and_removal(self):
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="甲章", body="甲正文。")
+        self.write_doc(store, "doc-b", title="乙章", body="乙正文。")
+        self.write_book(
+            store,
+            "bk",
+            title="差分书",
+            entries=(
+                ("doc-a", "", "甲章", ""),
+                ("missing-c", "", "待补章", ""),
+                ("doc-b", "", "乙章", ""),
+            ),
+        )
+        self.cli_index(store)
+        # 悬空条目被跳过：成员 [doc-a, doc-b]
+        doc_a = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("1 / 2", doc_a)
+        self.assertIn('href="../docs/doc-b.html">下一篇：乙章</a>', doc_a)
+        # 悬空 → 可解析：old_members != new_members → 新旧成员全刷
+        self.write_doc(store, "missing-c", title="补章", body="补正文。")
+        self.cli_index(store)
+        doc_a = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        doc_b = self.site_file(store, "docs/doc-b.html").read_text(
+            encoding="utf-8"
+        )
+        missing_c = self.site_file(store, "docs/missing-c.html").read_text(
+            encoding="utf-8"
+        )
+        bk_html = self.site_file(store, "books/bk.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("1 / 3", doc_a)
+        self.assertNotIn("1 / 2", doc_a)
+        self.assertIn(
+            'href="../docs/missing-c.html">下一篇：待补章</a>', doc_a
+        )
+        self.assertIn("3 / 3", doc_b)
+        self.assertNotIn("2 / 2", doc_b)
+        self.assertIn(
+            'href="../docs/missing-c.html">上一篇：待补章</a>', doc_b
+        )
+        self.assertIn("2 / 3", missing_c)
+        self.assertIn('href="../docs/doc-a.html">上一篇：甲章</a>', missing_c)
+        self.assertIn('href="../docs/doc-b.html">下一篇：乙章</a>', missing_c)
+        self.assertIn('href="../docs/missing-c.html"', bk_html)
+        self.assertIn("待补章", bk_html)
+
+        # 书内章节移除：doc-b 页不再残留导航，其余成员刷新 i / N
+        self.write_book(
+            store,
+            "bk",
+            title="差分书",
+            entries=(
+                ("doc-a", "", "甲章", ""),
+                ("missing-c", "", "待补章", ""),
+            ),
+        )
+        self.cli_index(store)
+        doc_b = self.site_file(store, "docs/doc-b.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("kd-book-pager", doc_b)
+        self.assertNotIn('href="../books/bk.html"', doc_b)
+        doc_a = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        missing_c = self.site_file(store, "docs/missing-c.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("1 / 2", doc_a)
+        self.assertIn('href="../docs/missing-c.html">下一篇：待补章</a>', doc_a)
+        self.assertIn("2 / 2", missing_c)
+        self.assertIn('href="../docs/doc-a.html">上一篇：甲章</a>', missing_c)
+
+    def test_ac5_book_delete_removes_nav_from_members(self):
+        store = self._three_chapter_store()
+        before = self.site_html_snapshot(store)
+        book_sha = kd.file_sha256(store.books_dir / "bk.md")
+        self.cli_book(store, "delete", "bk", "--base-sha", book_sha)
+        self.assertFalse(self.site_file(store, "books/bk.html").exists())
+        for slug in ("doc-a", "doc-b", "doc-c"):
+            html = self.site_file(store, f"docs/{slug}.html").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("kd-book-pager", html)
+            self.assertNotIn('href="../books/bk.html"', html)
+        after = self.site_html_snapshot(store)
+        self.assertEqual(after["docs/doc-d.html"], before["docs/doc-d.html"])
+
+    def test_display_change_propagates_to_member_pages(self):
+        store = self._three_chapter_store(displays=("甲显示", "旧乙显示", "丙显示"))
+        before_mtimes = self.site_mtime_map(store)
+        self.write_book(
+            store,
+            "bk",
+            title="测试书",
+            category="python",
+            entries=(
+                ("doc-a", "", "甲显示", ""),
+                ("doc-b", "", "新乙显示", ""),
+                ("doc-c", "", "丙显示", ""),
+            ),
+        )
+        self.cli_index(store)
+        after_mtimes = self.site_mtime_map(store)
+        changed = sorted(
+            rel
+            for rel, mtime in after_mtimes.items()
+            if before_mtimes.get(rel) != mtime
+        )
+        self.assertEqual(
+            changed,
+            sorted(
+                [
+                    "books/bk.html",
+                    "docs/doc-a.html",
+                    "docs/doc-b.html",
+                    "docs/doc-c.html",
+                ]
+            ),
+        )
+        doc_a = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        doc_c = self.site_file(store, "docs/doc-c.html").read_text(
+            encoding="utf-8"
+        )
+        bk_html = self.site_file(store, "books/bk.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('href="../docs/doc-b.html">下一篇：新乙显示</a>', doc_a)
+        self.assertIn('href="../docs/doc-b.html">上一篇：新乙显示</a>', doc_c)
+        self.assertIn("新乙显示", bk_html)
+        for rel in ("books/bk.html", "docs/doc-a.html", "docs/doc-c.html"):
+            self.assertNotIn(
+                "旧乙显示",
+                self.site_file(store, rel).read_text(encoding="utf-8"),
+                rel,
+            )
+
+    def test_two_consecutive_site_refresh_are_idempotent(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "doc-a",
+            title="甲章",
+            body="正文指向 [[doc-b]]。\n\n## 小节\n\n正文小节。",
+        )
+        self.write_doc(store, "doc-b", title="乙章", body="乙正文。")
+        asset_dir = store.assets_dir / "doc-a"
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        (asset_dir / "pic.png").write_bytes(b"capture-pic-bytes")
+        self.write_book(
+            store,
+            "bk",
+            title="幂等书",
+            entries=(
+                ("doc-a", "", "甲章", ""),
+                ("doc-b", "", "乙章", ""),
+            ),
+        )
+        self.cli_index(store)
+        self.write_capture(
+            store,
+            "doc-a",
+            core="## 小节\n\n素材 [[doc-b]] ![图](assets/doc-a/pic.png)。",
+        )
+        with kd.FileLock(store.lock_path):
+            kd._kd_sync_locked(store, rebuild=False)
+            summary1 = kd._kd_refresh_site_locked(store)
+            snap1 = self.site_html_snapshot(store)
+            edges1 = self.site_edges_rows(store)
+            refs1 = self.site_asset_ref_rows(store)
+            summary2 = kd._kd_refresh_site_locked(store)
+            snap2 = self.site_html_snapshot(store)
+            edges2 = self.site_edges_rows(store)
+            refs2 = self.site_asset_ref_rows(store)
+        self.assertGreaterEqual(summary1["docs_rendered"], 1)
+        self.assertEqual(summary2["docs_rendered"], 0)
+        self.assertEqual(summary2["books_rendered"], 0)
+        self.assertEqual(snap1, snap2)
+        self.assertEqual(edges1, edges2)
+        self.assertEqual(refs1, refs2)
+        self.assertIn(("doc-b", "doc-a", "doc"), edges1)
+        self.assertIn(("doc-b", "doc-a", "capture"), edges1)
+        self.assertEqual(len(edges1), len(set(edges1)))
+        conn = sqlite3.connect(str(store.db_path))
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM site_edges").fetchone()[0]
+            distinct = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT target, source, kind FROM site_edges)"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(count, len(edges1))
+        self.assertEqual(count, distinct)
+
+    def test_ac2_single_category_label_change_rewrites_only_that_category(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "a1",
+            title="甲",
+            category="llm-engineering",
+            body="A 正文。",
+        )
+        self.write_doc(
+            store, "b1", title="乙", category="general", body="B 正文。"
+        )
+        self.write_book(
+            store,
+            "bk1",
+            title="模型书",
+            category="llm-engineering",
+            entries=(("a1", "", "甲章", ""),),
+        )
+        self.write_book(
+            store,
+            "bk2",
+            title="通用书",
+            category="general",
+            entries=(("b1", "", "乙章", ""),),
+        )
+        self.cli_index(store)
+        before_mtimes = self.site_mtime_map(store)
+        before_shards = self.shard_mtimes(store)
+        before_shelf_mtime = (
+            self.site_file(store, "assets/shelf.js").stat().st_mtime_ns
+        )
+        label = '信息 & "图" <算法>'
+        payload = self.run_json(
+            [
+                "category",
+                "set",
+                "llm-engineering",
+                label,
+                "--store-dir",
+                str(store.root),
+                "--json",
+            ]
+        )
+        self.assertEqual(payload["status"], "OK")
+        after_mtimes = self.site_mtime_map(store)
+        changed = sorted(
+            rel
+            for rel, mtime in after_mtimes.items()
+            if before_mtimes.get(rel) != mtime
+        )
+        self.assertEqual(changed, ["books/bk1.html", "docs/a1.html"])
+        self.assertEqual(self.shard_mtimes(store), before_shards)
+        self.assertNotEqual(
+            self.site_file(store, "assets/shelf.js").stat().st_mtime_ns,
+            before_shelf_mtime,
+        )
+        escaped = kd.kd_escape_html(label)
+        self.assertEqual(escaped, "信息 &amp; &quot;图&quot; &lt;算法&gt;")
+        for rel in ("docs/a1.html", "books/bk1.html"):
+            html = self.site_file(store, rel).read_text(encoding="utf-8")
+            self.assertIn(escaped, html, rel)
+            self.assertGreaterEqual(html.count(escaped), 2, rel)
+            self.assertNotIn(label, html, rel)
+            self.assertNotIn("<算法>", html, rel)
+        self.assertIn(
+            f"<title>甲 · {escaped} — KnowledgeDock</title>",
+            self.site_file(store, "docs/a1.html").read_text(encoding="utf-8"),
+        )
+        shelf_path = self.site_file(store, "assets/shelf.js")
+        shelf_raw = shelf_path.read_text(encoding="utf-8")
+        shelf = self.shelf_payload(store)
+        self.assertEqual(shelf["categories"], ["general", "llm-engineering"])
+        self.assertEqual(
+            shelf["category_labels"],
+            {"general": "通用", "llm-engineering": label},
+        )
+        self.assertNotIn(label, shelf_raw)
+        self.assertNotIn("<算法>", shelf_raw)
+
+    def test_ac3_corrupt_categories_json_index_and_open_fail_soft(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "doc-a",
+            title="甲",
+            category="llm-engineering",
+            body="正文。",
+        )
+        store.categories_path.write_text("{broken json", encoding="utf-8")
+        payload = self.cli_index(store)
+        self.assertEqual(payload["status"], "OK")
+        html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("大模型与 Agent 工程", html)
+        open_payload = self.run_json(
+            ["open", "doc-a", "--store-dir", str(store.root), "--json"]
+        )
+        self.assertEqual(open_payload["status"], "OK")
+        html2 = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("大模型与 Agent 工程", html2)
+
+    def test_ac3_high_version_categories_json_index_and_open_fail_soft(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "doc-a",
+            title="甲",
+            category="llm-engineering",
+            body="正文。",
+        )
+        store.categories_path.write_text(
+            '{"schema_version": 2, "labels": {"llm-engineering": "被拒覆盖"}}',
+            encoding="utf-8",
+        )
+        payload = self.cli_index(store)
+        self.assertEqual(payload["status"], "OK")
+        html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("大模型与 Agent 工程", html)
+        self.assertNotIn("被拒覆盖", html)
+        open_payload = self.run_json(
+            ["open", "doc-a", "--store-dir", str(store.root), "--json"]
+        )
+        self.assertEqual(open_payload["status"], "OK")
+        html2 = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("大模型与 Agent 工程", html2)
+        self.assertNotIn("被拒覆盖", html2)
+
+
+class TestPendingCapturesPreviewV3(KdSiteTestCase):
+    def test_ac6_capture_preview_isolation_edges_and_consume(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "doc-a",
+            title="主文档",
+            body="主文档正文。\n\n## 小节\n\n正文小节。",
+        )
+        self.write_doc(store, "other", title="目标文档", body="目标正文。")
+        asset_dir = store.assets_dir / "doc-a"
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        (asset_dir / "pic.png").write_bytes(b"capture-pic-bytes")
+        self.write_capture(
+            store,
+            "doc-a",
+            capture_id=CAPTURE_ID_1,
+            captured_at="2026-12-22T10:15:00",
+            source_hint="<b>聊天</b>",
+            core=(
+                "## 小节\n\n核心 <script>alert(1)</script>\n\n"
+                "![图](assets/doc-a/pic.png)\n\n见 [[other]]。"
+            ),
+            examples="示例 [[other|外部页]]。",
+            confusion="困惑点。",
+        )
+        self.cli_index(store)
+
+        doc_html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('<details class="kd-pending-captures">', doc_html)
+        self.assertNotIn(
+            '<details class="kd-pending-captures" open', doc_html
+        )
+        self.assertIn("待整理新素材（1 条）", doc_html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc_html)
+        self.assertNotIn("<script>alert(1)", doc_html)
+        self.assertEqual(doc_html.count("<script"), 2)  # 仅两个 whitelisted <script src>
+        self.assertIn("&lt;b&gt;聊天&lt;/b&gt;", doc_html)
+        self.assertIn('src="../assets/media/doc-a/pic.png"', doc_html)
+        mirror = self.site_file(store, "assets/media/doc-a/pic.png")
+        self.assertTrue(mirror.is_file())
+        self.assertEqual(mirror.read_bytes(), b"capture-pic-bytes")
+        # 独立锚点前缀：正文标题 id="小节"，素材标题 id="cap-1-小节"
+        self.assertIn('id="小节"', doc_html)
+        self.assertIn('id="cap-1-小节"', doc_html)
+        self.assertIn('href="../docs/other.html"', doc_html)
+
+        edges = self.site_edges_rows(store)
+        self.assertIn(("other", "doc-a", "capture"), edges)
+        self.assertNotIn(("other", "doc-a", "doc"), edges)
+        refs = self.site_asset_ref_rows(store)
+        self.assertIn(("assets/doc-a/pic.png", "capture:doc-a"), refs)
+        self.assertNotIn(("assets/doc-a/pic.png", "doc:doc-a"), refs)
+        other_html = self.site_file(store, "docs/other.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn('href="../docs/doc-a.html"', other_html)
+        self.assertNotIn("kd-backlinks", other_html)
+
+        # 仅文档正文修改：不误删 kind='capture' 边，预览区块仍在
+        self.write_doc(
+            store,
+            "doc-a",
+            title="主文档",
+            body="主文档正文更新。\n\n## 小节\n\n正文小节更新。",
+        )
+        self.cli_index(store)
+        edges = self.site_edges_rows(store)
+        self.assertIn(("other", "doc-a", "capture"), edges)
+        self.assertNotIn(("other", "doc-a", "doc"), edges)
+        doc_html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('<details class="kd-pending-captures">', doc_html)
+        self.assertIn("主文档正文更新。", doc_html)
+
+        # 删除 other：捕获边使本文档页标脏，预览链接回落悬空
+        before_delete = doc_html
+        (store.docs_dir / "other.md").unlink()
+        self.cli_index(store)
+        self.assertFalse(self.site_file(store, "docs/other.html").exists())
+        doc_html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotEqual(doc_html, before_delete)
+        self.assertIn("kd-dangling", doc_html)
+        self.assertNotIn('href="../docs/other.html"', doc_html)
+        # 再创建 other：预览页重新标脏并恢复可点击链接
+        self.write_doc(store, "other", title="目标文档", body="目标正文。")
+        self.cli_index(store)
+        doc_html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('href="../docs/other.html"', doc_html)
+        self.assertNotIn('href="../docs/other.html" class="kd-dangling"', doc_html)
+
+        # --consume all：折叠区块与独占捕获图片镜像清除
+        draft = self.input_file(
+            "draft-consume.md",
+            make_doc_text(
+                k_uid="k-uid-doc-a",
+                title="主文档",
+                category="python",
+                body="整理后正文。\n\n## 小节\n\n最终小节。",
+            ),
+        )
+        self.cli_write(
+            store,
+            "doc-a",
+            draft,
+            "--base-sha",
+            self.doc_sha(store, "doc-a"),
+            "--consume",
+            "all",
+        )
+        doc_html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("kd-pending-captures", doc_html)
+        self.assertNotIn("待整理新素材", doc_html)
+        self.assertFalse(mirror.exists())
+        edges = self.site_edges_rows(store)
+        self.assertFalse(
+            [row for row in edges if row[1] == "doc-a" and row[2] == "capture"]
+        )
+        refs = self.site_asset_ref_rows(store)
+        self.assertFalse([row for row in refs if row[1] == "capture:doc-a"])
+
+    def test_doc_delete_with_capture_dir_remaining_cleans_edges_and_refs(self):
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="主文档", body="正文。")
+        self.write_doc(store, "other", title="其它", body="其它正文。")
+        asset_dir = store.assets_dir / "doc-a"
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        (asset_dir / "pic.png").write_bytes(b"capture-pic")
+        self.write_capture(
+            store,
+            "doc-a",
+            core="素材 ![图](assets/doc-a/pic.png) 与 [[other]]。",
+        )
+        self.cli_index(store)
+        self.assertIn(("other", "doc-a", "capture"), self.site_edges_rows(store))
+        self.assertIn(
+            ("assets/doc-a/pic.png", "capture:doc-a"),
+            self.site_asset_ref_rows(store),
+        )
+        capture_file = (
+            store.captures_dir / "doc-a" / f"{CAPTURE_ID_1}.md"
+        )
+        self.assertTrue(capture_file.is_file())
+        # 文档源被外部移除，captures/<slug>/ 与资产仍留在磁盘
+        (store.docs_dir / "doc-a.md").unlink()
+        self.cli_index(store)
+        self.assertTrue(capture_file.is_file())
+        self.assertFalse(self.site_file(store, "docs/doc-a.html").exists())
+        edges = self.site_edges_rows(store)
+        self.assertFalse([row for row in edges if row[1] == "doc-a"])
+        refs = self.site_asset_ref_rows(store)
+        self.assertFalse(
+            [row for row in refs if row[1] in ("capture:doc-a", "doc:doc-a")]
+        )
+        self.assertFalse(
+            self.site_file(store, "assets/media/doc-a/pic.png").exists()
+        )
+
+
+class TestRendererV3Contracts(KdSiteTestCase):
+    def test_render_markdown_anchor_prefix_uses_independent_namespace(self):
+        plain = kd.kd_render_markdown("## 小节", page_prefix="../")
+        prefixed = kd.kd_render_markdown(
+            "## 小节\n\n## 小节", page_prefix="../", anchor_prefix="cap-1-"
+        )
+        self.assertIn('id="小节"', plain)
+        self.assertIn('id="cap-1-小节"', prefixed)
+        self.assertIn('id="cap-1-小节-2"', prefixed)
+        self.assertNotIn('id="小节"', prefixed)
+
+    def test_doc_page_include_captures_false_strips_only_pending_details(self):
+        doc = kd.parse_doc_text(
+            make_doc_text(
+                k_uid="k-uid-doc-a",
+                title="主文档",
+                category="llm-engineering",
+                body="## 小节\n\n正文。",
+            ),
+            slug="doc-a",
+        )
+        kwargs = dict(
+            pending=1,
+            backlinks=["doc-b"],
+            titles={"doc-a": "主文档", "doc-b": "目标"},
+            known={"doc-a", "doc-b"},
+            aliases={},
+            category_label="标签",
+            pagers=[
+                {
+                    "book_id": "bk",
+                    "book_title": "测试书",
+                    "position": 1,
+                    "total": 2,
+                    "prev": None,
+                    "next": {"slug": "doc-b", "display": "目标"},
+                }
+            ],
+            captures=[
+                {
+                    "capture_id": CAPTURE_ID_1,
+                    "captured_at": "2026-12-22T10:15:00",
+                    "source_hint": "聊天",
+                    "core": "核心 [[doc-b]]。",
+                    "examples": "",
+                    "confusion": "",
+                }
+            ],
+        )
+        full = kd._kd_site_render_doc_page(doc, include_captures=True, **kwargs)
+        stripped = kd._kd_site_render_doc_page(
+            doc, include_captures=False, **kwargs
+        )
+        self.assertIn('<details class="kd-pending-captures">', full)
+        self.assertNotIn("kd-pending-captures", stripped)
+        self.assertNotIn("待整理新素材", stripped)
+        start = full.index('<details class="kd-pending-captures">')
+        end = full.index("</details>") + len("</details>")
+        self.assertEqual(stripped, full[:start] + full[end:])
+
+    def test_capture_anchor_ids_unique_across_sections_and_items(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "doc-a",
+            title="锚点文档",
+            body="## 总结\n\n正文总结。",
+        )
+        self.write_capture(
+            store,
+            "doc-a",
+            capture_id=CAPTURE_ID_1,
+            core="## 总结\n\n核心一。",
+            examples="## 总结\n\n例子一。",
+            confusion="## 总结\n\n困惑一。",
+        )
+        self.write_capture(
+            store,
+            "doc-a",
+            capture_id="20261221-101600-cd34",
+            core="## 总结\n\n核心二。",
+            examples="例子二。",
+            confusion="困惑二。",
+        )
+        self.cli_index(store)
+        html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        ids = re.findall(r'\bid="([^"]*)"', html)
+        self.assertEqual(len(ids), len(set(ids)), ids)
+        for expected in (
+            "总结",
+            "cap-1-总结",
+            "cap-1-总结-2",
+            "cap-1-总结-3",
+            "cap-2-总结",
+        ):
+            self.assertIn(expected, ids)
+        # 正文与素材、素材各段与各条之间均不冲突
+        self.assertEqual(html.count('id="cap-1-总结"'), 1)
+        self.assertEqual(html.count('id="cap-1-总结-2"'), 1)
+        self.assertEqual(html.count('id="cap-1-总结-3"'), 1)
+        self.assertEqual(html.count('id="cap-2-总结"'), 1)
+
+    def test_render_markdown_shared_used_anchors_across_calls(self):
+        shared = set()
+        first = kd.kd_render_markdown(
+            "## 总结",
+            page_prefix="../",
+            anchor_prefix="cap-1-",
+            used_anchors=shared,
+        )
+        second = kd.kd_render_markdown(
+            "## 总结",
+            page_prefix="../",
+            anchor_prefix="cap-1-",
+            used_anchors=shared,
+        )
+        independent = kd.kd_render_markdown(
+            "## 总结", page_prefix="../", anchor_prefix="cap-1-"
+        )
+        self.assertIn('id="cap-1-总结"', first)
+        self.assertIn('id="cap-1-总结-2"', second)
+        self.assertIn('id="cap-1-总结"', independent)
+        self.assertEqual(shared, {"cap-1-总结", "cap-1-总结-2"})
+
+    def test_app_js_lookup_maps_prototype_safe_for_constructor_slug(self):
+        store = self.make_store()
+        self.write_doc(
+            store,
+            "constructor",
+            title="构造器文档",
+            category="constructor",
+            body="正文。",
+        )
+        self.cli_index(store)
+        shelf = self.shelf_payload(store)
+        self.assertIn("constructor", [row[0] for row in shelf["docs"]])
+        self.assertEqual(shelf["categories"], ["constructor"])
+        self.assertEqual(
+            shelf["category_labels"], {"constructor": "constructor"}
+        )
+        app_js = self.site_file(store, "assets/app.js").read_text(
+            encoding="utf-8"
+        )
+        # 标题/分类映射：null-prototype 构建 + hasOwnProperty 守卫读取
+        self.assertIn("var map = Object.create(null);", app_js)
+        self.assertIn(
+            "return Object.prototype.hasOwnProperty.call(map, slug) ? map[slug] : slug;",
+            app_js,
+        )
+        self.assertIn(
+            "return Object.prototype.hasOwnProperty.call(labels, cat) ? labels[cat] : cat;",
+            app_js,
+        )
+        self.assertIn("labelFor(labels, cats[c])", app_js)
+        self.assertIn("titleFor(titles, entries[e])", app_js)
+        self.assertIn("titleFor(titles, hops[i].slug)", app_js)
+        self.assertNotIn("map[slug] || slug", app_js)
+        self.assertNotIn("labels[cats[c]] || cats[c]", app_js)
+        # 分片缓存/全局分片表同样不读原型链继承属性
+        self.assertIn("var loadedShards = Object.create(null);", app_js)
+        self.assertIn(
+            "Object.prototype.hasOwnProperty.call(loadedShards, cat)", app_js
+        )
+        self.assertIn(
+            "Object.prototype.hasOwnProperty.call(window.KD_SEARCH_SHARDS, cat)",
+            app_js,
+        )
+        self.assertIn(
+            "Object.prototype.hasOwnProperty.call(window.KD_SEARCH_SHARDS, cats[c])",
+            app_js,
+        )
+        shard_js = self.site_file(
+            store, "assets/search-constructor.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "window.KD_SEARCH_SHARDS = window.KD_SEARCH_SHARDS || Object.create(null);",
+            shard_js,
+        )
+
+    def test_pending_capture_long_body_truncated_with_notice(self):
+        store = self.make_store()
+        self.write_doc(store, "doc-a", title="长素材", body="正文。")
+        self.write_capture(
+            store,
+            "doc-a",
+            core="A" * 9000,
+            examples="",
+            confusion="",
+        )
+        self.cli_index(store)
+        html = self.site_file(store, "docs/doc-a.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("待整理新素材（1 条）", html)
+        self.assertIn("8,000", html)
+        self.assertIn("kd-capture-truncated", html)
+        self.assertIn("A" * 8000, html)
+        self.assertNotIn("A" * 8001, html)
 
 
 if __name__ == "__main__":

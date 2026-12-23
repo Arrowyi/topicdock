@@ -12,7 +12,9 @@ pending/comitted 解析引擎与第三哈希 STALE_BASE / force、H2 `--discard-
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -66,6 +68,15 @@ class GuardUndoTestCase(unittest.TestCase):
         self.assertEqual((_REAL_HOME / ".agents").exists(), self._real_had_agents)
 
     # ---- 构造与观测辅助 ----
+
+    def run_main(self, argv):
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                code = kd.main(list(argv))
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+        return code, buf.getvalue()
 
     def make_store(self):
         store, _created = kd.initialize_store(
@@ -957,6 +968,149 @@ class TestFiveStepRollingUndo(GuardUndoTestCase):
             self.assertEqual(payload["remaining_committed"], 5 - step)
             self.assertEqual(self.read_rel(store, rel), f"v{version}\n")
         self.assertEqual(self.undo_entry_files(store), [])
+        with self.assertRaises(kd.KdNotFoundError):
+            kd.kd_undo_resolve(store)
+
+
+class TestCategoryUndoRing(GuardUndoTestCase):
+    """C1/AC1：`kd category set/remove` 进 5 步 undo 环、INTERRUPTED_OP 门控与 --no-undo。"""
+
+    def category_argv(self, store, *rest):
+        return ["category", *rest, "--store-dir", str(store.root), "--json"]
+
+    def read_categories(self, store):
+        return json.loads(store.categories_path.read_text(encoding="utf-8"))
+
+    def test_set_then_undo_restores_absent_categories_file(self):
+        store = self.make_store()
+        self.assertFalse(store.categories_path.exists())
+        code, out = self.run_main(
+            self.category_argv(
+                store, "set", "retrieval-and-algorithms", "信息检索与图算法"
+            )
+        )
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["action"], "set")
+        self.assertEqual(payload["undo_state"], "committed")
+        committed = kd.kd_undo_committed_entries(store)
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(committed[0]["op"], "category")
+        self.assertEqual(payload["undo_entry_id"], committed[0]["entry_id"])
+        record = committed[0]["files"]["categories.json"]
+        self.assertIsNone(record["pre_sha"])
+        self.assertEqual(
+            self.read_categories(store),
+            {
+                "schema_version": 1,
+                "labels": {"retrieval-and-algorithms": "信息检索与图算法"},
+            },
+        )
+        code, out = self.run_main(["undo", "--store-dir", str(store.root), "--json"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["resolved"][0]["op"], "category")
+        self.assertFalse(store.categories_path.exists())
+        self.assertEqual(self.undo_entry_files(store), [])
+
+    def test_remove_then_undo_restores_labels(self):
+        store = self.make_store()
+        self.assertEqual(
+            self.run_main(
+                self.category_argv(store, "set", "llm-engineering", "大模型与 Agent 工程")
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_main(self.category_argv(store, "set", "general", "通用"))[0], 0
+        )
+        code, out = self.run_main(self.category_argv(store, "remove", "general"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.read_categories(store)["labels"],
+            {"llm-engineering": "大模型与 Agent 工程"},
+        )
+        code, out = self.run_main(["undo", "--store-dir", str(store.root), "--json"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.read_categories(store)["labels"],
+            {"llm-engineering": "大模型与 Agent 工程", "general": "通用"},
+        )
+
+    def test_category_five_step_rolling_undo_ring(self):
+        store = self.make_store()
+        for version in range(1, 7):
+            code, out = self.run_main(
+                self.category_argv(store, "set", "concurrency", f"并发标签 v{version}")
+            )
+            self.assertEqual(code, 0, out)
+        self.assertEqual(len(kd.kd_undo_committed_entries(store)), 5)
+        for step, version in enumerate((5, 4, 3, 2, 1), 1):
+            payload = kd.kd_undo_resolve(store)
+            self.assertEqual(payload["status"], "OK")
+            self.assertEqual(payload["resolved"][0]["op"], "category")
+            self.assertEqual(payload["remaining_committed"], 5 - step)
+            self.assertEqual(
+                self.read_categories(store)["labels"]["concurrency"],
+                f"并发标签 v{version}",
+            )
+        self.assertEqual(kd.kd_undo_committed_entries(store), [])
+        self.assertEqual(self.undo_entry_files(store), [])
+        with self.assertRaises(kd.KdNotFoundError):
+            kd.kd_undo_resolve(store)
+
+    def test_interrupted_op_gating_and_ignore_flag(self):
+        store = self.make_store()
+        rel, sha = self.put_doc(store, "doc-a", "A1\n")
+        self.crash_pending(store, "write", [self.replace(rel, sha, "A2\n")])
+        pending_before = len(self.undo_entry_files(store))
+        self.assertEqual(pending_before, 1)
+
+        code, out = self.run_main(
+            self.category_argv(store, "set", "general", "通用")
+        )
+        self.assertEqual(code, 7, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "INVALID_INPUT")
+        self.assertIn("INTERRUPTED_OP", payload["error"])
+        self.assertFalse(store.categories_path.exists())
+        self.assertEqual(len(self.undo_entry_files(store)), pending_before)
+
+        code, out = self.run_main(
+            self.category_argv(store, "set", "general", "通用", "--ignore-interrupted")
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.read_categories(store)["labels"], {"general": "通用"})
+
+        code, out = self.run_main(self.category_argv(store, "remove", "general"))
+        self.assertEqual(code, 7, out)
+        self.assertIn("INTERRUPTED_OP", json.loads(out)["error"])
+        self.assertEqual(self.read_categories(store)["labels"], {"general": "通用"})
+
+        code, out = self.run_main(
+            self.category_argv(store, "remove", "general", "--ignore-interrupted")
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.read_categories(store)["labels"], {})
+
+    def test_no_undo_skips_ring_entry(self):
+        store = self.make_store()
+        code, out = self.run_main(
+            self.category_argv(store, "set", "general", "通用", "--no-undo")
+        )
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertIsNone(payload["undo_entry_id"])
+        self.assertIsNone(payload["undo_state"])
+        self.assertEqual(kd.kd_undo_committed_entries(store), [])
+        self.assertEqual(self.undo_entry_files(store), [])
+        self.assertEqual(self.read_categories(store)["labels"], {"general": "通用"})
+
+        code, out = self.run_main(
+            self.category_argv(store, "remove", "general", "--no-undo")
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(json.loads(out)["undo_state"])
+        self.assertEqual(self.read_categories(store)["labels"], {})
         with self.assertRaises(kd.KdNotFoundError):
             kd.kd_undo_resolve(store)
 
