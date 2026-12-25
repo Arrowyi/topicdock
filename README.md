@@ -20,7 +20,7 @@ The same repository also ships **KnowledgeDock** (18 top-level subcommands, comm
 
 ## ExperienceDock
 
-The third sibling product, **ExperienceDock** (16 top-level subcommands, command `experiencedock`), is a personal experience memory: entity/lesson Markdown records of your preferences, environment specifics, and reusable lessons — knowledge that is personal or machine-specific rather than universal. Run `experiencedock --help` for the command overview, and see [`tools/experiencedock/references/ed-cli-contract.md`](tools/experiencedock/references/ed-cli-contract.md) for the full contract.
+The third sibling product, **ExperienceDock** (15 top-level subcommands, command `experiencedock`), is a personal experience memory: entity/lesson Markdown records of your preferences, environment specifics, and reusable lessons — knowledge that is personal or machine-specific rather than universal. Run `experiencedock --help` for the command overview, and see [`tools/experiencedock/references/ed-cli-contract.md`](tools/experiencedock/references/ed-cli-contract.md) for the full contract.
 
 ## Highlights & Core Concepts
 

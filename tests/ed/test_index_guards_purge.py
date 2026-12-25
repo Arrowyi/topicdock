@@ -1009,7 +1009,7 @@ class TestEdGuards(EdEngineTestCase):
     def test_origin_rejection_zero_writes_and_allowed_origins_pass(self):
         store = self.build_store()
         before = self.snapshot(store)
-        for origin in ("external", "tool", "bogus"):
+        for origin in ("external", "tool", "migrated", "bogus"):
             with self.assertRaises(ed.EdGuardError) as ctx:
                 ed.ed_apply_guarded_write(
                     store, "patch", [self.entity_change(store)], origin=origin
@@ -1026,7 +1026,7 @@ class TestEdGuards(EdEngineTestCase):
             ed.ed_apply_guarded_write(store, "patch", [invalid], origin="tool")
         self.assertEqual(ctx.exception.code, ed.ED_GUARD_ORIGIN)
 
-        for origin in ("user_direct", "confirmed", "migrated"):
+        for origin in ("user_direct", "confirmed"):
             doc_id = f"ok-{origin.replace('_', '-')}"
             doc = make_entity(doc_id, title=f"实体 {origin}", active=[make_entry("k")])
             change = ed.EdFileChange(
@@ -1084,6 +1084,66 @@ class TestEdGuards(EdEngineTestCase):
         self.assertEqual(ed.ed_exit_code_for(ctx.exception), ed.EXIT_INVALID_INPUT)
         self.assertEqual(self.snapshot(store), before)
         self.assertEqual(ed.ed_undo_list_entries(store), [])
+
+
+class TestEdOriginContract(EdEngineTestCase):
+    def test_disallowed_origin_markdown_skipped_by_index_and_read_loaders(self):
+        store = self.build_store(index=False)
+        allowed_lesson = make_lesson("allowed-lesson", title="合法课程")
+        ed.write_lesson_doc(store, allowed_lesson)
+        bad_lesson_text = ed.render_lesson_text(
+            make_lesson("bad-lesson", title="非法来源课程")
+        ).replace("origin: confirmed", "origin: migrated")
+        bad_entity_text = ed.render_entity_text(
+            make_entity(
+                "bad-entity",
+                title="非法来源实体",
+                active=[make_entry("k", body="正文")],
+            )
+        ).replace("origin=user_direct", "origin=migrated")
+        (store.lessons_dir / "bad-lesson.md").write_text(
+            bad_lesson_text, encoding="utf-8"
+        )
+        (store.entities_dir / "bad-entity.md").write_text(
+            bad_entity_text, encoding="utf-8"
+        )
+        with self.assertRaises(ed.EdInvalidInputError):
+            ed.parse_lesson_text(bad_lesson_text, doc_id="bad-lesson")
+        with self.assertRaises(ed.EdInvalidInputError):
+            ed.parse_entity_text(bad_entity_text, doc_id="bad-entity")
+
+        ed.ed_index_rebuild(store)
+        indexed = {
+            (row[0], row[1])
+            for row in query_rows(store, "SELECT kind, doc_id FROM docs")
+        }
+        self.assertNotIn(("lesson", "bad-lesson"), indexed)
+        self.assertNotIn(("entity", "bad-entity"), indexed)
+        self.assertIn(("lesson", "allowed-lesson"), indexed)
+
+        self.assertIsNone(ed._ed_load_lesson_for_read(store, "bad-lesson", {}))
+        self.assertIsNone(ed._ed_load_entity_for_read(store, "bad-entity", {}))
+        listing = ed.ed_list(
+            store, include_private=True, include_archived=True, today=TODAY
+        )
+        self.assertNotIn("bad-lesson", [item["id"] for item in listing["lessons"]])
+        self.assertNotIn("bad-entity", [item["id"] for item in listing["entities"]])
+        with self.assertRaises(ed.EdNotFoundError):
+            ed.ed_show_lesson(store, "bad-lesson", today=TODAY)
+        with self.assertRaises(ed.EdNotFoundError):
+            ed.ed_show_entity(
+                store, "bad-entity", include_archived=True, today=TODAY
+            )
+
+    def test_doctor_payload_has_no_rollback_pending_key(self):
+        store = self.build_store()
+        args = ed._build_parser().parse_args(
+            ["doctor", "--store-dir", str(store.root), "--json"]
+        )
+        payload, code = args.handler(args)
+        self.assertEqual(code, 0)
+        self.assertNotIn("rollback_pending", payload)
+        self.assertNotIn("rollback_pending", payload["interrupted_ops"])
 
 
 # ---------- 5. undo 环 ----------

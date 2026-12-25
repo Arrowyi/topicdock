@@ -655,7 +655,7 @@ class TestUpsertPatchAndBodies(EdWriteCliTestCase):
         sha = self.sha(store, "entities/self.md")
         multi_sha = self.sha(store, "entities/multi.md")
         before = hash_tree(store.root)
-        for origin in ("external", "tool"):
+        for origin in ("external", "tool", "migrated"):
             code, payload, _, _ = self.upsert(
                 store,
                 "newdoc",

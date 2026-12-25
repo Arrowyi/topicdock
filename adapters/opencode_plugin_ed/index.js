@@ -1,14 +1,21 @@
 // experiencedock:plugin-managed
-// ExperienceDock OpenCode V2 thin plugin (design C4/F2/AC7).
+// ExperienceDock OpenCode V2 thin plugin (design C4/F2/AC7; C5 silent hooks).
 //
 // Fail-open by contract: any ExperienceDock error must never block the user's
-// prompt. Only `ctx.session.hook("prompt")` is registered. Child/subagent
+// prompt or the model call. `ctx.session.hook("prompt")` probes the bounded
+// read-only hook and, on a valid pointer, writes ONLY
+// `event.metadata.experiencedock_pointer` — `event.prompt.text` is never
+// modified, so pointer blocks cannot leak into the persisted user chat bubble.
+// `ctx.session.hook("context")` attaches that pointer to outbound user
+// messages via shallow copies (source message objects are never mutated),
+// exact full-pointer dedup, and zero subprocess/session IPC. Child/subagent
 // sessions (`session.parentID !== undefined`) are skipped. Other-product
 // pointer blocks (`[TopicDock sync]` lines) and existing `[ExperienceDock]`
 // blocks are stripped from the prompt text BEFORE probing. The bounded hook
 // runs argv-only via execFile with `{prompt, cwd}` written through
 // `child.stdin.end(...)`, and the awaited promise settles within 500ms
-// (fail-open -> no append). Empty stdout leaves the prompt untouched.
+// (fail-open -> no metadata). Empty/oversized stdout leaves the event
+// untouched.
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -32,12 +39,12 @@ export function stripPointerBlocks(text) {
     .replace(ED_STRAY_LINE_RE, " ");
 }
 
-/** Host-import-free pure helper: append the probe pointer to a prompt. */
-export function appendPointer(promptText, probeStdout) {
-  if (typeof promptText !== "string") return promptText;
-  const pointer = typeof probeStdout === "string" ? probeStdout.trim() : "";
-  if (!pointer || pointer.length > POINTER_LIMIT) return promptText;
-  return promptText + "\n\n" + pointer;
+/** Host-import-free pure helper: trimmed non-empty pointer <= limit, else "". */
+export function normalizePointer(value) {
+  if (typeof value !== "string") return "";
+  const pointer = value.trim();
+  if (!pointer || pointer.length > POINTER_LIMIT) return "";
+  return pointer;
 }
 
 /** Read plugin-config.json beside index.js; null when missing/unreadable. */
@@ -85,7 +92,7 @@ function resolveCwd(event, session) {
 }
 
 /** Bounded engine probe: resolves within 500ms ALWAYS — with the pointer
- * stdout on success, or "" on error/timeout (fail-open, no append). */
+ * stdout on success, or "" on error/timeout (fail-open, no metadata). */
 function runProbe(config, promptText, cwd) {
   return new Promise((resolve) => {
     let settled = false;
@@ -131,6 +138,73 @@ function runProbe(config, promptText, cwd) {
   });
 }
 
+/** Text carried by one content/parts item; "" for non-text shapes. */
+function partText(item) {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object" && typeof item.text === "string") {
+    return item.text;
+  }
+  return "";
+}
+
+/** Exact full-pointer dedup: true when any/joined body text contains `pointer`. */
+function itemsContainPointer(items, pointer) {
+  let joined = "";
+  for (const item of items) {
+    const text = partText(item);
+    if (!text) continue;
+    if (text.includes(pointer)) return true;
+    joined += (joined ? "\n" : "") + text;
+  }
+  return joined.includes(pointer);
+}
+
+/** Host-import-free pure helper: attach each user message's
+ * `metadata.experiencedock_pointer` to its outbound copy.
+ *
+ * Only `role === "user"` messages with a valid non-empty <= 400-char pointer
+ * are eligible; a message whose body already contains that exact full pointer
+ * is skipped (never a bare `[ExperienceDock]` substring match, so user prose
+ * quoting an old block still receives the new pointer). Content forms are
+ * tolerated: string appended in place on the copy; array `content` / array
+ * `parts` cloned with `{ type: "text", text: "\n\n" + pointer }` appended.
+ * Source message objects and arrays are never mutated. Returns `messages`
+ * unchanged when nothing was attached. */
+export function attachPointerToMessages(messages) {
+  if (!Array.isArray(messages)) return messages;
+  let changed = false;
+  const next = messages.map((message) => {
+    try {
+      if (!message || typeof message !== "object") return message;
+      if (message.role !== "user") return message;
+      const metadata = message.metadata;
+      if (!metadata || typeof metadata !== "object") return message;
+      const pointer = normalizePointer(metadata.experiencedock_pointer);
+      if (!pointer) return message;
+      const suffix = { type: "text", text: "\n\n" + pointer };
+      if (typeof message.content === "string") {
+        if (message.content.includes(pointer)) return message;
+        changed = true;
+        return { ...message, content: message.content + "\n\n" + pointer };
+      }
+      if (Array.isArray(message.content)) {
+        if (itemsContainPointer(message.content, pointer)) return message;
+        changed = true;
+        return { ...message, content: [...message.content, suffix] };
+      }
+      if (Array.isArray(message.parts)) {
+        if (itemsContainPointer(message.parts, pointer)) return message;
+        changed = true;
+        return { ...message, parts: [...message.parts, suffix] };
+      }
+      return message;
+    } catch {
+      return message;
+    }
+  });
+  return changed ? next : messages;
+}
+
 export default Plugin.define({
   id: "experiencedock-probe",
   setup(ctx) {
@@ -147,17 +221,33 @@ export default Plugin.define({
         const prompt = event && event.prompt;
         if (!prompt || typeof prompt.text !== "string") return;
         // (iii)+(iv) strip pointer blocks before matching, pass via stdin.end,
-        // bound the probe, fail-open; awaited so append lands pre-persist.
+        // bound the probe, fail-open. On a valid pointer write metadata ONLY:
+        // event.prompt.text stays byte-identical (never persisted into chat).
         const stripped = stripPointerBlocks(prompt.text);
         const stdout = await runProbe(
           config,
           stripped,
           resolveCwd(event, session)
         );
-        const appended = appendPointer(prompt.text, stdout);
-        if (appended !== prompt.text) prompt.text = appended;
+        const pointer = normalizePointer(stdout);
+        if (!pointer) return;
+        const current = event.metadata;
+        const base =
+          current && typeof current === "object" && !Array.isArray(current)
+            ? current
+            : {};
+        event.metadata = { ...base, experiencedock_pointer: pointer };
       } catch {
         /* fail-open: never block the user's prompt */
+      }
+    });
+    ctx.session.hook("context", async (event) => {
+      try {
+        if (!event || !Array.isArray(event.messages)) return;
+        const next = attachPointerToMessages(event.messages);
+        if (next !== event.messages) event.messages = next;
+      } catch {
+        /* fail-open: never block the model call */
       }
     });
   },

@@ -1013,7 +1013,6 @@ def ed_cmd_purge(args):
             )
         require_initialized(store)
         with FileLock(ed_lock_path(store)):
-            ed_guard_rollback_pending(store)
             result = ed_purge_resume(
                 store, lock_already_held=True, no_map_sync=no_map_sync
             )
@@ -1036,10 +1035,8 @@ def ed_cmd_purge(args):
             "purge 执行需要 --yes --plan-token <tok>（先 --dry-run 获取 plan_token）"
         )
     require_initialized(store)
-    ed_guard_rollback_pending(store)
     plan = ed_purge_dry_run(store, target, key=key, observation=observation)
     with FileLock(ed_lock_path(store)):
-        ed_guard_rollback_pending(store)
         result = ed_purge_execute(
             store,
             plan,
@@ -1247,6 +1244,5 @@ _HUMAN_FORMATTERS.update(
         "retire": _ed_format_write_human,
         "purge": _ed_format_write_human,
         "undo": _ed_format_write_human,
-        "migrate-janus": _ed_format_migrate_human,
     }
 )

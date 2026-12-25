@@ -121,22 +121,14 @@ def _ed_map_is_protected_target(path: Path) -> bool:
     return _ed_map_has_protected_name(resolved)
 
 
-def _ed_bound_map_paths(store: EdStore, entries: list, strict: bool = False) -> list:
-    """过滤出精确绑定当前 store 根且目标父目录存在、非受保护文件的注册项。
-
-    `strict=True`：目标父目录因缺失以外的原因无法 stat 时上抛，不静默剔除。
-    """
+def _ed_bound_map_paths(store: EdStore, entries: list) -> list:
+    """过滤出精确绑定当前 store 根且目标父目录存在、非受保护文件的注册项。"""
     current = _ed_normalize_root(str(store.root))
     bound = []
     for entry in entries:
         if _ed_normalize_root(entry["store_root"]) != current:
             continue
         target = Path(entry["path"])
-        if strict:
-            try:
-                os.stat(target.parent)
-            except (FileNotFoundError, NotADirectoryError):
-                pass
         if _ed_map_is_protected_target(target):
             continue
         try:

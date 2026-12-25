@@ -6,7 +6,7 @@ description: "零依赖知识常青库 Skill——人友好的常青教科书与
 # KnowledgeDock — Evergreen Knowledge Base
 
 Zero dependencies (Python >= 3.9, standard library only). The only distributable executable form is the single-file `scripts/knowledgedock.py`.
-The 18-subcommand set and their JSON payload/output contracts: `references/kd-cli-contract.md`. The legacy TopicDock knowledge Markdown syntax (read-only input for `knowledgedock migrate-topicdock`): `references/legacy-topicdock-format.md`.
+The 18-subcommand set and their JSON payload/output contracts: `references/kd-cli-contract.md`. The legacy knowledge Markdown syntax (read-only input for `knowledgedock migrate-topicdock`): `references/legacy-topicdock-format.md`.
 
 Store layout (native standard Markdown is the single source of truth): `<store_root>/{docs,books,captures,assets}/` + the versioned category-label source file `<store_root>/categories.json` (written exclusively by `knowledgedock category set|remove` — never hand-edited) + discardable `.kd/` derived state (`knowledgedock.db`, `site/`, `undo/`). Humans may freely edit `docs/*.md` and `books/*.md` in any editor (Obsidian-safe); **the Agent NEVER hand-edits store files — every Agent mutation goes through a `knowledgedock` command**.
 
@@ -14,7 +14,7 @@ Store layout (native standard Markdown is the single source of truth): `<store_r
 
 - **KnowledgeDock Read (Mount)**: Explicit-read + write-before-query — ordinary conversation means **0 proactive knowledgedock calls**; load the skill only on explicit knowledge need, explicit naming (`/knowledgedock` / `查 <关键词>`), or an unmounted knowledge topic. `knowledgedock search` only **locates** — every card is `epistemic_role: reference_only`, never ground truth; the formal mount is always `knowledgedock read <slug> [--section <heading>]`; verify load-bearing claims against live code/docs before relying. Batch `knowledgedock` calls with workspace `read`/`grep`/`glob` in one turn; after mount, 0 redundant lookups (re-call `knowledgedock read` after compaction/role switch).
 - **KnowledgeDock Trace (Lineage)**: Triggers — structure overflow (2+ teachable clusters / >8 sections / `oversized_docs` body >12000 / fusion pressure R1), stale-wrong-mislocated capture discovery, doc/book deletion-rebalance, **case-study extraction**, legacy `[sec_id=]/[role=]` heading-marker cleanup (check inbound `#heading` anchors first); the 5 organize entry points: topic wrap-up / high-risk correction / opening a doc with pending / `pending >= 3` gentle reminder / explicit shelf organize. Re-read live state (`knowledgedock read`, `--with-captures`, `knowledgedock doctor`) before restructuring; never guess body or `file_sha256` from memory.
-- **KnowledgeDock Write (Distill)**: Only the **top-level primary Agent** distills (Subagents MUST NEVER mutate the store; never hand-edit store files). Act **in the same turn** on a convergence node via append-only `knowledgedock capture` (0 undo slots, never gated by `INTERRUPTED_OP`) — fast capture, no pressure; hit an existing doc → one `knowledgedock capture` + one-line report. Admission valve: knowledgedock accepts universal knowledge only — personal profiling and specific-local-tool experience are out of scope (route to experiencedock; zero experience fields stored). Consult in one line before creating a new slug. Consuming captures: 3-item Anti-Loss Inventory + **show-before-consume**; `knowledgedock write <slug> --from-file <draft> --base-sha <sha> --consume all` only after user approval; finalize via local edits.
+- **KnowledgeDock Write (Distill)**: Only the **top-level primary Agent** writes (Subagents MUST NEVER mutate the store; never hand-edit store files). At a natural convergence node where durable **universal knowledge** formed (never personal/profiling data, local-environment experience, todos/pending state, or trivia — including a supplement/correction to an existing doc) or at topic wrap-up, append **one non-blocking one-line save ask** to the reply end — ordinary Q&A, fragmentary common sense, and todos/process talk get **0 reminders**; a same-session refusal or skip is **never re-asked**; write (append-only `knowledgedock capture`, or the completed `knowledgedock write`) only after user confirmation. An explicit user save request is the exception admission: before writing, auto-complete the human-readable spec (3-part term gloss, copy-runnable examples, `> [!卡点]` / `> [!边界]` callouts, non-specialist structure, zero fabrication). Consuming captures: 3-item Anti-Loss Inventory + **show-before-consume**; `knowledgedock write <slug> --from-file <draft> --base-sha <sha> --consume all` only after user approval.
 
 ## Store resolution & bootstrap (`UNINITIALIZED_STORE`, exit 3)
 
@@ -27,7 +27,7 @@ Store layout (native standard Markdown is the single source of truth): `<store_r
 1. **Cards are pointers, not truth**: every `knowledgedock search` result carries `epistemic_role: reference_only` — never cite a card's `summary` as fact without a `knowledgedock read` of the full body.
 2. **Read before relying**: mount with `knowledgedock read <slug>` (or one `--section`); check `updated_at`, `valid_for`, and `effective_status` (`raw` = uncured material with pending captures, `curated` = finished doc) for staleness before trusting.
 3. **Verify against live ground**: when a claim is load-bearing for the current answer, confirm it against the actual repository/docs with workspace tools before answering.
-4. **Self-correct by capture**: if stored knowledge is stale or wrong, tell the user, then append the correction with `knowledgedock capture <slug> --from-file <md>` (material goes to Core/Examples/Confusion; nothing is overwritten) — the correction is curated into the doc by the normal capture→write loop, never by a destructive rewrite.
+4. **Self-correct by asking, then capture**: if stored knowledge is stale or wrong, tell the user and append the **1-line non-blocking save ask**; only after user confirmation, `knowledgedock capture <slug> --from-file <md>` (material goes to Core/Examples/Confusion; nothing is overwritten) — the correction is curated into the doc by the normal capture→write loop, never by a destructive rewrite.
 
 ## The 5-layer anti-compression contract (writing discipline)
 
@@ -42,31 +42,35 @@ KnowledgeDock docs exist for human comprehension; compression failures (dense-pa
 ## Human-friendly writing rules
 
 - 100% standard Markdown: ATX headings, fenced code blocks, lists, tables; callouts `> [!卡点]` / `> [!补充]` / `> [!边界]`; WikiLinks `[[slug]]`, `[[slug|text]]`, `[[slug#heading|text]]` (resolvable targets = existing slugs ∪ `legacy_slugs`; dangling links surface as warnings and `knowledgedock doctor` `dangling_links`).
-- One doc = one teachable cluster, 3–6 sections as the working target. Overflow signals: Agent heuristic >8 sections (carried from topicdock's legacy 8-section cap; NOT engine-enforced); engine-observed: body >12000 chars via `knowledgedock doctor` `oversized_docs` → rebalance. Complex diagrams go to `assets/<slug>/*` referenced by relative Markdown links (mirrored into the offline site automatically).
+- One doc = one teachable cluster, 3–6 sections as the working target. Overflow signals: Agent heuristic >8 sections (NOT engine-enforced); engine-observed: body >12000 chars via `knowledgedock doctor` `oversized_docs` → rebalance. Complex diagrams go to `assets/<slug>/*` referenced by relative Markdown links (mirrored into the offline site automatically).
 - Books (`books/<book-id>.md`) are single-source reading orders over docs — `## 阅读目录` with optional `### Part` subheadings and numbered `1. [[slug|Display]] — gloss` entries; docs may belong to many books.
 - The Agent presents docs to the user exactly as stored — never compress into a summary, never strip glosses or callouts; offer `knowledgedock open` / `knowledgedock serve` for the human-readable offline site.
 
-## Three-dock orthogonal boundaries
+## Knowledge boundary (data-property self-definition)
 
-The tool family is three orthogonal docks with **zero shared write state**:
+KnowledgeDock is the evergreen **universal knowledge** store: textbook-grade content valid for anyone, anywhere, written for human comprehension at a 10-year horizon, with **zero experience fields** (no personal profiling, no environment-specific lessons — that data does not belong here **by default**; explicit user save requests are the exception, see Explicit-request exception below).
 
-- **TopicDock (`topicdock`)** — 事 / episodic topic ledgers (sessions, actions, conclusions over time).
-- **KnowledgeDock (`knowledgedock`)** — 普世通识 / universal evergreen knowledge, valid for anyone, anywhere.
-- **ExperienceDock (`experiencedock`)** — 个人画像与特定环境经验 / personal profiling and environment-specific experience.
+**Default no-write (admission valve)** — the three classes below are not written by default:
 
-**Admission valve**: knowledgedock accepts universal knowledge only. Personal profiling and specific-local-tool experience are out of scope — route them to experiencedock; knowledgedock stores **zero experience fields**. experiencedock may reference knowledgedock docs as one-way loose coupling (`knowledgedock:<slug>`), tolerating dangling references after merge/delete/rename (`legacy_slugs` is best-effort only).
+- personal privacy / individual profiling / specific local-environment experience;
+- process state: todos, pending decisions, undecided plans;
+- fragmentary common sense (trivially retrievable public trivia with no teachable value).
+
+Long-term universal knowledge that passes these rejections goes through the valve: consult in one line before creating a new slug, then `knowledgedock write <slug> --from-file <draft> --create`.
+
+**Explicit-request exception**: when the user explicitly asks to save one of the default no-write classes, that request is the exception admission — never refuse it; before writing, auto-complete the human-readable spec (3-part term gloss, copy-runnable examples, `> [!卡点]` / `> [!边界]` callouts, non-specialist structure, zero fabrication) so the entry stays human-comprehensible.
 
 ## Full-scenario routing matrix
 
 | Scenario | knowledgedock action |
 | --- | --- |
 | New topic (universal knowledge) | Admission valve → one-line consult → `knowledgedock write <slug> --from-file <draft> --create` |
-| Append (related material into an existing doc) | `knowledgedock capture <slug>` now, curate via the capture→write loop |
+| Append (related material into an existing doc) | At a natural convergence node, the 1-line save ask → on user confirmation `knowledgedock capture <slug>`, then curate via the capture→write loop |
 | Extend (same doc gains a teachable cluster) | `knowledgedock write --base-sha` section append, or `kd_plan_r3` split when overflowing |
 | Lateral fork (sibling insight, new cluster) | New sibling doc + `[[link]]` cross-links (+ `kd_plan_r4` book shelf) |
-| Correction (stored knowledge stale/wrong) | Tell the user, then `knowledgedock capture <slug>` — self-correct loop rule 4, never a destructive rewrite |
-| Ordinary-conversation interleave | **0 proactive knowledgedock calls**; only an existing-doc hit → one `knowledgedock capture` + one-line report |
-| Personal / environment-specific insight | No knowledgedock write — route to experiencedock |
+| Correction (stored knowledge stale/wrong) | Tell the user + the 1-line save ask → on user confirmation `knowledgedock capture <slug>` — self-correct loop rule 4, never a destructive rewrite |
+| Ordinary-conversation interleave | **0 proactive knowledgedock calls and 0 save reminders** for ordinary Q&A / fragmentary common sense / todos-process talk; only a convergence node with qualifying content gets the 1-line ask |
+| Personal / environment-specific insight | No write and no save ask by default (personal, environment-bound, not universal knowledge); only when the user explicitly requests saving does the Explicit-request exception admit it |
 
 ## Writing & organization red lines
 

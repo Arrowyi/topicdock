@@ -1819,10 +1819,10 @@ class TestCliEntrySurface(EdCliTestCase):
             self.assertEqual(code_f, 2, forbidden)
             self.assertTrue(err_f.strip(), forbidden)
 
-        # 已接入子命令 --help 退 0
+        # 已移除的迁移子命令：argparse 按未知子命令拒绝（exit 2 + invalid choice）
         code_m, out_m, err_m = self.run_cli(["migrate-janus", "--help"])
-        self.assertEqual(code_m, 0, err_m)
-        self.assertIn("migrate-janus", out_m)
+        self.assertEqual(code_m, 2, err_m)
+        self.assertIn("invalid choice", err_m)
 
         for name in ("upsert", "patch", "signal", "refactor", "retire", "purge", "undo"):
             code_w, out_w, err_w = self.run_cli([name, "--help"])

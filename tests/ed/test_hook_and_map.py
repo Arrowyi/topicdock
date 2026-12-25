@@ -1164,22 +1164,109 @@ class TestEdSeamWiring(EdHookMapTestCase):
 # ---------- 4. OpenCode V2 薄插件（staged node） ----------
 
 
-_DRIVER_JS = """
+_ED_POINTER = (
+    "[ExperienceDock]\n"
+    "- self — 体重管理\n"
+    "hint: experiencedock show <id>\n"
+    "[/ExperienceDock]"
+)
+
+
+_DRIVER_JS = r"""
 import plugin from "./plugin/index.js";
-const event = JSON.parse(process.env.ED_TEST_EVENT);
-const session = JSON.parse(process.env.ED_TEST_SESSION || "{}");
-let handler = null;
+
+const parseEnv = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  return JSON.parse(raw);
+};
+
+const promptEvent = parseEnv("ED_TEST_EVENT", null);
+const outboundEvent = parseEnv("ED_TEST_OUTBOUND", null);
+const session = parseEnv("ED_TEST_SESSION", {});
+const promptSnapshot =
+  promptEvent === null ? null : JSON.stringify(promptEvent);
+
+const hasMessages =
+  outboundEvent !== null &&
+  Object.prototype.hasOwnProperty.call(outboundEvent, "messages");
+const originalMessages = hasMessages ? outboundEvent.messages : null;
+const originalMessagesIsArray = Array.isArray(originalMessages);
+const originalMessagesSnapshot = hasMessages
+  ? JSON.stringify(originalMessages)
+  : null;
+const originalMessageSnapshots = originalMessagesIsArray
+  ? originalMessages.map((item) => JSON.stringify(item))
+  : null;
+
+const registered = [];
+let promptHandler = null;
+let contextHandler = null;
+let sessionGetCalls = 0;
 const ctx = {
   session: {
-    hook(name, fn) { if (name === "prompt") handler = fn; },
-    async get() { return session; },
+    hook(name, fn) {
+      registered.push(name);
+      if (name === "prompt") promptHandler = fn;
+      else if (name === "context") contextHandler = fn;
+    },
+    async get() {
+      sessionGetCalls += 1;
+      return session;
+    },
   },
 };
 plugin.setup(ctx);
+
 const started = Date.now();
-if (handler) await handler(event);
-const elapsed = Date.now() - started;
-console.log("ED_DRIVER_RESULT:" + JSON.stringify({ text: event.prompt ? event.prompt.text : null, elapsed }));
+if (promptEvent !== null && promptHandler) await promptHandler(promptEvent);
+const promptElapsed = Date.now() - started;
+const contextStarted = Date.now();
+if (outboundEvent !== null && contextHandler) await contextHandler(outboundEvent);
+const contextElapsed = Date.now() - contextStarted;
+
+const messagesInPlaceMutated =
+  originalMessagesIsArray &&
+  originalMessages.some(
+    (item, index) =>
+      JSON.stringify(item) !== originalMessageSnapshots[index],
+  );
+const messagesArrayInPlaceMutated =
+  originalMessagesIsArray &&
+  JSON.stringify(originalMessages) !== originalMessagesSnapshot;
+
+console.log(
+  "ED_DRIVER_RESULT:" +
+    JSON.stringify({
+      registered,
+      text:
+        promptEvent !== null && promptEvent.prompt
+          ? promptEvent.prompt.text
+          : null,
+      metadata:
+        promptEvent !== null && promptEvent.metadata !== undefined
+          ? promptEvent.metadata
+          : null,
+      hasMetadata:
+        promptEvent !== null &&
+        Object.prototype.hasOwnProperty.call(promptEvent, "metadata"),
+      promptEventMutated:
+        promptEvent !== null &&
+        JSON.stringify(promptEvent) !== promptSnapshot,
+      messages:
+        outboundEvent !== null && outboundEvent.messages !== undefined
+          ? outboundEvent.messages
+          : null,
+      messagesReplaced:
+        hasMessages && outboundEvent.messages !== originalMessages,
+      messagesInPlaceMutated,
+      messagesArrayInPlaceMutated,
+      sessionGetCalls,
+      elapsed: promptElapsed,
+      promptElapsed,
+      contextElapsed,
+    }),
+);
 """
 
 
@@ -1225,10 +1312,25 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
         path.write_text(body, encoding="utf-8")
         return path
 
-    def _run_driver(self, node, stage, event, *, session=None, extra_env=None, timeout=30):
+    def _run_driver(
+        self,
+        node,
+        stage,
+        event=None,
+        *,
+        outbound=None,
+        session=None,
+        extra_env=None,
+        timeout=30,
+    ):
         env = dict(os.environ)
-        env["ED_TEST_EVENT"] = json.dumps(event, ensure_ascii=False)
+        env.pop("ED_TEST_EVENT", None)
+        env.pop("ED_TEST_OUTBOUND", None)
         env["ED_TEST_SESSION"] = json.dumps(session or {}, ensure_ascii=False)
+        if event is not None:
+            env["ED_TEST_EVENT"] = json.dumps(event, ensure_ascii=False)
+        if outbound is not None:
+            env["ED_TEST_OUTBOUND"] = json.dumps(outbound, ensure_ascii=False)
         if extra_env:
             env.update(extra_env)
         proc = subprocess.run(
@@ -1258,7 +1360,23 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
         self.assertNotIn("dependencies", package)
         self.assertFalse((_PLUGIN_DIR / "node_modules").exists())
 
-    def test_plugin_strips_blocks_passes_stdin_end_and_appends_pointer(self):
+    def _stub_with_pointer(self, marker=None, *, print_pointer=True):
+        body = ""
+        if marker is not None:
+            body += (
+                "import json, os, pathlib, sys\n"
+                "data = json.load(sys.stdin)\n"
+                "pathlib.Path(os.environ['ED_TEST_MARKER']).write_text("
+                "json.dumps(data), encoding='utf-8')\n"
+            )
+        if print_pointer:
+            body += (
+                "print('[ExperienceDock]\\n- self — 体重管理\\n"
+                "hint: experiencedock show <id>\\n[/ExperienceDock]')\n"
+            )
+        return self._write_stub(body)
+
+    def test_plugin_prompt_hit_sets_metadata_and_context_attaches(self):
         marker = self.tmp_root / "posted.json"
         stub = self._write_stub(
             "import json, os, pathlib, sys\n"
@@ -1268,20 +1386,36 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
             "prompt = data.get('prompt', '')\n"
             "if 'real-token' in prompt and '[TopicDock sync]' not in prompt "
             "and '[ExperienceDock]' not in prompt:\n"
-            "    print('[ExperienceDock]\\n- self — 体重管理\\nhint: experiencedock show <id>\\n[/ExperienceDock]')\n"
+            "    print('[ExperienceDock]\\n- self — 体重管理\\n"
+            "hint: experiencedock show <id>\\n[/ExperienceDock]')\n"
         )
         node, stage = self._stage_plugin(hook_script=str(stub))
+        original_text = (
+            "[TopicDock sync] alpha advanced -> topicdock use alpha\n"
+            "[ExperienceDock]\n- old — 旧块\n[/ExperienceDock]\n"
+            "real-token please"
+        )
         event = {
             "sessionID": "ses-1",
             "cwd": "/tmp/event-cwd",
-            "prompt": {
-                "text": "[TopicDock sync] alpha advanced -> topicdock use alpha\n"
-                "[ExperienceDock]\n- old — 旧块\n[/ExperienceDock]\n"
-                "real-token please"
-            },
+            "prompt": {"text": original_text},
+        }
+        outbound = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "real-token please",
+                    "metadata": {"experiencedock_pointer": _ED_POINTER, "keep": 1},
+                },
+                {"role": "assistant", "content": "earlier reply"},
+            ]
         }
         result = self._run_driver(
-            node, stage, event, extra_env={"ED_TEST_MARKER": str(marker)}
+            node,
+            stage,
+            event,
+            outbound=outbound,
+            extra_env={"ED_TEST_MARKER": str(marker)},
         )
         posted = json.loads(marker.read_text(encoding="utf-8"))
         self.assertEqual(set(posted), {"prompt", "cwd"})
@@ -1289,8 +1423,28 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
         self.assertNotIn("[TopicDock sync]", posted["prompt"])
         self.assertNotIn("[ExperienceDock]", posted["prompt"])
         self.assertIn("real-token", posted["prompt"])
-        self.assertIn("[ExperienceDock]\n- self — 体重管理", result["text"])
-        self.assertTrue(result["text"].startswith(event["prompt"]["text"]))
+        # prompt 钩子：prompt.text 字节不变，仅 metadata 携带合法指针
+        self.assertEqual(result["text"], original_text)
+        self.assertEqual(
+            result["metadata"], {"experiencedock_pointer": _ED_POINTER}
+        )
+        self.assertTrue(result["hasMetadata"])
+        self.assertEqual(result["registered"], ["prompt", "context"])
+        # context 钩子：出站 user 消息附着指针，原对象未被原地修改
+        self.assertEqual(
+            result["messages"][0]["content"], "real-token please\n\n" + _ED_POINTER
+        )
+        self.assertEqual(
+            result["messages"][0]["metadata"],
+            {"experiencedock_pointer": _ED_POINTER, "keep": 1},
+        )
+        self.assertEqual(
+            result["messages"][1],
+            {"role": "assistant", "content": "earlier reply"},
+        )
+        self.assertTrue(result["messagesReplaced"])
+        self.assertFalse(result["messagesInPlaceMutated"])
+        self.assertFalse(result["messagesArrayInPlaceMutated"])
 
     def test_plugin_resolves_cwd_from_session_location_directory(self):
         sandbox_repo = self.tmp_root / "sandbox-repo"
@@ -1319,7 +1473,15 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
         )
         self.assertEqual(posted["cwd"], str(sandbox_repo))
         self.assertEqual(posted["prompt"], "repo: lesson please")
-        self.assertIn("[ExperienceDock]", result["text"])
+        self.assertEqual(result["text"], "repo: lesson please")
+        self.assertEqual(
+            result["metadata"],
+            {
+                "experiencedock_pointer": (
+                    "[ExperienceDock]\n- self — 体重管理\n[/ExperienceDock]"
+                )
+            },
+        )
 
     def test_plugin_cwd_fallbacks_and_process_cwd_last(self):
         repo_a = self.tmp_root / "repo-a"
@@ -1336,7 +1498,7 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
         node, stage = self._stage_plugin(hook_script=str(stub))
         env = {"ED_TEST_MARKER": str(marker)}
         # published Session schema top-level directory fallback
-        self._run_driver(
+        result_a = self._run_driver(
             node,
             stage,
             {"sessionID": "ses-a", "prompt": {"text": "p"}},
@@ -1347,7 +1509,7 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
             json.loads(marker.read_text(encoding="utf-8"))["cwd"], str(repo_a)
         )
         # event fields still work when session carries no location
-        self._run_driver(
+        result_b = self._run_driver(
             node,
             stage,
             {"sessionID": "ses-b", "worktree": str(repo_b), "prompt": {"text": "p"}},
@@ -1357,7 +1519,7 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
             json.loads(marker.read_text(encoding="utf-8"))["cwd"], str(repo_b)
         )
         # no clue anywhere -> process.cwd() last (driver runs with cwd=stage)
-        self._run_driver(
+        result_c = self._run_driver(
             node,
             stage,
             {"sessionID": "ses-c", "prompt": {"text": "p"}},
@@ -1366,15 +1528,16 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
         self.assertEqual(
             json.loads(marker.read_text(encoding="utf-8"))["cwd"], str(stage)
         )
+        # 空 stdout → 零修改 fail-open（text 与 metadata 均不变）
+        for result in (result_a, result_b, result_c):
+            self.assertEqual(result["text"], "p")
+            self.assertIsNone(result["metadata"])
+            self.assertFalse(result["hasMetadata"])
+            self.assertFalse(result["promptEventMutated"])
 
     def test_plugin_skips_child_subagent_session_with_location(self):
         marker = self.tmp_root / "child-location-posted.json"
-        stub = self._write_stub(
-            "import json, os, pathlib, sys\n"
-            "data = json.load(sys.stdin)\n"
-            "pathlib.Path(os.environ['ED_TEST_MARKER']).write_text("
-            "json.dumps(data), encoding='utf-8')\n"
-        )
+        stub = self._stub_with_pointer(marker=marker)
         node, stage = self._stage_plugin(hook_script=str(stub))
         event = {"sessionID": "ses-child-loc", "prompt": {"text": "child prompt"}}
         result = self._run_driver(
@@ -1388,17 +1551,14 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
             extra_env={"ED_TEST_MARKER": str(marker)},
         )
         self.assertEqual(result["text"], "child prompt")
+        self.assertIsNone(result["metadata"])
+        self.assertFalse(result["hasMetadata"])
+        self.assertFalse(result["promptEventMutated"])
         self.assertFalse(marker.exists())
 
     def test_plugin_skips_child_subagent_session(self):
         marker = self.tmp_root / "child-posted.json"
-        stub = self._write_stub(
-            "import json, os, pathlib, sys\n"
-            "data = json.load(sys.stdin)\n"
-            "pathlib.Path(os.environ['ED_TEST_MARKER']).write_text("
-            "json.dumps(data), encoding='utf-8')\n"
-            "print('[ExperienceDock]\\n- self — 体重管理\\n[/ExperienceDock]')\n"
-        )
+        stub = self._stub_with_pointer(marker=marker)
         node, stage = self._stage_plugin(hook_script=str(stub))
         event = {"sessionID": "ses-child", "prompt": {"text": "real-token"}}
         result = self._run_driver(
@@ -1409,16 +1569,23 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
             extra_env={"ED_TEST_MARKER": str(marker)},
         )
         self.assertEqual(result["text"], "real-token")
+        self.assertIsNone(result["metadata"])
+        self.assertFalse(result["hasMetadata"])
+        self.assertFalse(result["promptEventMutated"])
         self.assertFalse(marker.exists())
 
     def test_plugin_drops_oversized_pointer(self):
-        stub = self._write_stub(
-            "print('x' * 401)\n"
-        )
+        stub = self._write_stub("print('x' * 401)\n")
         node, stage = self._stage_plugin(hook_script=str(stub))
-        event = {"sessionID": "ses-big", "prompt": {"text": "normal prompt"}}
+        event = {
+            "sessionID": "ses-big",
+            "prompt": {"text": "normal prompt"},
+            "metadata": {"existing": "keep"},
+        }
         result = self._run_driver(node, stage, event)
         self.assertEqual(result["text"], "normal prompt")
+        self.assertEqual(result["metadata"], {"existing": "keep"})
+        self.assertFalse(result["promptEventMutated"])
 
     def test_plugin_slow_hook_bounded_fail_open(self):
         stub = self._write_stub(
@@ -1428,7 +1595,316 @@ class TestOpenCodePluginEd(EdHookMapTestCase):
         event = {"sessionID": "ses-slow", "prompt": {"text": "slow prompt"}}
         result = self._run_driver(node, stage, event, timeout=15)
         self.assertEqual(result["text"], "slow prompt")
+        self.assertIsNone(result["metadata"])
+        self.assertFalse(result["hasMetadata"])
+        self.assertFalse(result["promptEventMutated"])
         self.assertLessEqual(result["elapsed"], 500)
+
+    def test_plugin_prompt_miss_and_error_leave_event_untouched(self):
+        event = {
+            "sessionID": "ses-miss",
+            "prompt": {"text": "miss"},
+            "metadata": {"existing": "v"},
+        }
+        empty_stub = self._write_stub("print('')\n")
+        node, stage = self._stage_plugin(hook_script=str(empty_stub))
+        result = self._run_driver(node, stage, event)
+        self.assertEqual(result["text"], "miss")
+        self.assertEqual(result["metadata"], {"existing": "v"})
+        self.assertFalse(result["promptEventMutated"])
+        self.assertEqual(result["sessionGetCalls"], 1)
+        # 非零退出（error 路径）→ 即便 stdout 有指针也零修改 fail-open
+        fail_stub = self._write_stub(
+            "import sys\n"
+            "print('[ExperienceDock]\\n- self\\n[/ExperienceDock]')\n"
+            "sys.exit(2)\n"
+        )
+        node, stage = self._stage_plugin(hook_script=str(fail_stub))
+        result2 = self._run_driver(node, stage, event)
+        self.assertEqual(result2["text"], "miss")
+        self.assertEqual(result2["metadata"], {"existing": "v"})
+        self.assertFalse(result2["promptEventMutated"])
+
+    def test_plugin_context_attaches_pointer_to_string_content(self):
+        node, stage = self._stage_plugin()
+        outbound = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "hello",
+                    "metadata": {"experiencedock_pointer": _ED_POINTER, "keep": 1},
+                }
+            ]
+        }
+        result = self._run_driver(node, stage, None, outbound=outbound)
+        self.assertIsNone(result["text"])
+        self.assertEqual(
+            result["messages"][0]["content"], "hello\n\n" + _ED_POINTER
+        )
+        self.assertEqual(
+            result["messages"][0]["metadata"],
+            {"experiencedock_pointer": _ED_POINTER, "keep": 1},
+        )
+        self.assertTrue(result["messagesReplaced"])
+        self.assertFalse(result["messagesInPlaceMutated"])
+        self.assertFalse(result["messagesArrayInPlaceMutated"])
+        self.assertEqual(result["sessionGetCalls"], 0)
+
+    def test_plugin_context_attaches_pointer_to_content_array_shallow_copy(self):
+        node, stage = self._stage_plugin()
+        outbound = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}, "literal"],
+                    "metadata": {"experiencedock_pointer": _ED_POINTER},
+                }
+            ]
+        }
+        result = self._run_driver(node, stage, None, outbound=outbound)
+        self.assertEqual(
+            result["messages"][0]["content"],
+            [
+                {"type": "text", "text": "hello"},
+                "literal",
+                {"type": "text", "text": "\n\n" + _ED_POINTER},
+            ],
+        )
+        self.assertTrue(result["messagesReplaced"])
+        self.assertFalse(result["messagesInPlaceMutated"])
+        self.assertFalse(result["messagesArrayInPlaceMutated"])
+
+    def test_plugin_context_attaches_pointer_to_parts_array_shallow_copy(self):
+        node, stage = self._stage_plugin()
+        outbound = {
+            "messages": [
+                {
+                    "role": "user",
+                    "parts": [{"type": "text", "text": "hello"}],
+                    "metadata": {"experiencedock_pointer": _ED_POINTER},
+                }
+            ]
+        }
+        result = self._run_driver(node, stage, None, outbound=outbound)
+        self.assertEqual(
+            result["messages"][0]["parts"],
+            [
+                {"type": "text", "text": "hello"},
+                {"type": "text", "text": "\n\n" + _ED_POINTER},
+            ],
+        )
+        self.assertNotIn("content", result["messages"][0])
+        self.assertTrue(result["messagesReplaced"])
+        self.assertFalse(result["messagesInPlaceMutated"])
+        self.assertFalse(result["messagesArrayInPlaceMutated"])
+
+    def test_plugin_context_filters_role_and_invalid_metadata_pointer(self):
+        node, stage = self._stage_plugin()
+        messages = [
+            {
+                "role": "assistant",
+                "content": "assistant",
+                "metadata": {"experiencedock_pointer": _ED_POINTER},
+            },
+            {"role": "user", "content": "no-meta"},
+            {"role": "user", "content": "empty-meta", "metadata": {}},
+            {
+                "role": "user",
+                "content": "blank-pointer",
+                "metadata": {"experiencedock_pointer": "   "},
+            },
+            {
+                "role": "user",
+                "content": "oversized-pointer",
+                "metadata": {"experiencedock_pointer": "x" * 401},
+            },
+            {
+                "role": "user",
+                "content": "non-string-pointer",
+                "metadata": {"experiencedock_pointer": 7},
+            },
+            {
+                "role": "user",
+                "content": "eligible",
+                "metadata": {"experiencedock_pointer": _ED_POINTER},
+            },
+        ]
+        result = self._run_driver(node, stage, None, outbound={"messages": messages})
+        self.assertEqual(result["messages"][:6], messages[:6])
+        self.assertEqual(
+            result["messages"][6]["content"], "eligible\n\n" + _ED_POINTER
+        )
+        self.assertTrue(result["messagesReplaced"])
+        self.assertFalse(result["messagesInPlaceMutated"])
+        self.assertFalse(result["messagesArrayInPlaceMutated"])
+
+    def test_plugin_context_exact_pointer_dedup_not_substring(self):
+        node, stage = self._stage_plugin()
+        old_block = "[ExperienceDock]\n- old — 旧块\n[/ExperienceDock]"
+        outbound = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "see old block:\n" + old_block + "\nnow",
+                    "metadata": {"experiencedock_pointer": _ED_POINTER},
+                }
+            ]
+        }
+        result = self._run_driver(node, stage, None, outbound=outbound)
+        content = result["messages"][0]["content"]
+        self.assertIn(old_block, content)
+        self.assertTrue(content.endswith("\n\n" + _ED_POINTER))
+        self.assertTrue(result["messagesReplaced"])
+        # 已含该条完整指针字符串 → 跳过，不重复追加且不替换数组
+        exact = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "prefix\n\n" + _ED_POINTER,
+                    "metadata": {"experiencedock_pointer": _ED_POINTER},
+                }
+            ]
+        }
+        result2 = self._run_driver(node, stage, None, outbound=exact)
+        self.assertEqual(
+            result2["messages"][0]["content"], exact["messages"][0]["content"]
+        )
+        self.assertFalse(result2["messagesReplaced"])
+        self.assertFalse(result2["messagesArrayInPlaceMutated"])
+
+    def test_plugin_context_second_call_is_idempotent(self):
+        node, stage = self._stage_plugin()
+        outbound = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "hello",
+                    "metadata": {"experiencedock_pointer": _ED_POINTER},
+                }
+            ]
+        }
+        first = self._run_driver(node, stage, None, outbound=outbound)
+        after_first = first["messages"]
+        self.assertEqual(after_first[0]["content"], "hello\n\n" + _ED_POINTER)
+        second = self._run_driver(
+            node, stage, None, outbound={"messages": after_first}
+        )
+        self.assertEqual(second["messages"], after_first)
+        self.assertFalse(second["messagesReplaced"])
+        self.assertFalse(second["messagesInPlaceMutated"])
+        self.assertFalse(second["messagesArrayInPlaceMutated"])
+
+    def test_plugin_context_zero_ipc_no_session_or_subprocess(self):
+        marker = self.tmp_root / "ctx-probe-invoked"
+        stub = self._write_stub(
+            "import os, pathlib, sys\n"
+            "pathlib.Path(os.environ['ED_TEST_MARKER']).write_text("
+            "'invoked', encoding='utf-8')\n"
+            "sys.stdout.write('[ExperienceDock]\\n- self\\n[/ExperienceDock]')\n"
+        )
+        node, stage = self._stage_plugin(hook_script=str(stub))
+        outbound = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "hello",
+                    "metadata": {"experiencedock_pointer": _ED_POINTER},
+                }
+            ]
+        }
+        result = self._run_driver(
+            node,
+            stage,
+            None,
+            outbound=outbound,
+            extra_env={"ED_TEST_MARKER": str(marker)},
+        )
+        self.assertFalse(marker.exists(), "context 钩子不得触发子进程探针")
+        self.assertEqual(result["sessionGetCalls"], 0, "context 钩子不得触发 session IPC")
+        self.assertEqual(set(result["registered"]), {"prompt", "context"})
+        self.assertEqual(
+            result["messages"][0]["content"], "hello\n\n" + _ED_POINTER
+        )
+
+    def test_plugin_context_malformed_messages_fail_open(self):
+        node, stage = self._stage_plugin()
+        cases = [
+            {"messages": "not-a-list"},
+            {},
+            {
+                "messages": [
+                    None,
+                    42,
+                    {"role": "user"},
+                    {"role": "user", "metadata": None, "content": "a"},
+                    {"role": "user", "metadata": "bad", "content": "b"},
+                    {
+                        "role": "assistant",
+                        "metadata": {"experiencedock_pointer": _ED_POINTER},
+                        "content": "assistant",
+                    },
+                    {
+                        "role": "user",
+                        "metadata": {"experiencedock_pointer": _ED_POINTER},
+                        "content": {"nested": True},
+                    },
+                    {
+                        "role": "user",
+                        "metadata": {"experiencedock_pointer": _ED_POINTER},
+                    },
+                ]
+            },
+        ]
+        for outbound in cases:
+            with self.subTest(outbound=outbound):
+                result = self._run_driver(node, stage, None, outbound=outbound)
+                self.assertFalse(result["messagesReplaced"])
+                self.assertFalse(result["messagesInPlaceMutated"])
+                self.assertFalse(result["messagesArrayInPlaceMutated"])
+                if "messages" in outbound:
+                    self.assertEqual(result["messages"], outbound["messages"])
+                else:
+                    self.assertIsNone(result["messages"])
+                self.assertEqual(result["sessionGetCalls"], 0)
+
+    def test_plugin_helpers_exported_for_node_unit_tests(self):
+        node, stage = self._stage_plugin()
+        probe = stage / "helpers.mjs"
+        probe.write_text(
+            "import assert from 'node:assert';\n"
+            "import plugin, { stripPointerBlocks, normalizePointer, attachPointerToMessages } from './plugin/index.js';\n"
+            "assert.strictEqual(plugin.id, 'experiencedock-probe');\n"
+            "assert.strictEqual(typeof plugin.setup, 'function');\n"
+            "const stripped = stripPointerBlocks('[TopicDock sync] x\\n[ExperienceDock]\\n- old\\n[/ExperienceDock]\\nkeep');\n"
+            "assert.ok(stripped.includes('keep'));\n"
+            "assert.ok(!stripped.includes('[ExperienceDock]'));\n"
+            "assert.ok(!stripped.includes('[TopicDock sync]'));\n"
+            "assert.strictEqual(normalizePointer('  ptr  '), 'ptr');\n"
+            "assert.strictEqual(normalizePointer('   '), '');\n"
+            "assert.strictEqual(normalizePointer('x'.repeat(401)), '');\n"
+            "assert.strictEqual(normalizePointer(null), '');\n"
+            "assert.strictEqual(attachPointerToMessages('bad'), 'bad');\n"
+            "const untouched = [{ role: 'assistant', content: 'hi' }];\n"
+            "assert.strictEqual(attachPointerToMessages(untouched), untouched);\n"
+            "const pointer = '[ExperienceDock]\\n- self\\n[/ExperienceDock]';\n"
+            "const messages = [{ role: 'user', content: 'hi', metadata: { experiencedock_pointer: pointer } }];\n"
+            "const next = attachPointerToMessages(messages);\n"
+            "assert.notStrictEqual(next, messages);\n"
+            "assert.strictEqual(messages[0].content, 'hi');\n"
+            "assert.strictEqual(next[0].content, 'hi\\n\\n' + pointer);\n"
+            "assert.strictEqual(attachPointerToMessages(next), next);\n"
+            "console.log('ED_HELPERS_OK');\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [node, str(probe)],
+            cwd=str(stage),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("ED_HELPERS_OK", proc.stdout)
 
 
 if __name__ == "__main__":

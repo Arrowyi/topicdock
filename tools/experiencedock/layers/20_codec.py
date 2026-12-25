@@ -1,7 +1,7 @@
 # ===================== ed L2: YAML 子集与无损 Markdown 编解码（C2） =====================
 
 _ED_SOURCE_VALUES = ("stated", "inferred")
-_ED_ORIGIN_VALUES = ("user_direct", "confirmed", "migrated")
+_ED_ORIGIN_VALUES = ("user_direct", "confirmed")
 _ED_SENSITIVITY_VALUES = ("normal", "private")
 _ED_ENTRY_STATUS_VALUES = ("active", "candidate", "needs_review")
 _ED_ENTITY_STATUS_VALUES = ("active", "archived")

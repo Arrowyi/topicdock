@@ -3685,7 +3685,12 @@ class ProductSpecInstallBase(InstallLayoutTestCase):
             for relpath in ("trae/hooks.json", "trae-cn/hooks.json", "managed-hooks.json"):
                 path = dest / relpath
                 if path.is_file():
-                    if relpath.endswith("hooks.json"):
+                    if relpath == "managed-hooks.json":
+                        # managed-hooks.json 的 per-entry "installed_at" 是真实安装时钟：
+                        # 两次安装跨秒边界时逐字节快照必然不等（时钟非确定性，与断言
+                        # 语义无关）——解析后置常量归一化，字段存在性保留。
+                        hooks[relpath] = self._normalize_hook_manifest(path, dest)
+                    elif relpath.endswith("hooks.json"):
                         # 共享 hooks.json 由多产品共存：仅保留本产品受管项与外来项后
                         # 重序列化，使逐字节快照不受第三产品条目影响（断言不变弱）。
                         hooks[relpath] = self._normalize_shared_hooks(path, spec, dest)
@@ -3697,6 +3702,26 @@ class ProductSpecInstallBase(InstallLayoutTestCase):
             hooks["plugin"] = _snapshot_tree(plugin, dest)
             snapshot["hooks"] = hooks
         return snapshot
+
+    @staticmethod
+    def _normalize_hook_manifest(path: Path, dest: Path) -> bytes:
+        """归一化 managed-hooks.json 快照：仅剔除 installed_at 时钟噪声。
+
+        序列化参数与 install.py 写盘格式一致（ensure_ascii=False/indent=2/
+        sort_keys=True），故除 installed_at 外逐字节等价；解析失败 fail-open
+        回落原始字节（与既有 _normalize_shared_hooks 同风格）。
+        """
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return path.read_bytes().replace(str(dest).encode(), b"<DEST>")
+        entries = data.get("hooks")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and "installed_at" in entry:
+                    entry["installed_at"] = "<INSTALLED_AT>"
+        text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        return text.replace(str(dest), "<DEST>").encode("utf-8")
 
     @staticmethod
     def _normalize_shared_hooks(path: Path, spec, dest: Path) -> bytes:
@@ -3862,7 +3887,7 @@ class TestProductSpecContract(ProductSpecInstallBase):
         self.assertFalse(ed.delivers_project_rule_files)
         self.assertTrue(ed.delivers_trae_rule_files)
         self.assertEqual(ed.retired_legacy_files, ())
-        self.assertEqual(ed.subcommand_summary, "16 top-level subcommands")
+        self.assertEqual(ed.subcommand_summary, "15 top-level subcommands")
         self.assertEqual(ed.cli_contract_reference, "references/ed-cli-contract.md")
         self.assertTrue((ed.references_dir / "ed-cli-contract.md").is_file())
         self.assertIn(
@@ -3896,15 +3921,20 @@ class TestProductSpecContract(ProductSpecInstallBase):
                 sum(1 for rule in kd_rules if rule.startswith(prefix)), 1, prefix
             )
         self.assertEqual(kd_rules[0].split("**:", 1)[0], "- **KnowledgeDock Read (Mount)")
-        # 设计 C5 收紧护栏：3 行总长 <= 2,200 codepoints（含行首 "- "）
+        # 设计 C5 收紧护栏：3 行总长 <= 2,800 codepoints（含行首 "- "）
         total_len = sum(len(rule) for rule in kd_rules)
-        self.assertLessEqual(total_len, 2200, f"knowledgedock wakeup rules too long: {total_len}")
+        self.assertLessEqual(total_len, 2800, f"knowledgedock wakeup rules too long: {total_len}")
         # 安全护栏子串必须存活在提取出的 3 行中
         joined = "\n".join(kd_rules)
         self.assertIn("Subagents MUST NEVER mutate", joined)
         self.assertIn("epistemic_role: reference_only", joined)
         self.assertIn("Anti-Loss", joined)
         self.assertIn("show-before-consume", joined)
+        # R1：KD 常驻 3 行块必须自带准入标准（普通会话只装常驻块，正文不可依赖）
+        self.assertIn("universal knowledge", joined)
+        self.assertIn("personal/profiling data", joined)
+        self.assertIn("local-environment experience", joined)
+        self.assertIn("todos/pending state", joined)
 
         kd_block = mod._guideline_block(Path("/tmp/kd/scripts/knowledgedock.py"), knowledgedock)
         self.assertIn("## KnowledgeDock Resident Rules (auto-injected by scripts/install.py; do not edit manually)", kd_block)
@@ -3915,7 +3945,7 @@ class TestProductSpecContract(ProductSpecInstallBase):
         self.assertIn("knowledgedock exit codes: 0=OK", kd_block)
         self.assertIn("(alias `knowledgedock`)", kd_block)
         self.assertNotIn("<!-- topicdock:", kd_block)
-        self.assertNotIn("TopicDock", kd_block)
+        self.assertNotIn("topicdock", kd_block.lower())
 
         td_rules = mod._wakeup_rules()
         self.assertEqual(len(td_rules), 3)
@@ -3929,11 +3959,13 @@ class TestProductSpecContract(ProductSpecInstallBase):
         self.assertIn("topicdock exit codes: 0=OK", td_block)
         self.assertIn(SENTINEL_BEGIN, td_block)
         self.assertNotIn("<!-- knowledgedock:", td_block)
+        self.assertNotIn("knowledgedock", td_block.lower())
+        self.assertNotIn("experiencedock", td_block.lower())
 
-        # MS9 全名翻转：topicdock 3 行锚点同样受 ≤2,200 收紧护栏约束，
+        # MS9 全名翻转：topicdock 3 行锚点同样受 ≤2,800 收紧护栏约束，
         # 且压缩后的护栏语义子串必须存活（mirror knowledgedock 的 4 子串钉法）。
         td_total = sum(len(rule) for rule in td_rules)
-        self.assertLessEqual(td_total, 2200, f"topicdock wakeup rules too long: {td_total}")
+        self.assertLessEqual(td_total, 2800, f"topicdock wakeup rules too long: {td_total}")
         td_joined = "\n".join(td_rules)
         self.assertIn("never mount evidence", td_joined, "match 仅定位语义")
         self.assertIn("0 redundant DB lookups", td_joined, "挂载后 0 重复查库")
@@ -3949,7 +3981,7 @@ class TestProductSpecContract(ProductSpecInstallBase):
             ("experiencedock", ed_rules),
         ):
             total = sum(len(rule) for rule in rules)
-            self.assertLessEqual(total, 2200, f"{name} wakeup rules too long: {total}")
+            self.assertLessEqual(total, 2800, f"{name} wakeup rules too long: {total}")
             self.assertEqual(len(rules), 3, name)
 
 
@@ -5625,7 +5657,7 @@ class TestLegacySymlinkRetirement(InstallLayoutTestCase):
 
 
 class TestExperienceDockSkillAssets(unittest.TestCase):
-    """ed SKILL 锚点（C5 ≤2200）、SKILL 内容覆盖与命令模板哨兵契约。"""
+    """ed SKILL 锚点（C5 ≤2800）、SKILL 内容覆盖与命令模板哨兵契约。"""
 
     def _fresh_install_module(self):
         spec = importlib.util.spec_from_file_location(
@@ -5685,7 +5717,7 @@ class TestExperienceDockSkillAssets(unittest.TestCase):
                 sum(1 for rule in rules if rule.startswith(prefix)), 1, prefix
             )
         total_len = sum(len(rule) for rule in rules)
-        self.assertLessEqual(total_len, 2200, f"ed wakeup rules too long: {total_len}")
+        self.assertLessEqual(total_len, 2800, f"ed wakeup rules too long: {total_len}")
         joined = "\n".join(rules)
         # C5 覆盖项逐一钉死
         self.assertIn("Subagents MUST NEVER", joined, "子代理禁写")
@@ -5697,7 +5729,8 @@ class TestExperienceDockSkillAssets(unittest.TestCase):
         self.assertIn("advisory_experience", joined, "advisory 定位")
         self.assertIn("[private]", joined, "私密遮蔽")
         self.assertIn("对外草稿", joined, "对外草稿禁带入")
-        self.assertIn("user_direct|confirmed|migrated", joined, "origin 政策门禁")
+        self.assertIn("user_direct|confirmed", joined, "origin 政策门禁")
+        self.assertNotIn("migrated", joined)
         self.assertIn("file_sha256", joined, "F1 keys → base-sha 流")
         # SKILL 正文覆盖（C5）：观察窗 TTL、purge 纪律与交互模式章节
         skill_text = ed.skill_md.read_text(encoding="utf-8")
@@ -5717,14 +5750,14 @@ class TestExperienceDockSkillAssets(unittest.TestCase):
         )
         self.assertIn(ED_SENTINEL_BEGIN, block)
         self.assertIn(ED_SENTINEL_END, block)
-        self.assertIn("16 top-level subcommands", block)
+        self.assertIn("15 top-level subcommands", block)
         self.assertIn("references/ed-cli-contract.md", block)
         self.assertIn("experiencedock exit codes: 0=OK", block)
         self.assertIn("(alias `experiencedock`)", block)
         self.assertNotIn("<!-- topicdock:", block)
         self.assertNotIn("<!-- knowledgedock:", block)
-        self.assertNotIn("TopicDock", block)
-        self.assertNotIn("KnowledgeDock", block)
+        self.assertNotIn("topicdock", block.lower())
+        self.assertNotIn("knowledgedock", block.lower())
 
     def test_ed_command_template_frontmatter_and_sentinel_position(self):
         text = ED_TEMPLATE.read_text(encoding="utf-8")
@@ -5741,6 +5774,122 @@ class TestExperienceDockSkillAssets(unittest.TestCase):
         self.assertEqual(
             INSTALL_TOOL_ORDER, ("knowledgedock", "topicdock", "experiencedock")
         )
+
+
+class TestThreeDockZeroCouplingAndC3C4Semantics(unittest.TestCase):
+    """C2 零跨产品耦合（忽略大小写 + 白名单感知）+ C3 1 行轻提醒 + C4 引用回显语义。"""
+
+    WHITELISTS = {
+        "knowledgedock": (
+            "migrate-topicdock",
+            "legacy-topicdock-format.md",
+            "topicdock/knowledge",
+        ),
+        "experiencedock": ("from_topicdock", "see_knowledgedock"),
+        "topicdock": ("knowledge/",),
+    }
+
+    def _fresh_install_module(self):
+        spec = importlib.util.spec_from_file_location(
+            f"topicdock_install_coupling_{id(self)}", _INSTALL
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _stripped_lowercase(self, name: str, text: str) -> str:
+        lowered = text.lower()
+        for literal in self.WHITELISTS[name]:
+            lowered = lowered.replace(literal.lower(), "")
+        return lowered
+
+    def test_wakeup_blocks_and_assets_zero_cross_product_names(self):
+        from adapters.product import PRODUCT_SPECS
+
+        mod = self._fresh_install_module()
+        for name, spec in PRODUCT_SPECS.items():
+            rules = mod._wakeup_rules(spec)
+            self.assertEqual(len(rules), 3, name)
+            # (a) 唤醒 3 行：另两个产品名严格 0 命中（忽略大小写，无白名单）
+            joined = "\n".join(rules).lower()
+            for other in PRODUCT_SPECS:
+                if other != name:
+                    self.assertNotIn(
+                        other, joined, f"{name} wakeup rules mention {other}"
+                    )
+            # (b) SKILL 正文 + 命令模板：白名单字面量剔除后另两产品名 0 命中
+            stripped_skill = self._stripped_lowercase(
+                name, spec.skill_md.read_text(encoding="utf-8")
+            )
+            stripped_template = self._stripped_lowercase(
+                name, spec.template_path.read_text(encoding="utf-8")
+            )
+            for other in PRODUCT_SPECS:
+                if other != name:
+                    self.assertNotIn(
+                        other,
+                        stripped_skill,
+                        f"{name} SKILL.md mentions {other} outside the whitelist",
+                    )
+                    self.assertNotIn(
+                        other,
+                        stripped_template,
+                        f"{name} command template mentions {other} outside the whitelist",
+                    )
+
+    def test_c3_c4_semantics_pinned_in_skill_and_templates(self):
+        from adapters.product import PRODUCT_SPECS
+
+        kd_skill = PRODUCT_SPECS["knowledgedock"].skill_md.read_text(encoding="utf-8")
+        kd_template = PRODUCT_SPECS["knowledgedock"].template_path.read_text(encoding="utf-8")
+        ed_skill = PRODUCT_SPECS["experiencedock"].skill_md.read_text(encoding="utf-8")
+        ed_template = PRODUCT_SPECS["experiencedock"].template_path.read_text(encoding="utf-8")
+        td_skill = PRODUCT_SPECS["topicdock"].skill_md.read_text(encoding="utf-8")
+
+        # C3②③ KD 与 ED 均钉：普通问答/零碎常识/待办 0 提醒；同会话拒存不重复
+        for label, text in (
+            ("KD SKILL", kd_skill),
+            ("KD template", kd_template),
+            ("ED SKILL", ed_skill),
+            ("ED template", ed_template),
+        ):
+            self.assertIn("0 reminders", text, label)
+            self.assertIn("never re-asked", text, label)
+
+        # KD：收敛点/命中旧文档静默 capture 已废除（负向）；显式保存例外准入 +
+        # 写前自动补全人类可读规范 + 1 行轻提醒 + 默认拒收清单要点
+        self.assertNotIn("on a convergence node via append-only", kd_skill)
+        self.assertNotIn("capture <slug>` now", kd_skill)
+        self.assertNotIn("+ one-line report", kd_skill)
+        self.assertIn("explicit user save request", kd_skill)
+        self.assertIn("3-part term gloss", kd_skill)
+        self.assertIn("one non-blocking one-line save ask", kd_skill)
+        self.assertIn("personal privacy", kd_skill)
+        self.assertIn("fragmentary common sense", kd_skill)
+        self.assertIn("todos", kd_skill)
+        # R2 round-2：路由矩阵行不得保留绝对拒收措辞（与 Explicit-request exception 矛盾）
+        self.assertNotIn("No knowledgedock write — rejected", kd_skill)
+        self.assertIn("No write and no save ask by default", kd_skill)
+        self.assertIn("Explicit-request exception", kd_skill)
+
+        # ED：私域信息差准入测试、禁待办/进行中方案、C3⑤ 分流、C4 会话默认语言摘要回显
+        self.assertIn("the LLM itself does not know", ed_skill)
+        self.assertIn("cannot be retrieved from the public web", ed_skill)
+        self.assertIn("in-progress schemes", ed_skill)
+        self.assertIn("weak signals", ed_skill)
+        self.assertIn("60-day observation window", ed_skill)
+        self.assertIn("session's default language", ed_skill)
+        self.assertIn("readable title", ed_skill)
+        self.assertIn("0 reliance", ed_skill)
+        self.assertIn("session's default language", ed_template)
+        self.assertIn("readable title", ed_template)
+        self.assertIn("0 reliance", ed_template)
+
+        # TD：话题随时可删 / 不承担长期归档责任边界
+        self.assertIn("deleted at any time", td_skill)
+        self.assertIn("never takes on the responsibility", td_skill)
+        self.assertIn("long-term universal knowledge", td_skill)
+        self.assertIn("cross-year private", td_skill)
 
 
 class TestRealSpecLegacyCommandRetirement(InstallLayoutTestCase):

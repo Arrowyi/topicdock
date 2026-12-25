@@ -21,7 +21,6 @@ ED_UNDO_MATCH_POST = "post"
 ED_UNDO_MATCH_ABSENT_MISMATCH = "absent-mismatch"
 ED_UNDO_MATCH_HASH_MISMATCH = "hash-mismatch"
 ED_PURGE_PENDING_NAME = "purge-pending.json"
-ED_ROLLBACK_PENDING_NAME = "rollback-pending.json"
 
 
 def _ed_undo_next_seq(store: EdStore) -> int:
@@ -67,25 +66,6 @@ def ed_undo_pending_entry_paths(store: EdStore) -> list:
 
 def ed_purge_pending_path(store: EdStore) -> Path:
     return store.undo_dir / ED_PURGE_PENDING_NAME
-
-
-def ed_rollback_pending_path(store: EdStore) -> Path:
-    return store.undo_dir / ED_ROLLBACK_PENDING_NAME
-
-
-def ed_guard_rollback_pending(store: EdStore) -> None:
-    """迁移回滚未完成标记存在（任意文件类型）→ INTERRUPTED_OP。只读。
-
-    该标记不可由 undo / purge 续跑清除，只能人工恢复后删除。
-    """
-    if not os.path.lexists(ed_rollback_pending_path(store)):
-        return
-    raise EdGuardError(
-        ED_GUARD_INTERRUPTED_OP,
-        f"迁移回滚未完成（.ed/undo/{ED_ROLLBACK_PENDING_NAME}）：undo / purge 均不可清除；"
-        "请按其中 incomplete_targets 人工恢复（保留的 *-pending.json 含前像），"
-        "确认无误后手动删除该标记",
-    )
 
 
 def ed_undo_list_entries(store: EdStore) -> list:
@@ -150,7 +130,6 @@ def ed_interrupted_ops(store: EdStore) -> dict:
     return {
         "pending_undo": sorted(pending_ids),
         "purge_pending": ed_purge_pending_path(store).is_file(),
-        "rollback_pending": os.path.lexists(ed_rollback_pending_path(store)),
     }
 
 
@@ -442,7 +421,6 @@ def ed_undo_apply_latest(
     require_initialized(store)
 
     def _run() -> dict:
-        ed_guard_rollback_pending(store)
         committed = ed_undo_committed_entries(store)
         if not committed:
             raise EdNotFoundError("没有可撤销的 undo 条目")
@@ -530,7 +508,6 @@ def ed_undo_discard_pending(
     require_initialized(store)
 
     def _run() -> dict:
-        ed_guard_rollback_pending(store)
         pending = ed_undo_pending_entries(store)
         if not pending:
             raise EdNotFoundError("没有未解决的 pending undo 条目")

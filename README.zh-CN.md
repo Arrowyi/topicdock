@@ -20,7 +20,7 @@ TopicDock 把记忆的单位从客户端绑定的「会话」换成你自己拥�
 
 ## ExperienceDock
 
-第三个姊妹产品 **ExperienceDock**（16 个顶层子命令，命令 `experiencedock`）是个人经验记忆库：以实体/教训 Markdown 记录你的偏好、环境特定事实与可复用教训——属于个人或特定环境、而非普世的记忆。运行 `experiencedock --help` 查看命令总览，完整契约见 [`tools/experiencedock/references/ed-cli-contract.md`](tools/experiencedock/references/ed-cli-contract.md)。
+第三个姊妹产品 **ExperienceDock**（15 个顶层子命令，命令 `experiencedock`）是个人经验记忆库：以实体/教训 Markdown 记录你的偏好、环境特定事实与可复用教训——属于个人或特定环境、而非普世的记忆。运行 `experiencedock --help` 查看命令总览，完整契约见 [`tools/experiencedock/references/ed-cli-contract.md`](tools/experiencedock/references/ed-cli-contract.md)。
 
 ## 核心特性与概念
 
@@ -215,5 +215,5 @@ TopicDock v1 面向 macOS / Linux。Windows 用户请在 WSL 中运行一键安�
 - [`references/markdown-spec.md`](tools/topicdock/references/markdown-spec.md)：`topics/<id>.md` 与 `hops/hop-NNN.md` 的精确语法、转义规则与冷重建不变量
 - [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md)：13 个顶层子命令参数、JSON 输入/输出 Schema、退出码（`0–7`）、`STALE_BASE` 吸收协议、同步钩子/探针契约与多客户端安装器参数
 - [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md)：`knowledgedock` 命令契约——全部 18 个子命令、参数、JSON Schema 与退出码
-- [`tools/experiencedock/references/ed-cli-contract.md`](tools/experiencedock/references/ed-cli-contract.md)：`experiencedock` 命令契约——全部 16 个子命令、参数、JSON Schema 与退出码
+- [`tools/experiencedock/references/ed-cli-contract.md`](tools/experiencedock/references/ed-cli-contract.md)：`experiencedock` 命令契约——全部 15 个子命令、参数、JSON Schema 与退出码
 - [`README.md`](README.md)：本页的英文版

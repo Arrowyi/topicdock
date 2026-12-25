@@ -1,6 +1,6 @@
 # ===================== ed L6: CLI（唯一入口分片，文件名序保证排最后） =====================
-# 16 个顶层子命令：只读 8（init/index/doctor/map/list/show/keys/search）、
-# 写 7（upsert/patch/signal/refactor/retire/purge/undo）与 migrate-janus；
+# 15 个顶层子命令：只读 8（init/index/doctor/map/list/show/keys/search）、
+# 写 7（upsert/patch/signal/refactor/retire/purge/undo）；
 # 未注册的子命令由 argparse 按未知子命令拒绝（exit 2）。
 
 import argparse
@@ -74,7 +74,7 @@ def _ed_add_origin_flag(parser: argparse.ArgumentParser) -> None:
         default="user_direct",
         metavar="ORIGIN",
         help=(
-            "写操作来源（允许 user_direct|confirmed|migrated；"
+            "写操作来源（允许 user_direct|confirmed；"
             "external|tool 恒拒 exit 7 零写盘）"
         ),
     )
@@ -85,8 +85,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="experiencedock",
         description=(
             "ExperienceDock CLI（只读：init/index/doctor/map/list/show/keys/search；"
-            "写：upsert/patch/signal/refactor/retire/purge/undo；"
-            "迁移：migrate-janus）"
+            "写：upsert/patch/signal/refactor/retire/purge/undo）"
         ),
     )
     parser.add_argument(
@@ -384,53 +383,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _ed_finish_subparser(undo_parser, ed_cmd_undo)
 
-    migrate_parser = subparsers.add_parser(
-        "migrate-janus",
-        help="只读稳态快照迁移旧 janus-memory（--dry-run → --apply --plan-token <tok>）",
-    )
-    migrate_parser.add_argument(
-        "--source",
-        required=True,
-        metavar="DB",
-        help="旧 janus-memory SQLite 库路径（严格只读；自动附带同目录 -wal/-shm）",
-    )
-    migrate_parser.add_argument(
-        "--dry-run",
-        dest="dry_run",
-        action="store_true",
-        help="只输出确定性分类清单与绑定快照的 plan_token（零写盘；缺省模式）",
-    )
-    migrate_parser.add_argument(
-        "--apply",
-        dest="apply",
-        action="store_true",
-        help="按 --plan-token 原子落盘并刷新索引与绑定地图",
-    )
-    migrate_parser.add_argument(
-        "--plan-token",
-        dest="plan_token",
-        default=None,
-        help="--dry-run 返回的 plan_token（--apply 必填）",
-    )
-    migrate_parser.add_argument(
-        "--include-sensitive",
-        dest="include_sensitive",
-        action="store_true",
-        help="显式导入 sensitive_opt_in 项（强制 sensitivity: private）",
-    )
-    migrate_parser.add_argument(
-        "--agents-md",
-        dest="agents_md",
-        default=None,
-        help="AGENTS.md 重复过滤来源（默认 ~/.config/opencode/AGENTS.md 若存在）",
-    )
-    migrate_parser.add_argument(
-        "--topicdock-dir",
-        dest="topicdock_dir",
-        default=None,
-        help="只读 TopicDock 存储目录（默认 ~/.topicdock 若存在；永不写入）",
-    )
-    _ed_finish_subparser(migrate_parser, ed_cmd_migrate_janus)
     return parser
 
 

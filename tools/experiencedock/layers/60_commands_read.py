@@ -182,7 +182,6 @@ def ed_cmd_doctor(args):
     resume_result = None
     if getattr(args, "resume_purge", False):
         with FileLock(ed_lock_path(store)):
-            ed_guard_rollback_pending(store)
             resume_result = ed_purge_resume(
                 store, lock_already_held=True, no_map_sync=no_map_sync
             )
@@ -191,9 +190,8 @@ def ed_cmd_doctor(args):
     interrupted = ed_interrupted_ops(store)
     pending_undo = list(interrupted.get("pending_undo") or [])
     purge_pending = bool(interrupted.get("purge_pending", False))
-    rollback_pending = bool(interrupted.get("rollback_pending", False))
     review_due = ed_collect_review_due(store, read_only=True)
-    clean = not (drift or pending_undo or purge_pending or rollback_pending)
+    clean = not (drift or pending_undo or purge_pending)
     payload = {
         "schema_version": EXPERIENCEDOCK_SCHEMA_VERSION,
         "status": "OK",
@@ -208,7 +206,6 @@ def ed_cmd_doctor(args):
         "drift_count": len(drift),
         "pending_undo": pending_undo,
         "purge_pending": purge_pending,
-        "rollback_pending": rollback_pending,
         "interrupted_ops": interrupted,
         "review_due": review_due,
         "review_due_count": len(review_due),
@@ -412,11 +409,6 @@ def _ed_format_doctor_human(payload: dict) -> list:
         f"（{', '.join(pending_undo) if pending_undo else '无'}） "
         f"purge-pending={_ed_yes_no(payload.get('purge_pending'))}"
     )
-    if payload.get("rollback_pending"):
-        lines.append(
-            f"迁移回滚未完成: .ed/undo/{ED_ROLLBACK_PENDING_NAME}"
-            "（写入已阻断，需人工恢复后删除该标记）"
-        )
     review_due = payload.get("review_due") or []
     if review_due:
         lines.append(f"复审到期（{len(review_due)}）:")

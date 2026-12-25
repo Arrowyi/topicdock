@@ -37,7 +37,7 @@ class RetiredLegacyFile:
 
 _TD_SPEC_VERSION = "13"
 _KD_SPEC_VERSION = "18"
-_ED_SPEC_VERSION = "16"
+_ED_SPEC_VERSION = "15"
 
 _TOPICDOCK_SKILL_MD = _TOOLS_ROOT / "topicdock" / "SKILL.md"
 _TOPICDOCK_REFERENCES_DIR = _TOOLS_ROOT / "topicdock" / "references"

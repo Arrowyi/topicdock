@@ -393,7 +393,6 @@ def ed_purge_execute(
     require_initialized(store)
 
     def _run_locked() -> dict:
-        ed_guard_rollback_pending(store)
         if ed_undo_pending_entries(store) or ed_purge_pending_exists(store):
             raise EdGuardError(
                 ED_GUARD_INTERRUPTED_OP,
@@ -463,7 +462,6 @@ def ed_purge_resume(
     require_initialized(store)
 
     def _run_locked() -> dict:
-        ed_guard_rollback_pending(store)
         intent_path = ed_purge_pending_path(store)
         if not intent_path.is_file():
             return {
