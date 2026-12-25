@@ -973,7 +973,7 @@ class TestFiveStepRollingUndo(GuardUndoTestCase):
 
 
 class TestCategoryUndoRing(GuardUndoTestCase):
-    """C1/AC1：`kd category set/remove` 进 5 步 undo 环、INTERRUPTED_OP 门控与 --no-undo。"""
+    """C1/AC1：`knowledgedock category set/remove` 进 5 步 undo 环、INTERRUPTED_OP 门控与 --no-undo。"""
 
     def category_argv(self, store, *rest):
         return ["category", *rest, "--store-dir", str(store.root), "--json"]

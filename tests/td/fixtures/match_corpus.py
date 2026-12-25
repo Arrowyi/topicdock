@@ -506,8 +506,8 @@ def build_topic_docs(limit: int | None = None):
 def materialize_store(store_root, limit: int | None = None):
     """形态 (b)：用 ChainBuilder 写 Merkle 合法的 hop 分片 + 顶层 md。
 
-    调用前 ``store_root`` 必须是已 ``td init`` 的 store（含 ``topics/`` 与
-    ``hops/``）。DB 由调用方随后用 ``td doctor --rebuild`` 或逐主题 save 填充。
+    调用前 ``store_root`` 必须是已 ``topicdock init`` 的 store（含 ``topics/`` 与
+    ``hops/``）。DB 由调用方随后用 ``topicdock doctor --rebuild`` 或逐主题 save 填充。
     """
     import topicdock
     from tests.td.util import ChainBuilder

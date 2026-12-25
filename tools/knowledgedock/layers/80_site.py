@@ -1,4 +1,4 @@
-# ===================== kd L8: E2 增量多页静态站 + `kd open`（D4/C5/QS1/QS4） =====================
+# ===================== knowledgedock L8: E2 增量多页静态站 + `knowledgedock open`（D4/C5/QS1/QS4） =====================
 # 站点根 `<store>/.kd/site/`：index.html、books/<book-id>.html、docs/<slug>.html、
 # assets/{shelf.js, style.css, app.js}、assets/search-<category>.js、
 # assets/media/<slug>/*。全部为纯派生缓存：Markdown 是唯一事实源。
@@ -9,7 +9,7 @@
 # 经典脚本，0 fetch()/0 storage/0 ESM；状态记录在派生 SQLite 的 site_* 表。
 
 import shutil  # 标准库：站点重置/资产复制回退
-import webbrowser  # 标准库：kd open 调用默认浏览器
+import webbrowser  # 标准库：knowledgedock open 调用默认浏览器
 
 KD_SITE_SCHEMA_VERSION = 3
 KD_SITE_MEDIA_PREFIX = "assets/media/"
@@ -1214,7 +1214,7 @@ _KD_SITE_INDEX_CONTENT = (
     '<section class="kd-home">'
     "<h1>KnowledgeDock</h1>"
     "<p>从左侧书架选择文档，或在搜索框输入关键词检索当前分类（按分类分片懒加载）。</p>"
-    "<p>本页面为纯离线静态站点，可由 <code>kd index</code> / <code>kd open</code> 增量刷新。</p>"
+    "<p>本页面为纯离线静态站点，可由 <code>knowledgedock index</code> / <code>knowledgedock open</code> 增量刷新。</p>"
     "</section>"
 )
 
@@ -1902,11 +1902,11 @@ def kd_refresh_site(store: KdStore, rebuild: bool = False) -> dict:
         lock.release()
 
 
-# ---- `kd open [slug]`：先增量 flush 索引/站点，再用默认浏览器打开 file:// ----
+# ---- `knowledgedock open [slug]`：先增量 flush 索引/站点，再用默认浏览器打开 file:// ----
 
 
 def cmd_open(args):
-    """`kd open [slug] [--store-dir <dir>] [--json]`。"""
+    """`knowledgedock open [slug] [--store-dir <dir>] [--json]`。"""
     store = _kd_resolve_cli_store(args)
     slug = getattr(args, "slug", None)
     if slug is not None:

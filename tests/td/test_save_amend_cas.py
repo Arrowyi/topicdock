@@ -1679,7 +1679,7 @@ class TestStage2Guards(TopicDockTestCase):
         self.assertEqual(listing["total"], 1)
 
     def test_install_does_not_take_over_foreign_td_symlink(self):
-        """install 不接管用户自有 td 符号链接（指向非 topicdock）；指向 topicdock 的更新。"""
+        """install 不接管用户自有 topicdock 符号链接（指向非 topicdock）；指向 topicdock 的更新。"""
         import subprocess
         bin_dir = Path.home() / ".local" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)

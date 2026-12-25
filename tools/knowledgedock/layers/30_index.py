@@ -1,12 +1,12 @@
-# ===================== kd L3: 派生 SQLite FTS5 索引与读同步策略（D3/D5/C2） =====================
+# ===================== knowledgedock L3: 派生 SQLite FTS5 索引与读同步策略（D3/D5/C2） =====================
 
 import sqlite3  # 标准库；共享 00_prolog 已在产物顶部引入 from __future__
 
 # `.kd/.dirty` 语义钉死：
 # - 存在 = 派生状态（本站点的 SQLite 索引，以及后续 HTML site）可能已过期；
-# - 外部编辑（docs/books/captures 或 capture 目录）被读同步或 `kd index` 检出时写入；
-# - 只有 `kd index` 成功完成同步后才清除（unlink），同步失败则保留；
-# - init 创建的空 `.dirty` 占位在首次成功 `kd index` 时随清除而消失，且 DB 未建
+# - 外部编辑（docs/books/captures 或 capture 目录）被读同步或 `knowledgedock index` 检出时写入；
+# - 只有 `knowledgedock index` 成功完成同步后才清除（unlink），同步失败则保留；
+# - init 创建的空 `.dirty` 占位在首次成功 `knowledgedock index` 时随清除而消失，且 DB 未建
 #   本身也会触发一次完整同步（空占位文件不破坏判定）。
 KD_DIRTY_MARKER_TEXT = "derived-index-stale\n"
 
@@ -878,7 +878,7 @@ def _kd_read_sync(store: KdStore):
     1. 先 `try_shared()`（非阻塞）：排他写者持锁 → 立即返回 `True`（走上次提交快照）；
     2. 持共享锁时做纯 stat 漂移检测；无漂移 → 释放并返回 `False`；
     3. 有漂移：写 `.dirty`，释放共享锁，再 `try_exclusive(timeout_ms=200)`：
-       - 取得排他锁 → 同步 SQLite，保留 `.dirty`（供 `kd index`/HTML 刷新收尾），
+       - 取得排他锁 → 同步 SQLite，保留 `.dirty`（供 `knowledgedock index`/HTML 刷新收尾），
          返回 `(False, True)`；
        - 200ms 内争用失败或同步失败 → 保留 `.dirty`，返回 `(True, False)`。
     任何路径都不阻塞等待排他写者。
@@ -912,7 +912,7 @@ def _kd_resolve_cli_store(args) -> KdStore:
     store = resolve_store(explicit_dir=getattr(args, "store_dir", None))
     if store is None or not store.is_initialized():
         raise KdUninitializedStoreError(
-            "store 未初始化或不存在；运行 kd init --scope global|local，"
+            "store 未初始化或不存在；运行 knowledgedock init --scope global|local，"
             "或用 --store-dir 指定已初始化的 store 根目录"
         )
     return store
@@ -1394,7 +1394,7 @@ def _kd_read_captures(store: KdStore, slug: str) -> list:
 
 
 def cmd_index(args):
-    """`kd index [--rebuild]`：派生 DB + E2 站点同步/重建的唯一所有者
+    """`knowledgedock index [--rebuild]`：派生 DB + E2 站点同步/重建的唯一所有者
     （站点刷新失败 fail-soft：保留 `.dirty` 并返回 derived_sync_warning）。"""
     store = _kd_resolve_cli_store(args)
     rebuild = bool(getattr(args, "rebuild", False))
@@ -1431,7 +1431,7 @@ def cmd_index(args):
 
 
 def cmd_search(args):
-    """`kd search <kw...> [--category <c>] [--tier all|partial|any]`：纯 FTS5 卡片检索。"""
+    """`knowledgedock search <kw...> [--category <c>] [--tier all|partial|any]`：纯 FTS5 卡片检索。"""
     store = _kd_resolve_cli_store(args)
     category = getattr(args, "category", None)
     if category is not None:
@@ -1458,7 +1458,7 @@ def cmd_search(args):
 
 
 def cmd_shelf(args):
-    """`kd shelf [--category <c>] [--status raw|curated]`：DB 列表（无 DB 时冷扫描兜底）。"""
+    """`knowledgedock shelf [--category <c>] [--status raw|curated]`：DB 列表（无 DB 时冷扫描兜底）。"""
     store = _kd_resolve_cli_store(args)
     category = getattr(args, "category", None)
     if category is not None:
@@ -1490,7 +1490,7 @@ def cmd_shelf(args):
 
 
 def cmd_read(args):
-    """`kd read <slug|index> [--section <heading>] [--with-captures]`。
+    """`knowledgedock read <slug|index> [--section <heading>] [--with-captures]`。
 
     Markdown 是唯一事实源：正文从 `docs/<slug>.md` 现读现渲染；pending captures
     与 `file_sha256` 同步反映磁盘现状；book neighbors 取自派生 DB。
@@ -1553,7 +1553,7 @@ def cmd_read(args):
             conn.close()
 
 
-# ---- `kd doctor` 支撑钩子（不注册命令；doctor 命令属后续里程碑） ----
+# ---- `knowledgedock doctor` 支撑钩子（不注册命令；doctor 命令属后续里程碑） ----
 
 
 def detect_coarse_mtime_content_changes(store: KdStore) -> dict:

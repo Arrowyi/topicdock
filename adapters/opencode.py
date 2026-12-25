@@ -31,7 +31,6 @@ PLUGIN_INDEX_SENTINEL = "// topicdock:plugin-managed"
 _PLUGIN_SOURCE_DIR = Path(__file__).resolve().parent / "opencode_plugin"
 _PLUGIN_FILES = ("index.js", "package.json")
 
-
 class OpenCodeAdapter(ClientAdapter):
     name = "opencode"
     shared_rule_group = AGENTS_MD_GROUP
@@ -65,13 +64,22 @@ class OpenCodeAdapter(ClientAdapter):
         return read_json_object(self.hooks_config_path(ctx)).get("managed_by") == spec.managed_by
 
     @staticmethod
-    def _is_plugin_owned(path: Path, name: str, managed_by: str) -> bool:
+    def _plugin_index_sentinel(spec) -> str:
+        """插件 index.js 首行哨兵：per-spec（默认产品回退到兼容常量）。"""
+        return spec.plugin_sentinel or PLUGIN_INDEX_SENTINEL
+
+    def _plugin_source_dir(self, spec) -> Path:
+        return spec.hook_plugin_source_dir or _PLUGIN_SOURCE_DIR
+
+    def _is_plugin_owned(self, path: Path, name: str, spec) -> bool:
         if name == "index.js":
             try:
-                return path.read_text(encoding="utf-8").startswith(PLUGIN_INDEX_SENTINEL)
+                return path.read_text(encoding="utf-8").startswith(
+                    self._plugin_index_sentinel(spec)
+                )
             except (OSError, UnicodeDecodeError):
                 return False
-        return read_json_object(path).get("managed_by") == managed_by
+        return read_json_object(path).get("managed_by") == spec.managed_by
 
     def _plugin_config_text(self, ctx, skill_dir: Path) -> str:
         spec = spec_for(ctx)
@@ -97,9 +105,7 @@ class OpenCodeAdapter(ClientAdapter):
         target = self.plugin_dir(ctx)
         for name in _PLUGIN_FILES:
             path = target / name
-            if path.is_file() and not self._is_plugin_owned(
-                path, name, spec.managed_by
-            ):
+            if path.is_file() and not self._is_plugin_owned(path, name, spec):
                 ctx.notes.append(
                     f"提示: {path} 已存在且不是 {spec.display_name} 管理的插件文件"
                     f"（缺少{'首行哨兵' if name == 'index.js' else '归属标记'}），"
@@ -107,8 +113,9 @@ class OpenCodeAdapter(ClientAdapter):
                 )
                 return False
         target.mkdir(parents=True, exist_ok=True)
+        source_dir = self._plugin_source_dir(spec)
         for name in _PLUGIN_FILES:
-            shutil.copyfile(_PLUGIN_SOURCE_DIR / name, target / name)
+            shutil.copyfile(source_dir / name, target / name)
         atomic_write_text(target / "plugin-config.json", self._plugin_config_text(ctx, skill_dir))
         return True
 
@@ -120,9 +127,7 @@ class OpenCodeAdapter(ClientAdapter):
         removed = False
         for name in (*_PLUGIN_FILES, "plugin-config.json"):
             path = target / name
-            if path.is_file() and self._is_plugin_owned(
-                path, name, spec.managed_by
-            ):
+            if path.is_file() and self._is_plugin_owned(path, name, spec):
                 try:
                     path.unlink()
                     removed = True

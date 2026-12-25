@@ -1,7 +1,7 @@
 """KnowledgeDock L3 测试：派生 SQLite FTS5 索引、增量/冷重建同步、
 `.dirty` 语义、非阻塞读同步策略（try_shared + 200ms try_exclusive 升级）、
 CJK 1 字/多字/混合检索与 3,000 文档延迟、`index`/`search`/`shelf`/`read`
-子命令、全局 `--store-dir`、退出码与 `kd doctor` 粗粒度 mtime 钩子。
+子命令、全局 `--store-dir`、退出码与 `knowledgedock doctor` 粗粒度 mtime 钩子。
 
 每个测试隔离 HOME 与 cwd（临时目录）并清洗 KNOWLEDGEDOCK_DIR，收尾断言
 真实 HOME 顶层条目无变更、且真实 HOME 未新建 .knowledgedock / .agents。
@@ -1714,7 +1714,7 @@ class TestStoreDirAndExitCodes(KdTestCase):
         ):
             code, out = self.run_main(argv)
             self.assertEqual(code, 0, (argv, out))
-            self.assertTrue(out.startswith("kd: OK"), out)
+            self.assertTrue(out.startswith("knowledgedock: OK"), out)
 
 
 class TestDoctorCoarseMtimeHook(KdTestCase):
@@ -1904,7 +1904,7 @@ class TestCjkSearchPerformance3000(KdTestCase):
         self.assertEqual(code, 0, out)
         payload = json.loads(out)
         print(
-            f"kd search timing [{sys.version.split()[0]}] {label}: "
+            f"knowledgedock search timing [{sys.version.split()[0]}] {label}: "
             f"{elapsed_ms:.2f} ms (hits={payload['count']})"
         )
         self.assertEqual(payload["schema_version"], 1)

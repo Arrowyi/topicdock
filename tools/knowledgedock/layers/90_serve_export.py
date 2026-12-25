@@ -1,17 +1,17 @@
-# ===================== kd L9: kd serve 本地实时服务 + kd export（D4/C5/QS4/AC12） =====================
-# kd serve：默认只绑 127.0.0.1（--lan 显式绑定 0.0.0.0 并打印横幅）；严格根在
+# ===================== knowledgedock L9: knowledgedock serve 本地实时服务 + knowledgedock export（D4/C5/QS4/AC12） =====================
+# knowledgedock serve：默认只绑 127.0.0.1（--lan 显式绑定 0.0.0.0 并打印横幅）；严格根在
 # `<store>/.kd/site/`（路径穿越/绝对路径/编码穿越全部 403/404，永不越根）；Host
 # 头白名单（localhost/127.0.0.1/[::1]，--lan 时追加活动 LAN IP）防 DNS rebinding；
 # 0 CORS 头；`assets/media/**` 带 `Content-Security-Policy: sandbox; default-src
 # 'none'` + `X-Content-Type-Options: nosniff`；只读 `/api/search?q=` 复用 M4 FTS5。
-# kd export：--book 单文件自包含 HTML（SVG/栅格一律 script-inert data-URI <img>，
+# knowledgedock export：--book 单文件自包含 HTML（SVG/栅格一律 script-inert data-URI <img>，
 # 绝不内联外部资产 SVG XML；>2 MB 逐图告警）、--site 复制站点目录、--zip 导出 SSOT
 # 备份（docs/books/captures/assets + manifest-sha256.txt，不含 .kd/；无导入命令）。
 
 import base64  # 标准库：E1 资产 data URI 嵌入
 import hashlib  # 标准库：--zip 流式写入时同步计算 manifest 摘要
 import html  # 标准库：属性值反转义
-import http.server  # 标准库：kd serve HTTP 服务
+import http.server  # 标准库：knowledgedock serve HTTP 服务
 import socket  # 标准库：--lan 活动 LAN IP 探测（零发包）
 import tempfile  # 标准库：--site 独占创建暂存目录（mkdtemp）
 import threading  # 标准库：并发请求下刷新串行化
@@ -60,7 +60,7 @@ _KD_EXPORT_EXTRA_CSS = """\
 @media print { .kd-export-chapter { page-break-before: always; } }
 """
 
-# ---- kd serve：绑定/白名单/静态根约束 ----
+# ---- knowledgedock serve：绑定/白名单/静态根约束 ----
 
 
 def _kd_parse_port(value):
@@ -248,7 +248,7 @@ class _KdServeServer(http.server.ThreadingHTTPServer):
 
 
 class _KdServeHandler(http.server.BaseHTTPRequestHandler):
-    """kd serve 请求处理器：Host 白名单 → 漂移追赶 → 静态根约束 / 只读 API。"""
+    """knowledgedock serve 请求处理器：Host 白名单 → 漂移追赶 → 静态根约束 / 只读 API。"""
 
     server_version = "KnowledgeDock"
     sys_version = ""
@@ -307,7 +307,7 @@ class _KdServeHandler(http.server.BaseHTTPRequestHandler):
         payload = {
             "schema_version": KD_SCHEMA_VERSION,
             "status": "USAGE_ERROR",
-            "error": "kd serve 为只读服务：仅支持 GET/HEAD",
+            "error": "knowledgedock serve 为只读服务：仅支持 GET/HEAD",
         }
         self._kd_send(
             405,
@@ -465,7 +465,7 @@ class _KdServeHandler(http.server.BaseHTTPRequestHandler):
 
 
 def _kd_build_serve_server(store: KdStore, host: str, port: int, lan_ips=()):
-    """构造（已 bind+listen）的 kd serve 服务器；端口占用等 OSError 转 KdError。"""
+    """构造（已 bind+listen）的 knowledgedock serve 服务器；端口占用等 OSError 转 KdError。"""
     try:
         server = _KdServeServer((host, port), _KdServeHandler)
     except OSError as exc:
@@ -491,7 +491,7 @@ def _kd_serve_pending_captures_present(store: KdStore) -> bool:
 
 
 def cmd_serve(args):
-    """`kd serve [--port 8765] [--lan]`：本地实时服务器（阻塞直到 Ctrl-C）。
+    """`knowledgedock serve [--port 8765] [--lan]`：本地实时服务器（阻塞直到 Ctrl-C）。
 
     `--json` 在绑定成功后立刻向 stdout 输出单行 JSON（host/port/url/lan），
     供脚本解析端口；随后阻塞 serve_forever，结束后静默退出（返回 None，主入口
@@ -515,7 +515,7 @@ def cmd_serve(args):
     if lan:
         allowed = ", ".join(("localhost", "127.0.0.1", "[::1]", *lan_ips))
         banner = (
-            f"⚠ kd serve --lan（LAN 模式）：已绑定 0.0.0.0:{bound_port}，"
+            f"⚠ knowledgedock serve --lan（LAN 模式）：已绑定 0.0.0.0:{bound_port}，"
             "局域网内设备可访问本机知识库！\n"
             f"  允许的 Host: {allowed}\n"
             f"  访问地址: {url}\n"
@@ -523,12 +523,12 @@ def cmd_serve(args):
         if _kd_serve_pending_captures_present(store):
             banner += (
                 "  ⚠ 待整理素材提示: 库内存在待整理素材——局域网访问者可见"
-                "未整理素材预览区块；正式分享请用 kd export --site（默认剥离）\n"
+                "未整理素材预览区块；正式分享请用 knowledgedock export --site（默认剥离）\n"
             )
         sys.stderr.write(banner)
         sys.stderr.flush()
     if warning:
-        sys.stderr.write(f"kd serve: {warning}\n")
+        sys.stderr.write(f"knowledgedock serve: {warning}\n")
         sys.stderr.flush()
     start_payload = {
         "schema_version": KD_SCHEMA_VERSION,
@@ -552,7 +552,7 @@ def cmd_serve(args):
         sys.stdout.flush()
     else:
         sys.stdout.write(
-            f"kd serve: 监听 {url}（Host 白名单 + 0 CORS；Ctrl-C 停止）\n"
+            f"knowledgedock serve: 监听 {url}（Host 白名单 + 0 CORS；Ctrl-C 停止）\n"
             f"  站点根: {store.site_dir}\n"
         )
         sys.stdout.flush()
@@ -568,7 +568,7 @@ def cmd_serve(args):
     return None, KD_EXIT_OK
 
 
-# ---- kd export：E1 单文件书籍 / 站点目录 / SSOT zip ----
+# ---- knowledgedock export：E1 单文件书籍 / 站点目录 / SSOT zip ----
 
 _KD_EXPORT_IMG_TAG_RE = re.compile(
     r'<img class="kd-image" src="([^"]*)" alt="([^"]*)" loading="lazy">'
@@ -1034,7 +1034,7 @@ def _kd_export_site_strip_plan(store: KdStore) -> dict:
     if conn is None:
         raise KdError(
             "默认 export --site 需要派生索引判定待整理素材，但索引不可用；"
-            "请先运行 kd index，或显式使用 --include-pending"
+            "请先运行 knowledgedock index，或显式使用 --include-pending"
         )
     try:
         covered_media, exclusive_media = _kd_export_site_media_coverage(conn)
@@ -1173,7 +1173,7 @@ def _kd_export_site_copy_ignore(site_dir: Path, skip_relpaths):
 def _kd_export_site(
     store: KdStore, out_dir: Path, include_pending: bool = False
 ) -> dict:
-    """`kd export --site --out <dir> [--include-pending]`：先增量追赶，再以暂存
+    """`knowledgedock export --site --out <dir> [--include-pending]`：先增量追赶，再以暂存
     目录整体替换目标目录。
 
     默认（未传 `--include-pending`）剥离隐私面：含待整理素材的文档页经 M2 渲染
@@ -1197,7 +1197,7 @@ def _kd_export_site(
     if warning and not include_pending:
         raise KdError(
             "默认 export --site 需要完整的派生刷新（隐私剥离 fail-closed）："
-            f"{warning}；请先运行 kd index 追赶成功后重试，"
+            f"{warning}；请先运行 knowledgedock index 追赶成功后重试，"
             "或显式使用 --include-pending 导出当前本地预览快照"
         )
     site_dir = store.site_dir
@@ -1241,7 +1241,7 @@ def _kd_export_site(
                     "默认 export --site 检测到站点页面与派生索引不一致"
                     "（仍含待整理素材预览）: "
                     + ", ".join(f"docs/{slug}.html" for slug in leaked_pages)
-                    + "；请运行 kd index --rebuild 重建站点后重试，"
+                    + "；请运行 knowledgedock index --rebuild 重建站点后重试，"
                     "或显式使用 --include-pending 导出当前本地预览快照"
                 )
         if out_dir.exists():
@@ -1288,7 +1288,7 @@ def _kd_export_site(
 
 
 def _kd_export_zip(store: KdStore, out_path: Path) -> dict:
-    """`kd export --zip --out <file.zip>`：SSOT 导出备份 + manifest-sha256.txt（不含 .kd/）。
+    """`knowledgedock export --zip --out <file.zip>`：SSOT 导出备份 + manifest-sha256.txt（不含 .kd/）。
 
     边流式写入 zip 边计算该文件摘要（单次读取：manifest 描述的就是归档中的同一批
     字节，不存在读写两次之间的竞态窗口）；条目顺序为全局排序的 store 相对路径。
@@ -1347,7 +1347,7 @@ def _kd_export_zip(store: KdStore, out_path: Path) -> dict:
 
 
 def cmd_export(args):
-    """`kd export (--book <id> | --site [--include-pending] | --zip) --out <path>`
+    """`knowledgedock export (--book <id> | --site [--include-pending] | --zip) --out <path>`
     （三模式互斥；`--include-pending` 仅允许与 `--site` 组合）。"""
     store = _kd_resolve_cli_store(args)
     out = getattr(args, "out", None)

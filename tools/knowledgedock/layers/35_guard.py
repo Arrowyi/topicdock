@@ -1,4 +1,4 @@
-# ===================== kd L3.5: W3 守卫框架（C3 守卫优先） =====================
+# ===================== knowledgedock L3.5: W3 守卫框架（C3 守卫优先） =====================
 # 守卫优先（Guard-First Ordering）：全部非变更检查（INTERRUPTED_OP、SHA / plan_token、
 # 后续里程碑注册的 SHRINK_GUARD / PENDING_CAPTURES、UNDO_TOO_LARGE）在排他
 # FileLock 内、写任何 pending undo 条目之前执行；任一拒绝 → 0 磁盘写入。

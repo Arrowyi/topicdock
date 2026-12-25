@@ -1,4 +1,4 @@
-"""KnowledgeDock M9 `kd serve` + `kd export` 测试（隔离 HOME/cwd/env）。
+"""KnowledgeDock M9 `knowledgedock serve` + `knowledgedock export` 测试（隔离 HOME/cwd/env）。
 
 覆盖：AC12 矩阵（默认绑定 127.0.0.1、Host 头白名单 403、0 CORS 头、路径穿越
 403/404、`assets/media/**` CSP + nosniff、`/api/search` FTS5 JSON）、`--lan`
@@ -210,7 +210,7 @@ def parse_raw_response(data):
 
 
 class _ServeProcess:
-    """`kd serve --json` 子进程句柄（原始管道读写，select 控时）。"""
+    """`knowledgedock serve --json` 子进程句柄（原始管道读写，select 控时）。"""
 
     def __init__(self, proc):
         self.proc = proc
@@ -422,7 +422,7 @@ class KdServeExportTestCase(unittest.TestCase):
         if not line:
             handle.kill()
             self.fail(
-                "kd serve 未在限时内报告监听地址; stderr="
+                "knowledgedock serve 未在限时内报告监听地址; stderr="
                 + repr(handle.stderr_text())
             )
         payload = json.loads(line.decode("utf-8"))
@@ -818,7 +818,7 @@ class TestServeSecurityMatrix(KdServeExportTestCase):
         self.assertEqual(status, 200)
         self.assertIn("初始正文ABC".encode("utf-8"), body)
 
-        # 外部编辑器直接改写源 Markdown（绕过 kd CLI）
+        # 外部编辑器直接改写源 Markdown（绕过 knowledgedock CLI）
         self.write_doc(store, "doc-a", title="漂移测试", body="外部编辑后的正文XYZ")
         status, _headers, body = http_request(handle.port, "GET", "/docs/doc-a.html")
         self.assertEqual(status, 200)
@@ -1299,7 +1299,7 @@ class TestExportSiteAndZip(KdServeExportTestCase):
             ["index", "--store-dir", str(store.root), "--json"]
         )
         self.assertTrue((store.site_dir / "docs" / "doc-a.html").is_file())
-        # 外部编辑后不经 kd index：--site 须先追赶再复制
+        # 外部编辑后不经 knowledgedock index：--site 须先追赶再复制
         self.write_doc(
             store,
             "doc-a",
@@ -1963,7 +1963,7 @@ class TestExportSitePendingPrivacy(KdServeExportTestCase):
         """post-render/pre-COMMIT 刷新失败 → 页面/媒体已落盘、site 表回滚：
         (1) 默认导出因刷新 warning 直接拒绝；(2) 回滚后的状态与当前一致时增量
         追赶不会改写泄漏页 → 默认导出仍因暂存标记扫描拒绝；(3) --include-pending
-        按用户显式意图放行；(4) kd index --rebuild 修复后默认导出恢复干净。"""
+        按用户显式意图放行；(4) knowledgedock index --rebuild 修复后默认导出恢复干净。"""
         store = self.make_store()
         self.write_asset(store, "assets/doc-a/cap.png", b"capture-only-media")
         self.write_asset(
@@ -2006,7 +2006,7 @@ class TestExportSitePendingPrivacy(KdServeExportTestCase):
                 expected_code=1,
             )
         self.assertEqual(payload["status"], "ERROR")
-        self.assertIn("kd index", payload["error"])
+        self.assertIn("knowledgedock index", payload["error"])
         self.assertIn("--include-pending", payload["error"])
         self.assertFalse(out_div.exists())
         self.assertFalse(out_div.parent.exists())
@@ -2041,7 +2041,7 @@ class TestExportSitePendingPrivacy(KdServeExportTestCase):
             expected_code=1,
         )
         self.assertEqual(payload["status"], "ERROR")
-        self.assertIn("kd index --rebuild", payload["error"])
+        self.assertIn("knowledgedock index --rebuild", payload["error"])
         self.assertIn("--include-pending", payload["error"])
         self.assertIn("docs/doc-a.html", payload["error"])
         self.assertFalse(out_div_scan.exists())
@@ -2151,7 +2151,7 @@ class TestExportSitePendingPrivacy(KdServeExportTestCase):
         )
 
     def test_default_export_refuses_flush_failure_before_html_write(self):
-        """层 1：派生刷新在页面写入前失败 → 默认导出带 kd index 提示拒绝；
+        """层 1：派生刷新在页面写入前失败 → 默认导出带 knowledgedock index 提示拒绝；
         --include-pending 仍按原样 fail-soft 放行。"""
         store = self.make_store()
         self.write_doc(store, "doc-a", title="主文档", body="正文。\n")
@@ -2176,7 +2176,7 @@ class TestExportSitePendingPrivacy(KdServeExportTestCase):
                 expected_code=1,
             )
             self.assertEqual(payload["status"], "ERROR")
-            self.assertIn("kd index", payload["error"])
+            self.assertIn("knowledgedock index", payload["error"])
             self.assertIn("--include-pending", payload["error"])
             self.assertFalse(out_refused.exists())
             self.assertFalse(out_refused.parent.exists())

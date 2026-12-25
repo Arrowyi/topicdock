@@ -3,7 +3,7 @@
 
 
 def cmd_init(args: argparse.Namespace) -> tuple[dict, int]:
-    """`td init --scope global|local [--path <dir>]` —— 幂等初始化 store。
+    """`topicdock init --scope global|local [--path <dir>]` —— 幂等初始化 store。
 
     - 落点: 有 --path 用之；否则 global → ~/.topicdock/、local → <cwd>/.topicdock/。
     - 创建 root/、topics/、hops/、.gitignore（内容一致则不重写）、meta（不存在或
@@ -831,7 +831,7 @@ def _json_clone(value):
 
 
 def _carry_unknown_header_keys(target: dict, *base_headers) -> None:
-    """把基底 hop 头中精简版 td 不管理的扩展键（如遗留 knowledge_refs）
+    """把基底 hop 头中精简版 topicdock 不管理的扩展键（如遗留 knowledge_refs）
     原样带入新 hop 头；list 类型按键值去重合并（绝不发明新键）。"""
     for base in base_headers:
         if not isinstance(base, dict):
@@ -848,12 +848,12 @@ def _carry_unknown_header_keys(target: dict, *base_headers) -> None:
 
 
 def _reject_removed_knowledge_save_keys(payload: dict) -> None:
-    """精简版 td 对已迁移知识维载荷字段的响亮拒绝（exit 7, 0 writes）。"""
+    """精简版 topicdock 对已迁移知识维载荷字段的响亮拒绝（exit 7, 0 writes）。"""
     present = [key for key in _REMOVED_KNOWLEDGE_SAVE_KEYS if key in payload]
     if present:
         raise InvalidInput(
-            "知识维已迁移至 kd（KnowledgeDock）：td save 不再接受 "
-            f"{', '.join(present)}；请使用 `kd` 写入知识（遗留兼容说明见 references/cli-contract.md）"
+            "知识维已迁移至 knowledgedock：topicdock save 不再接受 "
+            f"{', '.join(present)}；请使用 `knowledgedock` 写入知识（遗留兼容说明见 references/cli-contract.md）"
         )
 
 
@@ -1606,7 +1606,7 @@ def _save_force_merge(store, conn, payload, topic_id, row, chain, rep, base_hop,
 
 
 def cmd_save(args) -> tuple[dict, int]:
-    """`td save --stdin | --json-file [--amend] [--fork-as] [--force-merge]`。"""
+    """`topicdock save --stdin | --json-file [--amend] [--fork-as] [--force-merge]`。"""
     payload = _read_save_payload(args)
     _reject_removed_knowledge_save_keys(payload)  # 0 写盘：先于 store 定位与自愈
     start_dir = Path(args.workspace) if getattr(args, "workspace", None) else None
@@ -2182,13 +2182,13 @@ def _undo_payload(store, conn, args) -> dict:
     if is_legacy:
         raise InvalidInput({
             "detail": (
-                "UNDO_BLOCKED：栈顶为遗留知识维撤销条目（精简版 td 不再执行知识维回滚，"
+                "UNDO_BLOCKED：栈顶为遗留知识维撤销条目（精简版 topicdock 不再执行知识维回滚，"
                 "绝不修改 knowledge/）"
             ),
             "legacy_undo": True,
             "op_type": op_type,
             "summary": str(entry.get("summary", "")),
-            "hint": "如需放弃该遗留条目以继续撤销下方 Topic 条目：td undo --discard-legacy",
+            "hint": "如需放弃该遗留条目以继续撤销下方 Topic 条目：topicdock undo --discard-legacy",
         })
     # 入口拒绝：journal 残留 = 上次回滚未完成——先 doctor/手动清理，不静默覆盖
     journal_path = store.root / ".topicdock-undo-pending.json"
@@ -2420,7 +2420,7 @@ def _doctor_payload(store, conn_unused, args) -> dict:
 
 
 def cmd_merge(args) -> tuple[dict, int]:
-    """`td merge <src> <dst> [--summary "..."]`（唯一入口之外的 DAG 合流写入）。"""
+    """`topicdock merge <src> <dst> [--summary "..."]`（唯一入口之外的 DAG 合流写入）。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -2451,7 +2451,7 @@ def cmd_merge(args) -> tuple[dict, int]:
 
 
 def cmd_delete(args) -> tuple[dict, int]:
-    """`td delete <expr> [--dry-run] [--yes]`（预览表达式 / --yes 仅显式 id）。"""
+    """`topicdock delete <expr> [--dry-run] [--yes]`（预览表达式 / --yes 仅显式 id）。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -2475,7 +2475,7 @@ def cmd_delete(args) -> tuple[dict, int]:
 
 
 def cmd_undo(args) -> tuple[dict, int]:
-    """`td undo [--force]`：弹出栈顶（LIMIT 3），绝对还原 + 高水位不回退。"""
+    """`topicdock undo [--force]`：弹出栈顶（LIMIT 3），绝对还原 + 高水位不回退。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -2498,7 +2498,7 @@ def cmd_undo(args) -> tuple[dict, int]:
 
 
 def cmd_doctor(args) -> tuple[dict, int]:
-    """`td doctor [--rebuild] [--pending status|forward|abort] [--yes]`（D6 脱困闭环）。"""
+    """`topicdock doctor [--rebuild] [--pending status|forward|abort] [--yes]`（D6 脱困闭环）。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -2781,7 +2781,7 @@ def _read_command_common(args):
 
 
 def cmd_use(args) -> tuple[dict, int]:
-    """`td use [<topic_id|index>]` —— 挂载主题（无 selector 时列出候选）。"""
+    """`topicdock use [<topic_id|index>]` —— 挂载主题（无 selector 时列出候选）。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -2819,7 +2819,7 @@ def cmd_use_locked(store, conn, args) -> dict:
         if not rows:
             return {
                 "status": "OK", "topic_id": None,
-                "note": "store 尚无主题：先调 td init / 首次 save 建档",
+                "note": "store 尚无主题：先调 topicdock init / 首次 save 建档",
             }
         if len(rows) == 1:
             payload = _mount_topic(store, conn, rows[0]["topic_id"])
@@ -2833,7 +2833,7 @@ def cmd_use_locked(store, conn, args) -> dict:
 
 
 def cmd_list(args) -> tuple[dict, int]:
-    """`td list [--page P] [--page-size N] [--all] [--filter <kw>]`。"""
+    """`topicdock list [--page P] [--page-size N] [--all] [--filter <kw>]`。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -2859,7 +2859,7 @@ def cmd_list_locked(store, conn, args) -> dict:
 
 
 def cmd_view(args) -> tuple[dict, int]:
-    """`td view <topic_id|index> [--history]`。"""
+    """`topicdock view <topic_id|index> [--history]`。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -2915,7 +2915,7 @@ def _find_own_chain_hop(store, row, topic_id: str, hop_id: str):
 
 
 def _hop_view_payload(store, row, topic_id: str, hop_id) -> dict:
-    """`td view --hop <H_id>`：严格 own 链校验后渲染跳头 + 全部块。"""
+    """`topicdock view --hop <H_id>`：严格 own 链校验后渲染跳头 + 全部块。"""
     text = str(hop_id or "")
     if re.fullmatch(r"H\d+", text) is None:
         raise InvalidInput(f"--hop 需要 H<数字>: {text!r}")
@@ -2976,16 +2976,16 @@ def cmd_view_locked(store, conn, args) -> dict:
 
 
 def _reject_removed_match_scope(scope) -> None:
-    """`--scope knowledge|all` 的响亮拒绝（exit 7, 0 writes, 指向 kd）。"""
+    """`--scope knowledge|all` 的响亮拒绝（exit 7, 0 writes, 指向 knowledgedock）。"""
     if scope in ("all", "knowledge"):
         raise InvalidInput(
-            f"td match --scope {scope} 已移除：知识维检索已迁移至 kd（KnowledgeDock）；"
-            "请使用 `kd search`，或省略 --scope / 使用 --scope topic 仅检索主题"
+            f"topicdock match --scope {scope} 已移除：知识维检索已迁移至 knowledgedock；"
+            "请使用 `knowledgedock search`，或省略 --scope / 使用 --scope topic 仅检索主题"
         )
 
 
 def cmd_match(args) -> tuple[dict, int]:
-    """`td match [--topic <kw> ...] [--tier all|partial|any] [--recent]`。"""
+    """`topicdock match [--topic <kw> ...] [--tier all|partial|any] [--recent]`。"""
     _reject_removed_match_scope(getattr(args, "scope", None))  # 0 写盘：先于自愈
     store, early = _read_command_common(args)
     if early is not None:
@@ -3016,7 +3016,7 @@ def _match_hint(recall: dict) -> str | None:
             )
         return (
             f"0/{total} 个主题命中查询词；请换更通用的关键词，"
-            "或用 td match --recent / td list 查看现有主题。"
+            "或用 topicdock match --recent / topicdock list 查看现有主题。"
         )
     if returned > 5:
         hint = (
@@ -3109,7 +3109,7 @@ def cmd_match_locked(store, conn, args) -> dict:
 
 
 def cmd_trace(args) -> tuple[dict, int]:
-    """`td trace <topic_id> <item_id>`。"""
+    """`topicdock trace <topic_id> <item_id>`。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -3184,7 +3184,7 @@ def _tombstone_oid(kind: str, uid: str, last_rev_oid: str) -> str:
     return f"tombstone:{kind}:{uid}@{last_rev_oid}"
 
 
-# ---------- td export（graph / bagit） ----------
+# ---------- topicdock export（graph / bagit） ----------
 
 
 def _collect_topic_export(store, conn) -> tuple[list, list]:
@@ -3332,8 +3332,8 @@ def _export_payload(store, conn, args) -> dict:
     scope = str(getattr(args, "scope", None) or "all")
     if scope == "knowledge":
         raise InvalidInput(
-            "td export --scope knowledge 已移除：知识维导出已迁移至 kd（KnowledgeDock）；"
-            "td 仅导出 topics/hops（省略 --scope 或使用 --scope topic）"
+            "topicdock export --scope knowledge 已移除：知识维导出已迁移至 knowledgedock；"
+            "topicdock 仅导出 topics/hops（省略 --scope 或使用 --scope topic）"
         )
     out = Path(str(getattr(args, "out", "") or "")).expanduser().resolve()
     fmt = str(getattr(args, "format", None) or "graph")
@@ -3352,7 +3352,7 @@ def _export_payload(store, conn, args) -> dict:
 
 
 def cmd_export(args) -> tuple[dict, int]:
-    """`td export --out <dir> [--scope all|topic] [--format graph|bagit]`（仅导出 topics/hops）。"""
+    """`topicdock export --out <dir> [--scope all|topic] [--format graph|bagit]`（仅导出 topics/hops）。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early
@@ -3368,7 +3368,7 @@ def cmd_export(args) -> tuple[dict, int]:
     return result, EXIT_OK
 
 
-# ---------- td import（manifest 校验 → A 墓碑合并传播 → B 过滤 → C 合流） ----------
+# ---------- topicdock import（manifest 校验 → A 墓碑合并传播 → B 过滤 → C 合流） ----------
 
 
 def _verify_import_manifest(base_dir: Path) -> set:
@@ -3655,7 +3655,7 @@ def _import_payload(store, conn, args) -> dict:
 
 
 def cmd_import(args) -> tuple[dict, int]:
-    """`td import --from <dir> [--dry-run]`：校验 → 墓碑合并传播 → 过滤 → 确定性合流。"""
+    """`topicdock import --from <dir> [--dry-run]`：校验 → 墓碑合并传播 → 过滤 → 确定性合流。"""
     store, early = _read_command_common(args)
     if early is not None:
         return early

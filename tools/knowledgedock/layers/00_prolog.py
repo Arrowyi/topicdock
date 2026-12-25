@@ -2,7 +2,7 @@
 """KnowledgeDock — 零依赖单文件知识常青库引擎（M3 首批分片：L1–L2 + CLI 骨架）。
 
 Python ≥ 3.9，仅标准库，零第三方依赖。
-层级: kd Prolog（异常/常量）→ L1 store 布局与寻址 → L2 YAML 子集与
+层级: knowledgedock Prolog（异常/常量）→ L1 store 布局与寻址 → L2 YAML 子集与
 Markdown 编解码 → L6 CLI 骨架。共享原语（原子写 / SHA-256 / FileLock）
 来自 shared/05_io_lock，拼接后按模块级名直接可用；本目录不重复定义。
 """
@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-# ===================== kd 常量（C2 磁盘契约） =====================
+# ===================== knowledgedock 常量（C2 磁盘契约） =====================
 
 KD_SCHEMA_VERSION = 1
 KD_STORE_DIRNAME = ".knowledgedock"
@@ -70,7 +70,7 @@ KD_CAPTURE_CORE_KEYS = ("captured_at", "target_slug", "target_k_uid", "source_hi
 KD_TOC_HEADING = "## 阅读目录"
 KD_BOOK_PART_HEADING_PREFIX = "### "
 
-# ===================== kd 退出码契约 =====================
+# ===================== knowledgedock 退出码契约 =====================
 
 KD_EXIT_OK = 0
 KD_EXIT_ERROR = 1
@@ -82,11 +82,11 @@ KD_EXIT_SCHEMA_VERSION = 6
 KD_EXIT_INVALID_INPUT = 7
 
 
-# ===================== kd 异常（按退出码分类） =====================
+# ===================== knowledgedock 异常（按退出码分类） =====================
 
 
 class KdError(Exception):
-    """kd 基础异常（未细分错误 → exit 1）。"""
+    """knowledgedock 基础异常（未细分错误 → exit 1）。"""
 
 
 class KdUsageError(KdError):

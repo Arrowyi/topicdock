@@ -182,5 +182,67 @@ class TestAtomicWriteInvariants(SharedIoTestCase):
         self.assertEqual(topicdock.file_sha256(self.workspace_dir / "none"), "MISSING")
 
 
+class TestSymlinkSafeAtomicWrite(SharedIoTestCase):
+    """`atomic_write_text_symlink_safe`：普通文件委托 unique 写；链接写真实目标
+    且链接本身绝不被替换；悬空链接（目标父目录缺失）与链接环路 → OSError。"""
+
+    def _tmp_leftovers(self, directory: Path) -> list:
+        return [p.name for p in directory.iterdir() if ".tmp" in p.name]
+
+    def test_plain_file_target_writes_and_leaves_no_tmp(self):
+        target = self.workspace_dir / "plain.txt"
+        topicdock.atomic_write_text_symlink_safe(target, "第一版")
+        topicdock.atomic_write_text_symlink_safe(target, "second-longer")
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "second-longer")
+        self.assertEqual([p.name for p in self.workspace_dir.iterdir()], ["plain.txt"])
+        self.assertEqual(self._tmp_leftovers(self.workspace_dir), [])
+
+    def test_symlink_target_writes_real_file_and_keeps_link(self):
+        dir_a = self.workspace_dir / "dirA"
+        dir_b = self.workspace_dir / "dirB"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        target = dir_a / "target.txt"
+        target.write_text("old", encoding="utf-8")
+        link = dir_b / "link.mdc"
+        link.symlink_to(target)
+        topicdock.atomic_write_text_symlink_safe(link, "new-content")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), str(target))
+        self.assertEqual(target.read_text(encoding="utf-8"), "new-content")
+        self.assertEqual([p.name for p in dir_a.iterdir()], ["target.txt"])
+        self.assertEqual([p.name for p in dir_b.iterdir()], ["link.mdc"])
+        self.assertEqual(self._tmp_leftovers(dir_a), [])
+        self.assertEqual(self._tmp_leftovers(dir_b), [])
+
+    def test_dangling_symlink_missing_parent_raises_and_writes_nothing(self):
+        dir_a = self.workspace_dir / "dirA"
+        dir_a.mkdir()
+        link = dir_a / "link.txt"
+        link.symlink_to(dir_a / "nosuchdir" / "target.txt")
+        with self.assertRaises(OSError):
+            topicdock.atomic_write_text_symlink_safe(link, "x")
+        self.assertEqual([p.name for p in dir_a.iterdir()], ["link.txt"])
+        self.assertEqual(self._tmp_leftovers(dir_a), [])
+        self.assertFalse((dir_a / "nosuchdir").exists())
+
+    def test_symlink_loop_raises_and_writes_nothing(self):
+        dir_a = self.workspace_dir / "loopA"
+        dir_b = self.workspace_dir / "loopB"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        link_a = dir_a / "link_a"
+        link_b = dir_b / "link_b"
+        link_a.symlink_to(link_b)
+        link_b.symlink_to(link_a)
+        with self.assertRaises(OSError):
+            topicdock.atomic_write_text_symlink_safe(link_a, "x")
+        self.assertEqual([p.name for p in dir_a.iterdir()], ["link_a"])
+        self.assertEqual([p.name for p in dir_b.iterdir()], ["link_b"])
+        self.assertEqual(self._tmp_leftovers(dir_a), [])
+        self.assertEqual(self._tmp_leftovers(dir_b), [])
+
+
 if __name__ == "__main__":
     unittest.main()

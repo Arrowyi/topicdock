@@ -224,7 +224,7 @@ def _watermark_topic_update(topic_id, head_hop, base_sha, *, mode="read",
 
 
 def _record_spec_from_save(conn, payload: dict, result: dict) -> dict:
-    """`td save`（含 --fork-as）的记录规格。"""
+    """`topicdock save`（含 --fork-as）的记录规格。"""
     topic_id = str(result.get("topic_id") or "")
     base_hop = payload.get("base_hop") or None
     fork = bool(result.get("fork_base"))

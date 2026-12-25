@@ -361,7 +361,7 @@ def refresh_match_index(
         _refresh_match_index_rows(conn, str(topic_id), doc, md_sha256)
     except sqlite3.DatabaseError as exc:
         raise MatchIndexError(
-            f"匹配索引写入失败（请运行 td doctor --rebuild）: {exc}"
+            f"匹配索引写入失败（请运行 topicdock doctor --rebuild）: {exc}"
         ) from exc
 
 
@@ -377,7 +377,7 @@ def delete_match_index(conn: sqlite3.Connection, topic_ids) -> None:
         conn.execute(f"DELETE FROM topic_fts WHERE topic_id IN ({marks})", ids)
     except sqlite3.DatabaseError as exc:
         raise MatchIndexError(
-            f"匹配索引删除失败（请运行 td doctor --rebuild）: {exc}"
+            f"匹配索引删除失败（请运行 topicdock doctor --rebuild）: {exc}"
         ) from exc
 
 
@@ -414,7 +414,7 @@ def _is_match_index_missing(exc: BaseException) -> bool:
 def _raise_match_unavailable(detail: str = "") -> None:
     suffix = f"（{detail}）" if detail else ""
     raise MatchIndexUnavailable(
-        "td match 需要 SQLite 启用 FTS5；当前平台 "
+        "topicdock match 需要 SQLite 启用 FTS5；当前平台 "
         f"{sys.platform} / SQLite {sqlite3.sqlite_version}{suffix}"
     )
 
@@ -433,7 +433,7 @@ def _query_match_index(conn: sqlite3.Connection, expression: str) -> list:
         if _is_match_index_missing(exc):
             _raise_match_unavailable(str(exc))
         raise MatchIndexError(
-            f"匹配索引查询失败（请运行 td doctor --rebuild）: {exc}"
+            f"匹配索引查询失败（请运行 topicdock doctor --rebuild）: {exc}"
         ) from exc
 
 

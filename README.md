@@ -1,4 +1,4 @@
-# TopicDock (`td`)
+# TopicDock
 
 *Your topics live in one dock — plug in Claude Code, Cursor, Codex, or OpenCode anytime to continue.*
 
@@ -10,13 +10,17 @@
 
 Say you are halfway through a design in Claude Code and switch to Cursor. You have to explain everything again. Or you settle a decision in Codex, and OpenCode has never heard of it. Your progress is locked inside each client's own "session" (one conversation window), and a session ends when you change windows or clients.
 
-TopicDock changes the unit of memory from the client-bound **session** to a **topic** that you own. A topic is stored as plain Markdown files (`topics/<topic-id>.md` plus `hops/hop-NNN.md`) and is read and written by your agent through the `td` command, so it belongs to no client. Claude Code, Cursor, Codex, or OpenCode can mount the same topic at any time. The agent then sees the full set of conclusions, rejected options, open questions, and the current breakpoint, and keeps going.
+TopicDock changes the unit of memory from the client-bound **session** to a **topic** that you own. A topic is stored as plain Markdown files (`topics/<topic-id>.md` plus `hops/hop-NNN.md`) and is read and written by your agent through the `topicdock` command, so it belongs to no client. Claude Code, Cursor, Codex, or OpenCode can mount the same topic at any time. The agent then sees the full set of conclusions, rejected options, open questions, and the current breakpoint, and keeps going.
 
-The engine uses only the Python ≥ 3.9 standard library, with no third-party dependencies. Its only executable is the single file `scripts/topicdock.py` (alias `td`).
+The engine uses only the Python ≥ 3.9 standard library, with no third-party dependencies. Its only executable is the single file `scripts/topicdock.py`.
 
-## KnowledgeDock (`kd`)
+## KnowledgeDock
 
-The same repository also ships **KnowledgeDock** (`kd`, 18 top-level subcommands), a sibling product: a human-first evergreen knowledge base. Every doc is ordinary Markdown (`docs/<slug>.md`) and is the single source of truth — only the guarded `kd` commands (`write` / `capture` / `book` / `merge` / `delete`) may write it, with the local index derived and rebuildable. If you used the legacy knowledge dimension of an old TopicDock store (`~/.topicdock/knowledge/`), `kd migrate-topicdock` migrates it into a kd store without touching the source. Both products install with the same one-line installer — `--tool all` is the default (`--tool topicdock` installs td alone) — and the full `kd` command contract lives in [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md).
+The same repository also ships **KnowledgeDock** (18 top-level subcommands, command `knowledgedock`), a sibling product: a human-first evergreen knowledge base. Every doc is ordinary Markdown (`docs/<slug>.md`) and is the single source of truth — only the guarded `knowledgedock` commands (`write` / `capture` / `book` / `merge` / `delete`) may write it, with the local index derived and rebuildable. If you used the legacy knowledge dimension of an old TopicDock store (`~/.topicdock/knowledge/`), `knowledgedock migrate-topicdock` migrates it into a knowledgedock store without touching the source. All products install with the same one-line installer — `--tool all` is the default (`--tool topicdock` installs topicdock alone) — and the full `knowledgedock` command contract lives in [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md).
+
+## ExperienceDock
+
+The third sibling product, **ExperienceDock** (16 top-level subcommands, command `experiencedock`), is a personal experience memory: entity/lesson Markdown records of your preferences, environment specifics, and reusable lessons — knowledge that is personal or machine-specific rather than universal. Run `experiencedock --help` for the command overview, and see [`tools/experiencedock/references/ed-cli-contract.md`](tools/experiencedock/references/ed-cli-contract.md) for the full contract.
 
 ## Highlights & Core Concepts
 
@@ -25,26 +29,26 @@ The same repository also ships **KnowledgeDock** (`kd`, 18 top-level subcommands
   - `topics/<topic-id>.md` is the current-state, single-page panorama. Each line ends with an automatic evolution tag, such as `(H001→H003)`.
   - `hops/hop-NNN.md` stores each hop (one saved increment) with its rich evidence blocks and header snapshot.
   - `topicdock.db` is a derived local SQLite index for fast lookup and undo. If it is lost, it can be rebuilt 100% from the Markdown files.
-- **Upward store resolution.** From the current working directory, `td` walks up parent directories looking for the pointer file `.agents/topicdock.json` (a small JSON file that points to a store directory) or a `.topicdock/` directory, checking the pointer file first at each level, and uses the nearest match. If none is found, it falls back to the global store: the path set in `~/.agents/topicdock/config.json` if that file exists, otherwise `~/.topicdock/`. If that does not exist either, it returns `UNINITIALIZED_STORE` (exit code 3) to guide you through creating a store.
-- **Anchor credential line (`⚓`).** After every `td save` (or `td merge`), the agent echoes `⚓ TopicDock: <topic-id> (<head_hop>@<first-6-chars-of-base_sha>)` at the end of its reply. While the context is intact, the session needs no repeated database reads. If a long session is compacted (older conversation is trimmed away), the agent re-runs `td use <id>` using this line and recovers the full context.
-- **Optimistic concurrency control (`STALE_BASE`).** Concurrent agent windows never silently overwrite each other. When a save's `(base_hop, base_sha)` is out of date, `td save` returns `STALE_BASE` (exit code 4): if your changes do not overlap (`auto_absorbable: true`), resending on `current_head` and `current_sha` absorbs them automatically; on a conflict (`auto_absorbable: false`), you choose between forking a new topic (`--fork-as <new_id>`) and replaying on top of the current head (`--force-merge`).
-- **Automatic self-healing & 3-step rollback (`td doctor` / `td undo`).** Every command (except `td init`) checks ledger integrity on startup and repairs replayable corruptions from `topicdock.db` and `hops/` (or forces a 100% cold rebuild with `td doctor --rebuild`), while unrepairable corruptions or altered `topic_id` files are removed so healthy topics are never blocked. `td undo` rolls back the most recent entry of a 3-deep undo stack (`save`, `amend`, `merge`, `delete`) when no newer live hop depends on it, and item/hop numbers never reuse retracted IDs.
+- **Upward store resolution.** From the current working directory, `topicdock` walks up parent directories looking for the pointer file `.agents/topicdock.json` (a small JSON file that points to a store directory) or a `.topicdock/` directory, checking the pointer file first at each level, and uses the nearest match. If none is found, it falls back to the global store: the path set in `~/.agents/topicdock/config.json` if that file exists, otherwise `~/.topicdock/`. If that does not exist either, it returns `UNINITIALIZED_STORE` (exit code 3) to guide you through creating a store.
+- **Anchor credential line (`⚓`).** After every `topicdock save` (or `topicdock merge`), the agent echoes `⚓ TopicDock: <topic-id> (<head_hop>@<first-6-chars-of-base_sha>)` at the end of its reply. While the context is intact, the session needs no repeated database reads. If a long session is compacted (older conversation is trimmed away), the agent re-runs `topicdock use <id>` using this line and recovers the full context.
+- **Optimistic concurrency control (`STALE_BASE`).** Concurrent agent windows never silently overwrite each other. When a save's `(base_hop, base_sha)` is out of date, `topicdock save` returns `STALE_BASE` (exit code 4): if your changes do not overlap (`auto_absorbable: true`), resending on `current_head` and `current_sha` absorbs them automatically; on a conflict (`auto_absorbable: false`), you choose between forking a new topic (`--fork-as <new_id>`) and replaying on top of the current head (`--force-merge`).
+- **Automatic self-healing & 3-step rollback (`topicdock doctor` / `topicdock undo`).** Every command (except `topicdock init`) checks ledger integrity on startup and repairs replayable corruptions from `topicdock.db` and `hops/` (or forces a 100% cold rebuild with `topicdock doctor --rebuild`), while unrepairable corruptions or altered `topic_id` files are removed so healthy topics are never blocked. `topicdock undo` rolls back the most recent entry of a 3-deep undo stack (`save`, `amend`, `merge`, `delete`) when no newer live hop depends on it, and item/hop numbers never reuse retracted IDs.
 
-**`td match` requires SQLite with FTS5.** The FTS5 full-text module must be compiled into the SQLite that your Python interpreter links against. CPython official builds and mainstream macOS/Linux distribution builds include it by default (verified on CPython 3.9.6 / SQLite 3.43.2 and 3.13 / SQLite 3.53.4). Without FTS5, `td match` reports `ERROR` (exit code 1) and `td doctor` reports `match_index: unavailable`, while all other commands keep working. If you roll back to an older TopicDock engine, run `td doctor --rebuild` first — the old `td match` would otherwise silently return empty results for body keywords, while title-substring queries still hit.
+**`topicdock match` requires SQLite with FTS5.** The FTS5 full-text module must be compiled into the SQLite that your Python interpreter links against. CPython official builds and mainstream macOS/Linux distribution builds include it by default (verified on CPython 3.9.6 / SQLite 3.43.2 and 3.13 / SQLite 3.53.4). Without FTS5, `topicdock match` reports `ERROR` (exit code 1) and `topicdock doctor` reports `match_index: unavailable`, while all other commands keep working. If you roll back to an older TopicDock engine, run `topicdock doctor --rebuild` first — the old `topicdock match` would otherwise silently return empty results for body keywords, while title-substring queries still hit.
 
 ## Three-Pillar Workflow (Read / Trace / Write)
 
 The agent follows three habits, which the installer wires in as short resident rules. The complete workflow contract is [`SKILL.md`](tools/topicdock/SKILL.md).
 
-- **Read (mount a topic).** The agent mounts a topic via `td use`, `td match`, or `/topicdock` when it opens a session's first topic, when you name a topic, or when you switch topics. Later turns in the same session and role talk directly, with zero repeated lookups. After context compaction, the agent recovers the topic from the `⚓` line of its previous message.
-- **Trace (go to the evidence).** Before answering questions about an existing `[C]`, `[R]`, `[Q]`, or `[A]` item, the agent runs `td trace <topic_id> <item_id>` to pull the full historical evidence from `hops/hop-NNN.md` instead of guessing from a one-line summary.
-- **Write (save at natural convergence points).** Only the top-level primary agent runs `td save`. It saves at the 4 natural convergence points (a conclusion reached or overturned, an open question raised, an action finished or paused at a breakpoint, a topic switch or wrap-up), in the same turn before replying. It uses `--amend` within the same session and `actor`, and creates a new hop across sessions or `actor` switches. The reply then echoes the `⚓` line. Never edit the Markdown files by hand.
+- **Read (mount a topic).** The agent mounts a topic via `topicdock use`, `topicdock match`, or `/topicdock` when it opens a session's first topic, when you name a topic, or when you switch topics. Later turns in the same session and role talk directly, with zero repeated lookups. After context compaction, the agent recovers the topic from the `⚓` line of its previous message.
+- **Trace (go to the evidence).** Before answering questions about an existing `[C]`, `[R]`, `[Q]`, or `[A]` item, the agent runs `topicdock trace <topic_id> <item_id>` to pull the full historical evidence from `hops/hop-NNN.md` instead of guessing from a one-line summary.
+- **Write (save at natural convergence points).** Only the top-level primary agent runs `topicdock save`. It saves at the 4 natural convergence points (a conclusion reached or overturned, an open question raised, an action finished or paused at a breakpoint, a topic switch or wrap-up), in the same turn before replying. It uses `--amend` within the same session and `actor`, and creates a new hop across sessions or `actor` switches. The reply then echoes the `⚓` line. Never edit the Markdown files by hand.
 
 ```bash
-td match --topic jwt --topic refresh-token      # find candidate topics by keyword
-td use auth-refactor                            # mount: full ledger + head_hop + full base_sha
-td trace auth-refactor C2                       # trace: every evidence block and the fate of C2
-td save --stdin --json --amend < payload.json   # same-session increment: update the current hop in place
+topicdock match --topic jwt --topic refresh-token      # find candidate topics by keyword
+topicdock use auth-refactor                            # mount: full ledger + head_hop + full base_sha
+topicdock trace auth-refactor C2                       # trace: every evidence block and the fate of C2
+topicdock save --stdin --json --amend < payload.json   # same-session increment: update the current hop in place
 ```
 
 **Global flags** can go before or after the subcommand:
@@ -59,8 +63,8 @@ See [`SKILL.md`](tools/topicdock/SKILL.md) for the complete agent workflow contr
 
 After installation, type `/topicdock` in your client to mount or switch topics. It is one command, not a command family. `/topicdock` is installed as a command file for `claude` (`~/.claude/commands/topicdock.md`) and `opencode` (`~/.config/opencode/commands/topicdock.md`). On `cursor` (2.4+), `codex`, and `grok`, the skill itself carries the entry (Grok CLI exposes skills as `/name` slash commands).
 
-- **Direct mount with an argument.** `/topicdock <id|index>` calls `td use <id|index> --trace auto` to mount that topic, which also loads the full history of every open `[Q]` item and `[~]` breakpoint. The agent receives the ledger text and continues with the three-pillar workflow.
-- **Guided flow without an argument.** `/topicdock` calls `td use` with no argument, and what you see depends on how many topics the store holds:
+- **Direct mount with an argument.** `/topicdock <id|index>` calls `topicdock use <id|index> --trace auto` to mount that topic, which also loads the full history of every open `[Q]` item and `[~]` breakpoint. The agent receives the ledger text and continues with the three-pillar workflow.
+- **Guided flow without an argument.** `/topicdock` calls `topicdock use` with no argument, and what you see depends on how many topics the store holds:
   - **0 topics:** the agent asks what you want to work on, then creates the topic.
   - **Exactly 1 topic:** it mounts directly.
   - **2 or more topics:** it shows page 1 as a list, with rows in the format `序号 | 标题 | id | 更新时间` (index | title | id | updated at). Below the list are plain-language prompts that adapt to the list's actual state:
@@ -70,7 +74,7 @@ After installation, type `/topicdock` in your client to mount or switch topics. 
     - Give a keyword to filter the list.
 
   The list exists only for choosing and deleting.
-- **Argument passing.** Any text after the command is passed to the agent. If it looks like `<id|index>`, the agent runs `td use <id|index> --trace auto` directly. Otherwise it falls back to the no-argument guided flow above.
+- **Argument passing.** Any text after the command is passed to the agent. If it looks like `<id|index>`, the agent runs `topicdock use <id|index> --trace auto` directly. Otherwise it falls back to the no-argument guided flow above.
 
 Reinstalling upgrades TopicDock-managed command files, and uninstalling removes them. A custom file of yours with the same name is left untouched: the installer warns and skips it, so it is never silently overwritten.
 
@@ -79,10 +83,10 @@ Reinstalling upgrades TopicDock-managed command files, and uninstalling removes 
 When TopicDock is installed for a host with hook support (OpenCode V2 via a thin plugin, TRAE via `hooks.json`), a standalone probe script (`topicdock_hook.py`) runs on every prompt submit and keeps a mounted topic's premises fresh across windows — with zero user-agent turns:
 
 - **Steady state costs nothing.** When no other window changed your mounted entities, the probe returns 0 bytes and injects nothing — 0 injected tokens, 0 extra tool steps, no prompt-cache invalidation. The OpenCode plugin bridge is bounded at 500ms.
-- **On a change, one ID-only pointer.** A single `[TopicDock sync] …` line (≤600 characters) is injected. It carries only validated IDs (topic/hop/item/knowledge ids) — never stored prose, never CAS credentials — plus the authoritative command to rerun, e.g. `auth-refactor advanced H001->H005 -> td use auth-refactor --trace auto`. The agent runs that remount in the same turn and continues on fresh premises.
-- **Fail-open everywhere.** A deleted script, a missing interpreter, lock contention, a busy store, or a corrupt database all exit 0 and inject nothing; a prompt is never blocked by TopicDock. Hook state is advisory: `td doctor` reports installed-hook health in its top-level `sync_hook` check (missing-script / stale-config diagnostics) without changing the exit code.
-- **Cursor has no pre-prompt injection capability** (Layer-1 fallback): on Cursor, freshness relies on the workflow discipline in [`SKILL.md`](tools/topicdock/SKILL.md) alone — no `td` behavior differs.
-- **TRAE note:** hooks may require a local/permitted run mode to read the store and write watermarks; fresh or subagent sessions with no recorded watermark inject nothing. `td doctor`'s `sync_hook` check surfaces missing-script or stale diagnostics — the mitigation is diagnostic visibility, not silent failure.
+- **On a change, one ID-only pointer.** A single `[TopicDock sync] …` line (≤600 characters) is injected. It carries only validated IDs (topic/hop/item/knowledge ids) — never stored prose, never CAS credentials — plus the authoritative command to rerun, e.g. `auth-refactor advanced H001->H005 -> topicdock use auth-refactor --trace auto`. The agent runs that remount in the same turn and continues on fresh premises.
+- **Fail-open everywhere.** A deleted script, a missing interpreter, lock contention, a busy store, or a corrupt database all exit 0 and inject nothing; a prompt is never blocked by TopicDock. Hook state is advisory: `topicdock doctor` reports installed-hook health in its top-level `sync_hook` check (missing-script / stale-config diagnostics) without changing the exit code.
+- **Cursor has no pre-prompt injection capability** (Layer-1 fallback): on Cursor, freshness relies on the workflow discipline in [`SKILL.md`](tools/topicdock/SKILL.md) alone — no `topicdock` behavior differs.
+- **TRAE note:** hooks may require a local/permitted run mode to read the store and write watermarks; fresh or subagent sessions with no recorded watermark inject nothing. `topicdock doctor`'s `sync_hook` check surfaces missing-script or stale diagnostics — the mitigation is diagnostic visibility, not silent failure.
 
 ## Installation
 
@@ -111,7 +115,7 @@ python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|gr
 2. Idempotently injects the resident wake-up rule block into `<cwd>/CLAUDE.md` (`claude`) or `<cwd>/AGENTS.md` (`opencode` / `codex`; `<cwd>/.trae/rules/topicdock.md` for `trae` / `trae-cn`, shared by both TRAE builds), or writes a user-global rule file: `~/.cursor/rules/topicdock.mdc` (`cursor`, `alwaysApply: true`) / `~/.grok/rules/topicdock.md` (`grok`, deduplicated against the cursor rule).
 3. Installs the `/topicdock` command file for `claude` and `opencode` (see the table below). `--dest <dir>` installs somewhere other than the default client locations, redirects command files to `<dest>/<client>/commands/`, shared rules to `<dest>/rules/` and global rules to `<dest>/<client>/rules/`, and skips creating the global store.
 4. For hook-capable clients, wires the sync hooks (OpenCode plugin directory with the recorded interpreter/script paths; TRAE `~/.trae[-cn]/hooks.json` `SessionStart` + `UserPromptSubmit` entries, idempotent JSON merge) — unless `--no-hooks`; every hook command ends with `; exit 0` so it can never block a prompt.
-5. Creates a symlink at `~/.local/bin/td` pointing to the installed engine. That directory must be on your `PATH`. If it is not writable, the installer prints an `alias` suggestion instead.
+5. Creates a symlink at `~/.local/bin/topicdock` pointing to the installed engine. That directory must be on your `PATH`. If it is not writable, the installer prints an `alias` suggestion instead.
 6. Unless `--dest` is set, creates or confirms the global store `~/.topicdock/` at the end (idempotent).
 
 `--uninstall` reverses all of this: the skill directory, the TopicDock-managed command files, the rule block, and the symlink. Anything in your memory files outside the rule block is preserved. Uninstalling never deletes your topic database.
@@ -133,7 +137,7 @@ Notes:
 - Installing or uninstalling `cursor` (or `all`) automatically cleans up any older TopicDock-managed `~/.cursor/commands/topicdock.md`. Files of yours with that name are left untouched, and in `--dest` mode the cleanup only touches `<dest>/cursor/commands`.
 - The Codex skill directory is the only project-level shared root, `<cwd>/.agents/skills/topicdock`. The rule block in `<cwd>/AGENTS.md` is shared by `opencode` and `codex`; the `<cwd>/.trae/rules/topicdock.md` block is shared by `trae` and `trae-cn`. Uninstalling any one of them checks the other clients in the same shared group and keeps or removes the block accordingly. The block in `<cwd>/CLAUDE.md` belongs to `claude` alone.
 - `cursor` and `grok` use user-global rule files instead of `<cwd>/AGENTS.md`: `~/.cursor/rules/topicdock.mdc` (`alwaysApply: true`, loaded in every workspace) and `~/.grok/rules/topicdock.md`. Neither wires sync hooks. **Dedup:** when the cursor rule carries the TopicDock block and Grok CLI's cursor-rule compatibility is on (`GROK_CURSOR_RULES_ENABLED`, else `[compat.cursor] rules` in `~/.grok/config.toml`, default on), the grok file is not written because Grok CLI already loads the cursor rule; any unreadable or ambiguous setting fails safe toward writing it, and uninstalling `cursor` re-creates the grok rule. After changing `[compat.cursor] rules`, re-run `install.py --client grok`. A same-name file without the TopicDock markers is never overwritten (the installer prints a note and `--verify` fails); symlinked rule files stay symlinks; upgrades replace only the TopicDock block, and uninstall removes the file only when nothing of yours remains. Installing or uninstalling `cursor` also migrates a legacy cursor-owned block in `<cwd>/AGENTS.md` (stripped, or re-pointed at an installed `opencode` / `codex`); blocks owned by other clients are untouched. Under `--dest`, rules go to `<dest>/<client>/rules/`, the Grok config is read only from `<dest>/grok/config.toml`, the ambient env var is ignored, and the legacy migration is skipped.
-- The `td` symlink runs the `python3` found on your `PATH`, which must be ≥ 3.9. If your default `python3` is older than 3.9, or `~/.local/bin` is not on your `PATH`, invoke the engine with a specific Python ≥ 3.9 interpreter, for example `python3.11 <skill-dir>/scripts/topicdock.py <subcommand>`.
+- The `topicdock` symlink runs the `python3` found on your `PATH`, which must be ≥ 3.9. If your default `python3` is older than 3.9, or `~/.local/bin` is not on your `PATH`, invoke the engine with a specific Python ≥ 3.9 interpreter, for example `python3.11 <skill-dir>/scripts/topicdock.py <subcommand>`.
 - TopicDock v1 targets macOS and Linux (the one-line installer is a bash script). On Windows, use the one-line install through WSL (Windows Subsystem for Linux), or install from source.
 
 ## Quickstart
@@ -142,10 +146,10 @@ A minimal loop: create a store, save a first topic, then mount and trace it.
 
 ```bash
 # 1) Initialize a store (global = ~/.topicdock/, local = <cwd>/.topicdock/). Safe to repeat.
-td init --scope global
+topicdock init --scope global
 
 # 2) First save creates the topic: base_hop null means "new topic". This one creates C1 and A1.
-td save --stdin --json <<'EOF'
+topicdock save --stdin --json <<'EOF'
 {
   "topic_id": "auth-refactor",
   "title": "Stateless JWT for the auth module",
@@ -166,17 +170,17 @@ EOF
 # ⚓ TopicDock: auth-refactor (H001@<sha6> 新建 | +1[C] +1[A])
 
 # 3) Later, from any client and any session: mount, then trace
-td use auth-refactor
-td trace auth-refactor C1
+topicdock use auth-refactor
+topicdock trace auth-refactor C1
 ```
 
-If the store does not exist yet, every command except `td init` exits with code 3 (`UNINITIALIZED_STORE`). When you install with the one-line installer, the global store is already created for you, and `td init` is idempotent anyway.
+If the store does not exist yet, every command except `topicdock init` exits with code 3 (`UNINITIALIZED_STORE`). When you install with the one-line installer, the global store is already created for you, and `topicdock init` is idempotent anyway.
 
-For your next save on this topic, set `base_hop` to `H001` and `base_sha` to the full `base_sha` returned by `td use` or `td save`.
+For your next save on this topic, set `base_hop` to `H001` and `base_sha` to the full `base_sha` returned by `topicdock use` or `topicdock save`.
 
 ### The `⚓` echo line
 
-The `echo` field returned by `td save` and `td merge` is the authoritative source of the anchor line. It has three formats:
+The `echo` field returned by `topicdock save` and `topicdock merge` is the authoritative source of the anchor line. It has three formats:
 
 - **New topic:** `⚓ TopicDock: <id> (<head_hop>@<sha6> 新建 | +1[C] +1[R] +1[A])`. The `+n[track]` segments count the items created in each track.
 - **Sealed-hop fallback:** `⚓ TopicDock: <id> (<old> 已封板 → 自动新建 <head_hop>@<sha6> | +1[C] +1[A])`. This appears when the previous head hop was sealed and the save automatically started a new hop.
@@ -186,29 +190,29 @@ The `echo` field returned by `td save` and `td merge` is the authoritative sourc
 
 ## Local Data & Privacy
 
-All topic ledgers (`topics/<topic-id>.md`, `hops/hop-NNN.md`) and the derived SQLite index (`topicdock.db`) live 100% on your local disk — in `<cwd>/.topicdock/` for a project store, `~/.topicdock/` for the global store, or a custom local path configured via `td init --path`. The `td` engine uses only the Python standard library and makes zero network requests or telemetry uploads.
+All topic ledgers (`topics/<topic-id>.md`, `hops/hop-NNN.md`) and the derived SQLite index (`topicdock.db`) live 100% on your local disk — in `<cwd>/.topicdock/` for a project store, `~/.topicdock/` for the global store, or a custom local path configured via `topicdock init --path`. The `topicdock` engine uses only the Python standard library and makes zero network requests or telemetry uploads.
 
 ## FAQ
 
 **Can I edit the Markdown files by hand?**
-No. `topics/<id>.md` and `hops/hop-NNN.md` are written only by `td`, and any manual edit counts as file corruption. TopicDock tries to restore the topic by replaying from `topicdock.db` and `hops/`. If that is impossible, or you changed the `topic_id`, the topic is removed. If you did edit something, run `td doctor` right away.
+No. `topics/<id>.md` and `hops/hop-NNN.md` are written only by `topicdock`, and any manual edit counts as file corruption. TopicDock tries to restore the topic by replaying from `topicdock.db` and `hops/`. If that is impossible, or you changed the `topic_id`, the topic is removed. If you did edit something, run `topicdock doctor` right away.
 
 **What happens if two agent windows save to the same topic at the same time?**
 Neither overwrites the other. The window with the out-of-date base gets `STALE_BASE` (exit code 4). If its changes do not overlap the newer ones, it can resend on the new base and be absorbed. If they overlap, you choose between forking a new topic (`--fork-as`) and overwriting (`--force-merge`). See [Highlights & Core Concepts](#highlights--core-concepts).
 
 **Will uninstalling delete my topics?**
-No. Uninstall removes only the skill directory, the TopicDock-managed command files, the injected rule blocks, and the `td` symlink. It never deletes your topic database.
+No. Uninstall removes only the skill directory, the TopicDock-managed command files, the injected rule blocks, and the `topicdock` symlink. It never deletes your topic database.
 
 **How do I use TopicDock on Windows?**
 TopicDock v1 targets macOS and Linux. On Windows, run the one-line installer inside WSL, or install from source with `python3 scripts/install.py` (Python ≥ 3.9).
 
 **Can I version-control or back up my `.topicdock/` store?**
-The store is made of ordinary files, so any backup or sync tool works on it. `topicdock.db` is derived and can be rebuilt from the Markdown with `td doctor --rebuild`. The `topics/` and `hops/` files are the source of truth, so back up the whole store directory. Linked artifacts (the `artifacts` entries) are path references to external documents, such as design or plan files, not copies of their contents inside the store, so a store backup holds the references and not those documents. Each store is independent, and only `td` should write to a store, so do not manually mix or merge files from two store copies.
+The store is made of ordinary files, so any backup or sync tool works on it. `topicdock.db` is derived and can be rebuilt from the Markdown with `topicdock doctor --rebuild`. The `topics/` and `hops/` files are the source of truth, so back up the whole store directory. Linked artifacts (the `artifacts` entries) are path references to external documents, such as design or plan files, not copies of their contents inside the store, so a store backup holds the references and not those documents. Each store is independent, and only `topicdock` should write to a store, so do not manually mix or merge files from two store copies.
 
 ## Documentation
 
 - [`SKILL.md`](tools/topicdock/SKILL.md): the resident rules and the complete workflow contract for the main agent
 - [`references/markdown-spec.md`](tools/topicdock/references/markdown-spec.md): exact syntax of `topics/<id>.md` and `hops/hop-NNN.md`, escaping rules, and cold-rebuild invariants
 - [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md): all 13 top-level subcommands, JSON input/output schemas, exit codes `0–7`, the `STALE_BASE` absorption protocol, the sync-hook/probe contract, and the multi-client installer flags
-- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md): the `kd` command contract — all 18 subcommands, flags, JSON schemas, and exit codes
+- [`tools/knowledgedock/references/kd-cli-contract.md`](tools/knowledgedock/references/kd-cli-contract.md): the `knowledgedock` command contract — all 18 subcommands, flags, JSON schemas, and exit codes
 - [`README.zh-CN.md`](README.zh-CN.md): this page in Simplified Chinese

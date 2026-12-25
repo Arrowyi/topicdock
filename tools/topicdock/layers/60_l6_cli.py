@@ -233,7 +233,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     match_parser.add_argument(
         "--scope", choices=("all", "topic", "knowledge"), default=None,
-        help="column scope: omit or topic (all/knowledge are rejected with exit 7 pointing to kd)",
+        help="column scope: omit or topic (all/knowledge are rejected with exit 7 pointing to knowledgedock)",
     )
     match_parser.add_argument("--recent", action="store_true", help="take the <=5 most recent topics directly (no --topic needed)")
     match_parser.add_argument(
@@ -281,7 +281,7 @@ def _build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--out", required=True, help="output directory")
     export_parser.add_argument(
         "--scope", choices=("all", "knowledge", "topic"), default=None,
-        help="export scope: omit/all/topic export topics/hops; knowledge is rejected with a kd pointer",
+        help="export scope: omit/all/topic export topics/hops; knowledge is rejected with a knowledgedock pointer",
     )
     export_parser.add_argument(
         "--format", choices=("graph", "bagit"), default=None,
@@ -358,8 +358,8 @@ def main(argv: list[str] | None = None) -> int:
         result = {
             "status": "INVALID_INPUT",
             "error": (
-                "td k ... 已移除：知识维命令已迁移至 kd（KnowledgeDock）；"
-                "请使用 `kd` 子命令（遗留兼容说明见 references/cli-contract.md）"
+                "topicdock k ... 已移除：知识维命令已迁移至 knowledgedock；"
+                "请使用 `knowledgedock` 子命令（遗留兼容说明见 references/cli-contract.md）"
             ),
         }
         sys.stdout.write(render_output(result, "--json" in raw_argv) + "\n")

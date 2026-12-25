@@ -5,7 +5,7 @@ Mermaid flowchart 子集 → 原生 HTML+SVG 可点击节点 / 不支持方言�
 E2 增量多页站点（布局、shelf.js 紧凑数组、按分类 search shard、媒体镜像、
 静态安全扫描）、脏集（changed ∪ backlink_delta ∪ inbound_linkers + affected
 books + shard）、fail-soft（`derived_sync_warning` + `.dirty` 保留 → 下次
-`kd index` 追赶）、AC4 外部编辑经 `kd index`/`kd open` 刷新、`kd open` CLI、
+`knowledgedock index` 追赶）、AC4 外部编辑经 `knowledgedock index`/`knowledgedock open` 刷新、`knowledgedock open` CLI、
 以及 3,000 文档 CJK 夹具上的 AC11 叶子写入性能/字节不变性预算（PY3.13 <
 250ms / PY3.9 < 500ms，shelf.js <= 450 KB UTF-8）。
 
@@ -1379,7 +1379,7 @@ class TestIncrementalDirtySet(KdSiteTestCase):
         book_path = self.site_file(store, "books/bk.html")
         self.assertIn("kd-dangling", book_path.read_text(encoding="utf-8"))
 
-        # 别名新增：经 kd write 追加 legacy_slugs → 书籍页解析为可点击链接
+        # 别名新增：经 knowledgedock write 追加 legacy_slugs → 书籍页解析为可点击链接
         draft = self.input_file(
             "draft-alias-add.md",
             make_doc_text(
@@ -1398,7 +1398,7 @@ class TestIncrementalDirtySet(KdSiteTestCase):
             resolved,
         )
 
-        # 别名移除：外部编辑删除 legacy_slugs → kd index 后书籍页回落悬空
+        # 别名移除：外部编辑删除 legacy_slugs → knowledgedock index 后书籍页回落悬空
         doc_path.write_text(
             make_doc_text(
                 k_uid="k-uid-doc-a",
@@ -1702,14 +1702,14 @@ class TestAssetMirrorOwnershipAndFreshness(KdSiteTestCase):
             os.utime(tmp, ns=(stamp, stamp))
             os.replace(tmp, asset)
 
-        # 外部原子替换已引用图片（Markdown 所有者未动）→ kd index 刷新镜像
+        # 外部原子替换已引用图片（Markdown 所有者未动）→ knowledgedock index 刷新镜像
         atomic_replace(b"version-2-longer", 2_000_000_000)
         payload = self.cli_index(store)
         self.assertGreaterEqual(payload["site"]["media_mirrored"], 1)
         self.assertEqual(mirror.read_bytes(), b"version-2-longer")
         self.assertEqual(self.site_html_snapshot(store), html_before)
 
-        # 再次原子替换 → kd open 刷新镜像；干净 HTML 仍字节一致
+        # 再次原子替换 → knowledgedock open 刷新镜像；干净 HTML 仍字节一致
         atomic_replace(b"version-3-even-longer", 4_000_000_000)
         open_payload = self.run_json(
             ["open", "doc-a", "--store-dir", str(store.root), "--json"]
@@ -1779,7 +1779,7 @@ class TestFailSoftAndExternalEdit(KdSiteTestCase):
         store = self.make_store()
         doc_path = self.write_doc(store, "doc-a", title="起点标题", body="起点正文。")
         self.cli_index(store)
-        # 第一次外部编辑 → kd index 追赶
+        # 第一次外部编辑 → knowledgedock index 追赶
         doc_path.write_text(
             make_doc_text(
                 k_uid="k-uid-doc-a", title="第一次外部标题", body="第一次外部正文。"
@@ -1795,7 +1795,7 @@ class TestFailSoftAndExternalEdit(KdSiteTestCase):
         self.assertIn("第一次外部正文。", html)
         self.assertIn("第一次外部标题", html)
         self.assertFalse(store.dirty_path.exists())
-        # 第二次外部编辑 → kd open 追赶
+        # 第二次外部编辑 → knowledgedock open 追赶
         doc_path.write_text(
             make_doc_text(
                 k_uid="k-uid-doc-a", title="第二次外部标题", body="第二次外部正文。"

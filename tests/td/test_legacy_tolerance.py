@@ -462,7 +462,7 @@ class TestLoudRejections(LegacyTestCase):
             code, data = run_cli_json(argv)
             self.assertEqual(code, 7, (argv, data))
             self.assertEqual(data["status"], "INVALID_INPUT")
-            self.assertIn("kd", data["error"])
+            self.assertIn("knowledgedock", data["error"])
             self.assertEqual(len(data["error"].splitlines()), 1)
         self.assertFalse((store / "topicdock.db").exists())  # 0 写盘（未触发自愈）
         self.assertFalse((store / "knowledge").exists())
@@ -490,7 +490,7 @@ class TestLoudRejections(LegacyTestCase):
             code, data = run_save(store, payload, self.tmp_root)
             self.assertEqual(code, 7, (key, data))
             self.assertEqual(data["status"], "INVALID_INPUT")
-            self.assertIn("kd", data["error"])
+            self.assertIn("knowledgedock", data["error"])
             self.assertIn(key, data["error"])
             self.assertEqual(len(data["error"].splitlines()), 1)
         self.assertEqual(_store_state(store), tree_before)  # 0 写盘
@@ -507,7 +507,7 @@ class TestLoudRejections(LegacyTestCase):
             )
             self.assertEqual(code, 7, (scope, data))
             self.assertEqual(data["status"], "INVALID_INPUT")
-            self.assertIn("kd", data["error"])
+            self.assertIn("knowledgedock", data["error"])
             self.assertIn(scope, data["error"])
             self.assertEqual(len(data["error"].splitlines()), 1)
         self.assertEqual(_store_state(store), tree_before)
@@ -532,7 +532,7 @@ class TestLoudRejections(LegacyTestCase):
         )
         self.assertEqual(code, 7, data)
         self.assertEqual(data["status"], "INVALID_INPUT")
-        self.assertIn("kd", data["error"])
+        self.assertIn("knowledgedock", data["error"])
         self.assertFalse(out.exists())
 
 
@@ -854,7 +854,7 @@ class TestLegacyStoreTolerance(LegacyTestCase):
         self.assertIn("alpha", pointer)
         self.assertNotIn("knowledge", pointer)
         self.assertNotIn("bound_knowledge", pointer)
-        self.assertNotIn("td k", pointer)
+        self.assertNotIn("topicdock k", pointer)
         # 引擎 recorder 读取旧水位：忽略并原样保留 legacy knowledge 键（0 删除），刷新 topic
         os.environ["TOPICDOCK_SESSION_ID"] = "s-legacy-wm"
         os.environ["TOPICDOCK_CLIENT"] = "generic"
@@ -897,7 +897,7 @@ class TestLegacyPendingRelocationMatrix(LegacyTestCase):
         store, first = self._fresh_published()
         snap = _write_knowledge_docs(store, count=4)
         _write_ledger(store, {"c" * 32: _knowledge_tombstone("c" * 32, "legacy-k01")})
-        # (1) 遗留 k_delete 日志 + 触发 heal 的 td save
+        # (1) 遗留 k_delete 日志 + 触发 heal 的 topicdock save
         journal = _legacy_k_delete_journal(store)
         _write_pending(store, journal)
         code, saved = _topic_save(
@@ -919,7 +919,7 @@ class TestLegacyPendingRelocationMatrix(LegacyTestCase):
             [item["name"] for item in warn["legacy_pending"]],
             [".topicdock-tombstone-pending-legacy.json"],
         )
-        # (2) 第二份遗留日志（k_merge）+ 触发 heal 的 td delete（另一主题）
+        # (2) 第二份遗留日志（k_merge）+ 触发 heal 的 topicdock delete（另一主题）
         code, beta = _topic_save(store, self.tmp_root, "beta")
         self.assertEqual(code, 0, beta)
         merge_journal = _legacy_k_merge_journal(store)
@@ -932,7 +932,7 @@ class TestLegacyPendingRelocationMatrix(LegacyTestCase):
         self.assertTrue(legacy2.is_file())
         self.assertEqual(json.loads(legacy2.read_text(encoding="utf-8")), merge_journal)
         self.assertEqual(_snapshot_tree(store / "knowledge"), snap["knowledge"])
-        # (3) 知识项 import_propagate 日志 + 触发 heal 的 td import
+        # (3) 知识项 import_propagate 日志 + 触发 heal 的 topicdock import
         import_journal = _legacy_import_journal(store)
         _write_pending(store, import_journal)
         # 准备一个最小的合法 bagit 导入包（topic-only 空 payload 不允许，放一个 tombstone 文件）
@@ -955,7 +955,7 @@ class TestLegacyPendingRelocationMatrix(LegacyTestCase):
         self.assertTrue(legacy3.is_file())
         self.assertEqual(json.loads(legacy3.read_text(encoding="utf-8")), import_journal)
         self.assertEqual(_snapshot_tree(store / "knowledge"), snap["knowledge"])
-        # (4) 后续 td save --amend 正常（live slot 可复用，-legacy 文件不阻塞）
+        # (4) 后续 topicdock save --amend 正常（live slot 可复用，-legacy 文件不阻塞）
         head_code, mounted = run_cli_json(
             ["use", "alpha", "--store-dir", str(store), "--json"]
         )
@@ -1263,7 +1263,7 @@ class TestLegacyPendingRelocationMatrix(LegacyTestCase):
 
 
 class TestAC2IntegratedLegacyFixture(LegacyTestCase):
-    """AC2 单一综合夹具：全量遗留工件共存下 stripped td 的非破坏性端到端回归。"""
+    """AC2 单一综合夹具：全量遗留工件共存下 stripped topicdock 的非破坏性端到端回归。"""
 
     def test_full_legacy_fixture_end_to_end(self):
         store = make_store()
@@ -1316,7 +1316,7 @@ class TestAC2IntegratedLegacyFixture(LegacyTestCase):
         self.assertEqual(probe["status"], "OK")
         for item in probe["items"]:
             self.assertNotIn("knowledge", json.dumps(item, ensure_ascii=False))
-        # td save 第二跳 exit 0；hop knowledge_refs 保留
+        # topicdock save 第二跳 exit 0；hop knowledge_refs 保留
         code, advanced = _topic_save(
             store, self.tmp_root, "beta", base_hop=beta["head_hop"],
             base_sha=beta["base_sha"], statement="第二跳结论",

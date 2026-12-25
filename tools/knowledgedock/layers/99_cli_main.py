@@ -1,11 +1,11 @@
-# ===================== kd L6: CLI（唯一入口分片，文件名序保证排最后） =====================
+# ===================== knowledgedock L6: CLI（唯一入口分片，文件名序保证排最后） =====================
 
 
 def _format_output(payload, as_json: bool) -> str:
     """`--json` 走 schema_version 化 JSON；人类模式用窄终端友好的短行布局。"""
     if as_json:
         return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
-    lines = [f"kd: {payload.get('status', 'OK')}"]
+    lines = [f"knowledgedock: {payload.get('status', 'OK')}"]
     if payload.get("error"):
         for error_line in _fold_line("  " + str(payload["error"])):
             lines.append(error_line)
@@ -65,7 +65,7 @@ def _format_output(payload, as_json: bool) -> str:
         lines.append(f"  slug: {payload['slug']}")
     if payload.get("status") == "UNINITIALIZED_STORE":
         lines.append(f"  hint: {payload.get('hint', '')}")
-        lines.append("  run: kd init --scope global|local")
+        lines.append("  run: knowledgedock init --scope global|local")
     if payload.get("index_sync_deferred"):
         lines.append("  index_sync_deferred: true")
     if "mode" in payload:
@@ -238,7 +238,7 @@ def _pointer_target_path(path_dir: Path, home_path: Path) -> Path:
 
 
 def cmd_init(args):
-    """`kd init [--scope global|local] [--path <dir>] [--store-dir <dir>]`。
+    """`knowledgedock init [--scope global|local] [--path <dir>] [--store-dir <dir>]`。
 
     - 无任何 flag：探测现有 store（解析优先级照常）；未命中或命中对象
       缺合法 store.json 标记（如 $KNOWLEDGEDOCK_DIR 指向缺失目录 / 悬空指针）
@@ -259,7 +259,7 @@ def cmd_init(args):
             payload = {
                 "schema_version": KD_SCHEMA_VERSION,
                 "status": "UNINITIALIZED_STORE",
-                "hint": "运行 kd init --scope global 或 --scope local 初始化 store",
+                "hint": "运行 knowledgedock init --scope global 或 --scope local 初始化 store",
                 "default_global": "~/.knowledgedock",
                 "workspace_local": str(Path.cwd() / KD_STORE_DIRNAME),
             }
@@ -320,7 +320,7 @@ def _add_json_flag(parser: argparse.ArgumentParser) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="kd",
+        prog="knowledgedock",
         description="KnowledgeDock CLI",
     )
     _add_store_dir_flag(parser, suppress_default=False)
@@ -793,7 +793,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    """kd CLI 入口；返回进程退出码（argparse 用法错误自身以 2 退出）。"""
+    """knowledgedock CLI 入口；返回进程退出码（argparse 用法错误自身以 2 退出）。"""
     parser = _build_parser()
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False))
@@ -806,7 +806,7 @@ def main(argv=None) -> int:
             "status": status,
             "error": f"{type(exc).__name__}: {exc}",
         }
-    if result is None:  # 自有流式输出的阻塞命令（kd serve）：已自行输出，不二次打印
+    if result is None:  # 自有流式输出的阻塞命令（knowledgedock serve）：已自行输出，不二次打印
         return code
     sys.stdout.write(_format_output(result, as_json) + "\n")
     return code

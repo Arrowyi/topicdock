@@ -639,7 +639,7 @@ class TestCategoryLabelsCodec(KdTestCase):
     def test_parse_categories_rejects_high_schema_version(self):
         with self.assertRaises(kd.KdSchemaVersionError) as ctx:
             kd.kd_parse_categories_labels('{"schema_version": 2, "labels": {}}')
-        self.assertIn("kd doctor", str(ctx.exception))
+        self.assertIn("knowledgedock doctor", str(ctx.exception))
         for version in (0, 3, 99):
             with self.assertRaises(kd.KdSchemaVersionError):
                 kd.kd_parse_categories_labels(
@@ -711,13 +711,13 @@ class TestCategoryLabelsCodec(KdTestCase):
         store.categories_path.write_text("{broken", encoding="utf-8")
         with self.assertRaises(kd.KdInvalidInputError) as ctx:
             kd.kd_read_categories_snapshot(store)
-        self.assertIn("kd doctor", str(ctx.exception))
+        self.assertIn("knowledgedock doctor", str(ctx.exception))
         store.categories_path.write_text(
             '{"schema_version": 2, "labels": {}}', encoding="utf-8"
         )
         with self.assertRaises(kd.KdSchemaVersionError) as ctx:
             kd.kd_read_categories_snapshot(store)
-        self.assertIn("kd doctor", str(ctx.exception))
+        self.assertIn("knowledgedock doctor", str(ctx.exception))
 
     def test_load_category_labels_fail_soft_merge_and_fallback(self):
         store = self._store()
@@ -769,7 +769,7 @@ class TestCategoryLabelsCodec(KdTestCase):
         store.categories_path.write_text("{corrupt", encoding="utf-8")
         labels, invalid = kd.kd_load_category_labels(store)
         self.assertIsNotNone(invalid)
-        self.assertIn("kd doctor", invalid)
+        self.assertIn("knowledgedock doctor", invalid)
         self.assertEqual(labels, kd.KD_DEFAULT_CATEGORY_LABELS)
 
         # 高版本 → 回退内置默认 + 原因
@@ -1074,7 +1074,7 @@ class TestInitCli(KdTestCase):
         code, out = self.run_main(["init", "--scope", "local"])
         self.assertEqual(code, 0)
         lines = out.strip().splitlines()
-        self.assertTrue(lines[0].startswith("kd: OK"))
+        self.assertTrue(lines[0].startswith("knowledgedock: OK"))
         self.assertTrue(
             any(line.strip().startswith("store_root:") for line in lines)
         )
@@ -1088,7 +1088,7 @@ class TestInitCli(KdTestCase):
         self.assertEqual(code, 2)
 
     def test_unexpected_exception_maps_to_error_1(self):
-        # handler 抛非 kd 异常 → 兜底映射 ERROR(1)，schema_version 仍在
+        # handler 抛非 knowledgedock 异常 → 兜底映射 ERROR(1)，schema_version 仍在
         original = kd.cmd_init
         kd.cmd_init = lambda args: (_ for _ in ()).throw(RuntimeError("boom"))
         try:

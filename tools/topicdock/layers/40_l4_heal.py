@@ -391,7 +391,7 @@ def _validate_pending_plan(store: StoreContext, value) -> list:
 def _validate_tombstone_pending(store: StoreContext, data) -> dict:
     """严格 v:2 schema：拒 bool/float/缺键/未知键/越界路径（design §3.5.7）。
 
-    精简版 td 仅写入/消费 `delete` 与 `import_propagate` 两种 op；遗留知识维
+    精简版 topicdock 仅写入/消费 `delete` 与 `import_propagate` 两种 op；遗留知识维
     op（`k_delete`/`k_merge`）与含知识项的 `import_propagate` 在消费前已迁至
     `-legacy` 名，不进入本校验。
     """
@@ -486,7 +486,7 @@ def assert_no_stuck_tombstone_pending(store: StoreContext) -> None:
             {
                 "detail": "检测到卡住的墓碑 pending 日志，写命令已冻结",
                 "pending": str(store.root / _TOMBSTONE_PENDING_NAME),
-                "hint": "td doctor --pending status 诊断；forward 收敛或 abort --yes 脱困",
+                "hint": "topicdock doctor --pending status 诊断；forward 收敛或 abort --yes 脱困",
             }
         )
 
@@ -655,7 +655,7 @@ def _legacy_pending_inventory(store: StoreContext) -> list[dict]:
 
 
 def legacy_pending_report(store: StoreContext) -> dict:
-    """`td doctor` 固定巡检项：遗留知识维 pending 日志告警（不阻塞 Topic 操作）。"""
+    """`topicdock doctor` 固定巡检项：遗留知识维 pending 日志告警（不阻塞 Topic 操作）。"""
     inventory = _legacy_pending_inventory(store)
     if not inventory:
         return {
@@ -668,8 +668,8 @@ def legacy_pending_report(store: StoreContext) -> dict:
         "name": "legacy_pending",
         "status": "warning",
         "detail": (
-            f"检测到遗留知识维 pending 日志（{names}）：精简版 td 不消费、不改写、"
-            "不删除任何知识文件；建议运行 td doctor --pending abort --yes 归档"
+            f"检测到遗留知识维 pending 日志（{names}）：精简版 topicdock 不消费、不改写、"
+            "不删除任何知识文件；建议运行 topicdock doctor --pending abort --yes 归档"
         ),
         "legacy_pending": inventory,
     }
@@ -719,7 +719,7 @@ def _pending_file_preflight(store: StoreContext, data: dict) -> None:
 def _consume_deferred_entry(store: StoreContext, item: dict) -> None:
     rel = item["path"]
     if _is_legacy_knowledge_rel(rel):
-        return  # 遗留知识维路径：精简版 td 永不删除/隔离 knowledge/ 与 k_revs/
+        return  # 遗留知识维路径：精简版 topicdock 永不删除/隔离 knowledge/ 与 k_revs/
     path = _pending_join(store, rel)
     actual = file_sha256(path)
     if actual == "MISSING":
@@ -774,7 +774,7 @@ def execute_propagation_plan(
         if not isinstance(item, dict):
             continue
         if str(item.get("kind", "knowledge")) == "knowledge":
-            # 遗留知识项：精简版 td 永不执行（知识维日志已在入口迁至 -legacy）
+            # 遗留知识项：精简版 topicdock 永不执行（知识维日志已在入口迁至 -legacy）
             continue
         else:
             topic_id = str(item.get("topic_id", ""))
@@ -1063,7 +1063,7 @@ def _pending_observed_hints(data) -> dict:
 
 
 def _pending_status_payload(store: StoreContext) -> dict:
-    """`td doctor --pending status`：纯只读零写盘诊断（含遗留知识维日志识别）。"""
+    """`topicdock doctor --pending status`：纯只读零写盘诊断（含遗留知识维日志识别）。"""
     path = store.root / _TOMBSTONE_PENDING_NAME
     inventory = _legacy_pending_inventory(store)
     if not path.is_file():
@@ -1077,10 +1077,10 @@ def _pending_status_payload(store: StoreContext) -> dict:
             payload["legacy"] = True
             payload["legacy_pending"] = inventory
             payload["detail"] = (
-                "检测到遗留知识维 pending 日志（精简版 td 不消费、不改写）："
+                "检测到遗留知识维 pending 日志（精简版 topicdock 不消费、不改写）："
                 + ", ".join(item["name"] for item in inventory)
             )
-            payload["hint"] = "td doctor --pending abort --yes 归档清除告警"
+            payload["hint"] = "topicdock doctor --pending abort --yes 归档清除告警"
         return payload
     base = {"status": "OK", "action": "status", "exists": True}
     try:
@@ -1111,8 +1111,8 @@ def _pending_status_payload(store: StoreContext) -> dict:
             "legacy": True,
             "op": str(data.get("op", "")),
             "legacy_pending": inventory,
-            "detail": "检测到遗留知识维 pending 日志（精简版 td 不消费、不改写）",
-            "hint": "td doctor --pending abort --yes 归档清除告警；forward 不可用",
+            "detail": "检测到遗留知识维 pending 日志（精简版 topicdock 不消费、不改写）",
+            "hint": "topicdock doctor --pending abort --yes 归档清除告警；forward 不可用",
         }
     try:
         _validate_tombstone_pending(store, data)
@@ -1238,10 +1238,10 @@ def _quarantine_topic_file(
 def _invalid_pending_abort_warning(detail: str) -> str:
     return (
         "只读预览：日志非法（" + detail + "）。请先运行 "
-        "td doctor --pending status 查看 observed_hints；带 --yes 归档解冻后，"
+        "topicdock doctor --pending status 查看 observed_hints；带 --yes 归档解冻后，"
         "后续自愈/冷重建可能重新纳管磁盘上残留的已删实体"
         "（DB 缺失或损坏时冷重建将纳管全部磁盘实体；DB 完好时步骤 ③ 会重新纳管残留 Topic），"
-        "已提交但未落台账的墓碑将被放弃，需在解冻后重新执行 td delete "
+        "已提交但未落台账的墓碑将被放弃，需在解冻后重新执行 topicdock delete "
         "补写墓碑（本地 .topicdock-published.json 仍在）"
     )
 
@@ -1249,7 +1249,7 @@ def _invalid_pending_abort_warning(detail: str) -> str:
 def doctor_pending_action(
     store: StoreContext, action: str, yes: bool
 ) -> dict:
-    """`td doctor --pending status|forward|abort [--yes]` 三态脱困（P4）。
+    """`topicdock doctor --pending status|forward|abort [--yes]` 三态脱困（P4）。
 
     遗留知识维日志：status 标为 legacy；forward 拒绝并引导 abort --yes（exit 7）；
     abort --yes 归档 live 日志与全部 `-legacy` 文件并在结果中记录归档清单，
@@ -1264,8 +1264,8 @@ def doctor_pending_action(
         if _is_legacy_tombstone_journal(live_data):
             raise InvalidInput({
                 "detail": (
-                    "遗留知识维 pending 日志不能由精简版 td 前向收敛（知识维表已移除）；"
-                    "请改用 td doctor --pending abort --yes 归档"
+                    "遗留知识维 pending 日志不能由精简版 topicdock 前向收敛（知识维表已移除）；"
+                    "请改用 topicdock doctor --pending abort --yes 归档"
                 ),
                 "action": "forward",
                 "legacy": True,
@@ -1275,7 +1275,7 @@ def doctor_pending_action(
                 raise InvalidInput({
                     "detail": (
                         "仅存遗留知识维 pending 日志，无墓碑 pending 日志可前向收敛；"
-                        "请改用 td doctor --pending abort --yes 归档"
+                        "请改用 topicdock doctor --pending abort --yes 归档"
                     ),
                     "action": "forward",
                     "legacy": True,
@@ -1288,14 +1288,14 @@ def doctor_pending_action(
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise InvalidInput({
-                "detail": f"日志不可解析：{exc}；请改用 td doctor --pending abort --yes",
+                "detail": f"日志不可解析：{exc}；请改用 topicdock doctor --pending abort --yes",
                 "action": "forward",
             })
         try:
             _pending_forward_preconditions(store, data)
         except _PendingSchemaError as exc:
             raise InvalidInput({
-                "detail": f"日志 schema 非法：{exc}；请改用 td doctor --pending abort --yes",
+                "detail": f"日志 schema 非法：{exc}；请改用 topicdock doctor --pending abort --yes",
                 "action": "forward",
             })
         except _PendingStuck as exc:
@@ -1499,7 +1499,7 @@ def _raise_on_newer_schema(store: StoreContext) -> None:
     销毁新版本数据。文件头读失败（损坏/乱码）不作判定，交七步处置。
     只扫 frontmatter/注释头区间——正文行不参与判定（正文含
     `schema_version: 2` 不得锁死全库）；topic 增量读至 frontmatter 闭合，
-    hop 仅读首行。`knowledge/` 已不归精简版 td 管理，不参与版本守卫。
+    hop 仅读首行。`knowledge/` 已不归精简版 topicdock 管理，不参与版本守卫。
     """
     for md_path in sorted(store.topics_dir.glob("*.md")):
         frontmatter = _read_md_frontmatter_head(md_path)
@@ -2009,8 +2009,8 @@ def rebuild_db_from_markdown(
             # A-strict：非合法 v2（语法损坏 / schema 非法 / 读取异常）一律失败关闭
             raise InvalidInput(
                 "墓碑 pending 日志非法（A-strict 失败关闭，0 字节写盘，日志保留）："
-                "请先运行 td doctor --pending status 检视，再运行 "
-                "td doctor --pending abort --yes 归档解冻后重跑 td doctor --rebuild"
+                "请先运行 topicdock doctor --pending status 检视，再运行 "
+                "topicdock doctor --pending abort --yes 归档解冻后重跑 topicdock doctor --rebuild"
             )
     tombstone_ledger, ledger_corrupt = read_tombstones_ledger(store)
     suppressed_topics: set = set()
@@ -2331,7 +2331,7 @@ def _recover_match_index(
         return {
             "name": "match_index",
             "status": "unavailable",
-            "detail": f"匹配索引损坏且无法重建（{cause}）；请运行 td doctor --rebuild",
+            "detail": f"匹配索引损坏且无法重建（{cause}）；请运行 topicdock doctor --rebuild",
         }
     try:
         _drop_match_index_table(conn)
@@ -2349,7 +2349,7 @@ def _recover_match_index(
         return {
             "name": "match_index",
             "status": "unavailable",
-            "detail": f"匹配索引损坏且无法重建（{cause}）；请运行 td doctor --rebuild",
+            "detail": f"匹配索引损坏且无法重建（{cause}）；请运行 topicdock doctor --rebuild",
         }
     conn.execute("RELEASE SAVEPOINT match_index_recover")
     skipped = _read_match_index_skipped(conn)

@@ -489,10 +489,10 @@ class TestH1CapturePendingWarning(KdCliTestCase):
         self.assertEqual(warning["entry_id"], pending["entry_id"])
         self.assertEqual(warning["files"], ["docs/a.md"])
         self.assertEqual(
-            warning["resolution_paths"], ["kd undo", "kd undo --discard-pending --yes"]
+            warning["resolution_paths"], ["knowledgedock undo", "knowledgedock undo --discard-pending --yes"]
         )
-        self.assertIn("kd undo", warning["message"])
-        self.assertIn("kd undo --discard-pending --yes", warning["message"])
+        self.assertIn("knowledgedock undo", warning["message"])
+        self.assertIn("knowledgedock undo --discard-pending --yes", warning["message"])
         # 人类模式 banner 同样命名 pending 与解决路径
         code, out = self.run_main(
             [
@@ -507,7 +507,7 @@ class TestH1CapturePendingWarning(KdCliTestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("PENDING_OVERLAP", out)
         self.assertIn(pending["entry_id"], out)
-        self.assertIn("kd undo --discard-pending --yes", out)
+        self.assertIn("knowledgedock undo --discard-pending --yes", out)
 
     def test_capture_non_intersecting_pending_has_no_warning(self):
         store = self.make_store()
@@ -599,7 +599,7 @@ class TestH2DiscardPendingCli(KdCliTestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("docs/a.md", out)
         self.assertIn("match=post", out)
-        self.assertIn("kd: USAGE_ERROR", out)
+        self.assertIn("knowledgedock: USAGE_ERROR", out)
 
     def test_discard_with_yes_removes_logs_and_unblocks_committed_history(self):
         store = self.make_store()
@@ -2599,12 +2599,12 @@ class TestAdditionalCliLegs(KdCliTestCase):
         self.assertEqual(warning["entry_id"], pending["entry_id"])
         self.assertEqual(warning["files"], ["assets/a/x.svg"])
         self.assertEqual(
-            warning["resolution_paths"], ["kd undo", "kd undo --discard-pending --yes"]
+            warning["resolution_paths"], ["knowledgedock undo", "knowledgedock undo --discard-pending --yes"]
         )
 
 
 class TestCategoryCli(KdCliTestCase):
-    """C1/AC1/AC3：`kd category list|set|remove` 全链、fail-closed 与人类模式输出。"""
+    """C1/AC1/AC3：`knowledgedock category list|set|remove` 全链、fail-closed 与人类模式输出。"""
 
     def category_argv(self, store, *rest):
         return ["category", *rest, "--store-dir", str(store.root), "--json"]
@@ -2755,7 +2755,7 @@ class TestCategoryCli(KdCliTestCase):
                 payload = json.loads(out)
                 self.assertEqual(payload["schema_version"], 1)
                 self.assertEqual(payload["status"], expected_status)
-                self.assertIn("kd doctor", payload["error"])
+                self.assertIn("knowledgedock doctor", payload["error"])
                 self.assertEqual(self.tree(store), before_tree, (content, argv))
                 self.assertEqual(store.categories_path.read_bytes(), before_bytes)
                 self.assertEqual(self.undo_entry_files(store), [])
@@ -2774,7 +2774,7 @@ class TestCategoryCli(KdCliTestCase):
         )
         self.assertEqual(code, 0, out)
         lines = out.splitlines()
-        self.assertTrue(lines[0].startswith("kd: OK"))
+        self.assertTrue(lines[0].startswith("knowledgedock: OK"))
         self.assertIn("  action: set", lines)
         self.assertIn("  category: retrieval-and-algorithms", lines)
         self.assertIn("  label: 信息检索与图算法", lines)
@@ -2858,7 +2858,7 @@ class TestCategoryCli(KdCliTestCase):
                 self.assertEqual(payload["schema_version"], 1)
                 self.assertEqual(payload["status"], "STALE_BASE")
                 self.assertIn("STALE_BASE", payload["error"])
-                self.assertNotIn("kd doctor", payload["error"])
+                self.assertNotIn("knowledgedock doctor", payload["error"])
                 self.assertEqual(
                     store.categories_path.read_text(encoding="utf-8"), replacement
                 )

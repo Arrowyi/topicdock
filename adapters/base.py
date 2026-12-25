@@ -49,6 +49,20 @@ SHARED_RULE_GROUPS = {
 }
 
 
+def delivers_group_rules(group: str, spec: ProductSpec) -> bool:
+    """共享守则组的投递门禁：每产品 spec 决定是否向该组投递守则块。
+
+    - `agents_md`（项目级 AGENTS.md/CLAUDE.md）由 `delivers_project_rule_files` 门控；
+    - `trae_rules`（项目级 .trae/rules）由 `delivers_trae_rule_files` 门控；
+    - 其他组默认投递。
+    """
+    if group == AGENTS_MD_GROUP:
+        return spec.delivers_project_rule_files
+    if group == TRAE_RULES_GROUP:
+        return spec.delivers_trae_rule_files
+    return True
+
+
 def spec_for(ctx=None, spec=None) -> ProductSpec:
     """解析当前操作的 ProductSpec：显式 spec > ctx.spec > 默认 topicdock。"""
     if spec is not None:
@@ -934,37 +948,39 @@ GROK_RULE_FILE = ManagedRuleFile(
     spec=DEFAULT_SPEC,
 )
 _KD_SPEC = PRODUCT_SPECS["knowledgedock"]
-CURSOR_RULE_FILE_KD = ManagedRuleFile(
-    "cursor",
-    (".cursor", "rules"),
-    _KD_SPEC.cursor_rule_filename,
-    _KD_SPEC.cursor_rule_frontmatter,
-    spec=_KD_SPEC,
-)
-GROK_RULE_FILE_KD = ManagedRuleFile(
-    "grok",
-    (".grok", "rules"),
-    _KD_SPEC.grok_rule_filename,
-    spec=_KD_SPEC,
-)
-_CURSOR_RULE_FILES = {
-    DEFAULT_SPEC.tool: CURSOR_RULE_FILE,
-    _KD_SPEC.tool: CURSOR_RULE_FILE_KD,
-}
-_GROK_RULE_FILES = {
-    DEFAULT_SPEC.tool: GROK_RULE_FILE,
-    _KD_SPEC.tool: GROK_RULE_FILE_KD,
-}
+# topicdock 条目保持模块常量身份（tests 钉死 identity）；其余产品按 spec 惰性构建缓存，
+# 使 TEST-ONLY 注入的 synthetic spec（如 legacy 退役机制测试）同样可用。
+_CURSOR_RULE_FILES = {DEFAULT_SPEC.tool: CURSOR_RULE_FILE}
+_GROK_RULE_FILES = {DEFAULT_SPEC.tool: GROK_RULE_FILE}
 
 
 def cursor_rule_file(spec=None) -> ManagedRuleFile:
     spec = spec or DEFAULT_SPEC
-    return _CURSOR_RULE_FILES[spec.tool]
+    rule_file = _CURSOR_RULE_FILES.get(spec.tool)
+    if rule_file is None:
+        rule_file = ManagedRuleFile(
+            "cursor",
+            (".cursor", "rules"),
+            spec.cursor_rule_filename,
+            spec.cursor_rule_frontmatter,
+            spec=spec,
+        )
+        _CURSOR_RULE_FILES[spec.tool] = rule_file
+    return rule_file
 
 
 def grok_rule_file(spec=None) -> ManagedRuleFile:
     spec = spec or DEFAULT_SPEC
-    return _GROK_RULE_FILES[spec.tool]
+    rule_file = _GROK_RULE_FILES.get(spec.tool)
+    if rule_file is None:
+        rule_file = ManagedRuleFile(
+            "grok",
+            (".grok", "rules"),
+            spec.grok_rule_filename,
+            spec=spec,
+        )
+        _GROK_RULE_FILES[spec.tool] = rule_file
+    return rule_file
 
 
 # ---------- Grok CLI config.toml 严格子集解析（3.9/3.10 无 tomllib） ----------
@@ -1605,8 +1621,9 @@ class ClientAdapter(ABC):
         return None
 
     def memory_paths(self, ctx):
-        if self.shared_rule_group:
-            return [rule_file_for_group(self.shared_rule_group, ctx)]
+        spec = spec_for(ctx)
+        if self.shared_rule_group and delivers_group_rules(self.shared_rule_group, spec):
+            return [rule_file_for_group(self.shared_rule_group, ctx, spec)]
         return []
 
     # ----- 探测 -----
@@ -1706,7 +1723,7 @@ class ClientAdapter(ABC):
 
     def rule_delivery(self, ctx=None):
         spec = spec_for(ctx)
-        if self.shared_rule_group:
+        if self.shared_rule_group and delivers_group_rules(self.shared_rule_group, spec):
             return SharedGroupBlockRule(self.shared_rule_group, spec)
         return None
 

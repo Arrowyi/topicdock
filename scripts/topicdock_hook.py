@@ -232,15 +232,15 @@ def _topic_line(item: dict) -> str:
     if not topic_id:
         return ""
     if item.get("state") == "MISSING_OR_MERGED":
-        return f"{topic_id} missing/merged -> td match --recent; remount only if resuming"
+        return f"{topic_id} missing/merged -> topicdock match --recent; remount only if resuming"
     from_head = _safe(item.get("from"), _ID_HOP_RE)
     to_head = _safe(item.get("to"), _ID_HOP_RE)
     if item.get("unverified"):
-        line = f"{topic_id} unverified -> td use {topic_id} --trace auto"
+        line = f"{topic_id} unverified -> topicdock use {topic_id} --trace auto"
     else:
         line = (
             f"{topic_id} advanced {from_head}->{to_head}"
-            f" -> td use {topic_id} --trace auto"
+            f" -> topicdock use {topic_id} --trace auto"
         )
     return line
 

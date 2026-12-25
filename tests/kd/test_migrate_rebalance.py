@@ -3,7 +3,7 @@
 覆盖：AC3（18 篇旧版文档全量迁移、书籍派生、覆盖核对、跳过元数据报告、
 源目录 0 写入；0 边 → 0 书；异常 slug/domain 规范化 + 映射日志；父 store
 存活 pending 日志拒迁矩阵 + --ignore-pending；覆盖核对注入未覆盖单元整单
-拒绝且 0 kd 写入；多父 DAG 伴生归属字典序最小 Hub；显式 --book 与互斥）、
+拒绝且 0 knowledgedock 写入；多父 DAG 伴生归属字典序最小 Hub；显式 --book 与互斥）、
 R1–R4 再平衡规划谓词（>=3 同类 → book 建议、重叠 → merge 建议、R3 split
 计划形态）、doctor --fix-rebind（唯一 k_uid 重绑 + target_slug 更新、歧义
 不搬、外部漂移 STALE_BASE exit 4、undo 还原）。
@@ -370,7 +370,7 @@ class KdMigrateTestCase(unittest.TestCase):
         return state
 
     def store_tree(self, store):
-        """kd store 工作区文件 + undo 条目快照（排除派生 DB / 锁 / .dirty）。"""
+        """knowledgedock store 工作区文件 + undo 条目快照（排除派生 DB / 锁 / .dirty）。"""
         state = {}
         for path in sorted(store.root.rglob("*")):
             rel = path.relative_to(store.root).as_posix()
@@ -616,7 +616,7 @@ class TestMigrateTopicdock(KdMigrateTestCase):
         # 源目录（含父 store 的 k_revs/tombstones）0 写入
         self.assertEqual(self.snapshot_dir(legacy_root), before_source)
 
-        # 18 篇全部为合法原生 kd 文档
+        # 18 篇全部为合法原生 knowledgedock 文档
         scanned, invalid = kd.scan_docs(store)
         self.assertEqual(invalid, [])
         self.assertEqual(len(scanned), 18)
@@ -1273,7 +1273,7 @@ class TestMigrateTopicdock(KdMigrateTestCase):
         self.assertEqual(payload["status"], "INVALID_INPUT")
         self.assertIn("INJECTED-UNCOVERED-UNIT-XYZ", payload["error"])
         self.assertIn("覆盖核对失败", payload["error"])
-        # 整单拒绝：0 kd 写入、0 undo 条目、源目录不变
+        # 整单拒绝：0 knowledgedock 写入、0 undo 条目、源目录不变
         self.assertEqual(self.store_tree(store), before_store)
         self.assertEqual(list(store.undo_dir.glob("*.json")), [])
         self.assertEqual(self.snapshot_dir(legacy_root), before_source)
@@ -1357,7 +1357,7 @@ class TestMigrateTopicdock(KdMigrateTestCase):
             str(store.root),
         ])
         self.assertEqual(code, 0, out)
-        self.assertIn("kd: OK", out)
+        self.assertIn("knowledgedock: OK", out)
         self.assertIn("slug_normalizations:", out)
         self.assertIn("Legacy_Anom -> legacy-anom", out)
         self.assertIn("domain_mapping:", out)

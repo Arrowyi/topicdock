@@ -1,4 +1,4 @@
-# ===================== kd L5: 命令核心（capture / write / book / rename / merge / delete / undo / doctor） =====================
+# ===================== knowledgedock L5: 命令核心（capture / write / book / rename / merge / delete / undo / doctor） =====================
 # 命令层把 M5 的守卫/undo 库层接到 CLI：全部受保护变更经 kd_apply_mutation
 # （锁内守卫优先 → pending → mutate → committed → evict）；`capture <slug>`
 # 为 append-only（0 undo 槽、不受 INTERRUPTED_OP 门控，H1 仅告警）；
@@ -17,7 +17,7 @@ KD_WARN_DANGLING_LINKS = "DANGLING_LINKS"
 KD_WARN_EMPTY_RAW_STUB = "EMPTY_RAW_STUB"
 KD_WARN_LEGACY_HEADING_MARKERS = "LEGACY_HEADING_MARKERS"
 
-KD_UNDO_RESOLUTION_PATHS = ("kd undo", "kd undo --discard-pending --yes")
+KD_UNDO_RESOLUTION_PATHS = ("knowledgedock undo", "knowledgedock undo --discard-pending --yes")
 
 # C4：旧版迁移残留在标题尾部的锚点标记（doctor 只读建议与 write 告警共用；
 # 仅扫非代码块 ATX 标题，经 `_kd_iter_body_lines` 围栏感知分类）。
@@ -646,7 +646,7 @@ def _kd_guard_pending_captures_for(src_slug: str):
             raise KdGuardError(
                 KD_GUARD_PENDING_CAPTURES,
                 f"src {src_slug} 仍有 {count} 条未消费 captures；"
-                "请先 kd write --consume，或显式 --move-captures / --consume",
+                "请先 knowledgedock write --consume，或显式 --move-captures / --consume",
             )
 
     return guard
@@ -661,7 +661,7 @@ def _kd_raise_if_pending_captures(store: KdStore, src_slug: str, move_captures: 
         raise KdGuardError(
             KD_GUARD_PENDING_CAPTURES,
             f"src {src_slug} 仍有 {count} 条未消费 captures；"
-            "请先 kd write --consume，或显式 --move-captures / --consume",
+            "请先 knowledgedock write --consume，或显式 --move-captures / --consume",
         )
 
 
@@ -857,7 +857,7 @@ def _kd_capture_pending_warnings(store: KdStore, slug: str) -> list:
                     f"未解决的 pending undo 条目 {entry['entry_id']} "
                     f"（op={entry.get('op', '')}）涉及 slug {slug} 的命名空间 "
                     f"（{', '.join(hits)}）；capture 仍已追加，请先运行 "
-                    "`kd undo` 或 `kd undo --discard-pending --yes` 解决该 pending 条目"
+                    "`knowledgedock undo` 或 `knowledgedock undo --discard-pending --yes` 解决该 pending 条目"
                 ),
             }
         )
@@ -883,8 +883,8 @@ def _kd_capture_stub_text(slug: str, title, category, k_uid: str) -> str:
 
 
 def cmd_capture(args):
-    """`kd capture <slug> --from-file <md> [--title <t>] [--category <c>]`
-    或 `kd capture --delete <capture_id> [--no-undo] [--ignore-interrupted]`。"""
+    """`knowledgedock capture <slug> --from-file <md> [--title <t>] [--category <c>]`
+    或 `knowledgedock capture --delete <capture_id> [--no-undo] [--ignore-interrupted]`。"""
     store = _kd_resolve_cli_store(args)
     delete_id = getattr(args, "delete", None)
     if delete_id is not None:
@@ -1048,7 +1048,7 @@ def _kd_capture_delete(store: KdStore, capture_id, args):
                     "code": KD_WARN_EMPTY_RAW_STUB,
                     "message": (
                         f"docs/{slug}.md 成为空 raw stub（0 captures、空正文）；"
-                        "可继续 kd capture 补充素材或 kd delete 清理"
+                        "可继续 knowledgedock capture 补充素材或 knowledgedock delete 清理"
                     ),
                 }
             )
@@ -1118,7 +1118,7 @@ def _kd_resolve_consume(store: KdStore, slug: str, consume_arg):
 
 
 def cmd_write(args):
-    """`kd write <slug> --from-file <md> (--base-sha <sha> | --create)
+    """`knowledgedock write <slug> --from-file <md> (--base-sha <sha> | --create)
     [--consume <all|files>] [--allow-shrink] [--no-undo] [--ignore-interrupted]`。"""
     store = _kd_resolve_cli_store(args)
     slug = validate_slug(getattr(args, "slug", None))
@@ -1307,8 +1307,8 @@ def _kd_book_result(store: KdStore, book_id: str, action: str, relpath: str, res
 
 
 def cmd_book(args):
-    """`kd book create <book_id> --from-file <md>` 或
-    `kd book <update|add|reorder|remove|delete> <book_id> [--from-file <md>]
+    """`knowledgedock book create <book_id> --from-file <md>` 或
+    `knowledgedock book <update|add|reorder|remove|delete> <book_id> [--from-file <md>]
     (--base-sha <sha> | --plan-token <tok>) [--dry-run] [--yes]
     [--no-undo] [--ignore-interrupted]`。"""
     store = _kd_resolve_cli_store(args)
@@ -1395,7 +1395,7 @@ def _kd_plan_category_change(store: KdStore, action: str, category: str, label):
         if category not in overrides:
             raise KdNotFoundError(
                 f"{KD_CATEGORIES_JSON} 中不存在分类标签: {category}"
-                "（运行 kd category list 查看）"
+                "（运行 knowledgedock category list 查看）"
             )
         del overrides[category]
     text = kd_render_categories_text(overrides)
@@ -1442,8 +1442,8 @@ def _kd_category_list_payload(store: KdStore, overrides: dict) -> dict:
 
 
 def cmd_category(args):
-    """`kd category list` / `kd category set <category> <label>` /
-    `kd category remove <category>` [--no-undo] [--ignore-interrupted]。
+    """`knowledgedock category list` / `knowledgedock category set <category> <label>` /
+    `knowledgedock category remove <category>` [--no-undo] [--ignore-interrupted]。
 
     list 只读但同样 fail-closed（损坏 / 高版本 categories.json → exit 7 / 6）；
     set/remove 经 `_kd_apply_with_guards`（`prepare` 锁内解析并构造变更）。
@@ -2002,7 +2002,7 @@ def _kd_plan_delete(store: KdStore, slug: str):
 
 
 def cmd_rename(args):
-    """`kd rename <old_slug> <new_slug> [--dry-run] [--yes --plan-token <tok>]
+    """`knowledgedock rename <old_slug> <new_slug> [--dry-run] [--yes --plan-token <tok>]
     [--no-undo] [--ignore-interrupted]`。"""
     store = _kd_resolve_cli_store(args)
     old_slug = validate_slug(getattr(args, "old_slug", None))
@@ -2051,7 +2051,7 @@ def cmd_rename(args):
 
 
 def cmd_merge(args):
-    """`kd merge <src> <dst> --from-file <md> [--move-captures | --consume]
+    """`knowledgedock merge <src> <dst> --from-file <md> [--move-captures | --consume]
     [--dry-run] [--yes --plan-token <tok>] [--no-undo] [--ignore-interrupted]`。"""
     store = _kd_resolve_cli_store(args)
     src_slug = validate_slug(getattr(args, "src_slug", None))
@@ -2120,13 +2120,13 @@ def cmd_merge(args):
 
 
 def cmd_delete(args):
-    """`kd delete <slug> [--dry-run] [--yes --plan-token <tok>]
+    """`knowledgedock delete <slug> [--dry-run] [--yes --plan-token <tok>]
     [--no-undo] [--ignore-interrupted]`。"""
     store = _kd_resolve_cli_store(args)
     target = str(getattr(args, "target", "") or "")
     if target == "index":
         raise KdInvalidInputError(
-            "不能删除保留名 index；派生索引请用 kd index --rebuild"
+            "不能删除保留名 index；派生索引请用 knowledgedock index --rebuild"
         )
     slug = validate_slug(target)
     dry_run = bool(getattr(args, "dry_run", False))
@@ -2175,7 +2175,7 @@ def cmd_delete(args):
 
 
 def cmd_undo(args):
-    """`kd undo [--force | --discard-pending [--yes]]`。"""
+    """`knowledgedock undo [--force | --discard-pending [--yes]]`。"""
     store = _kd_resolve_cli_store(args)
     force = bool(getattr(args, "force", False))
     discard = bool(getattr(args, "discard_pending", False))
@@ -2281,7 +2281,7 @@ def _kd_doctor_unbooked_clusters(docs, books) -> list:
 
 
 def cmd_doctor(args):
-    """`kd doctor [--json]`：只读诊断（dangling_links / orphan_captures /
+    """`knowledgedock doctor [--json]`：只读诊断（dangling_links / orphan_captures /
     degenerate_books / oversized_docs / invalid_files / interrupted_ops /
     sync_conflicts；另附只读建议 legacy_heading_markers / unbooked_clusters，
     不影响 `clean`；损坏/高版本 `categories.json` 计入 invalid_files）；

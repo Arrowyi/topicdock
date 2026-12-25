@@ -6,7 +6,7 @@
   唯一注入项是构建期生成的 `SHARED_SLICE_SHA = "<hex64>"` 赋值行（不参与哈希）。
 - 产物为生成文件（gitignore），禁止手改；语法自检通过才落盘（失败不替换产物）。
 - `--check` 只按字节比对产物与分片，不落盘（漂移时退出码 1）。
-- `--tool all`（默认）跳过 sources 目录缺失的工具（如尚未落地的 knowledgedock）。
+- `--tool all`（默认）跳过 sources 目录缺失的工具（分片目录尚未创建）。
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPTS_DIR.parent
 _SHARED_DIR = _REPO_ROOT / "shared"
 _TOOLS_DIR = _REPO_ROOT / "tools"
-_TOOL_NAMES = ("topicdock", "knowledgedock")
+_TOOL_NAMES = ("topicdock", "knowledgedock", "experiencedock")
 
 
 def shared_paths() -> list[Path]:

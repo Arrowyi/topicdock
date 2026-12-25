@@ -973,7 +973,7 @@ class TestUseCommand(TopicDockTestCase):
             data,
             {
                 "status": "OK", "topic_id": None,
-                "note": "store 尚无主题：先调 td init / 首次 save 建档",
+                "note": "store 尚无主题：先调 topicdock init / 首次 save 建档",
             },
         )
 
@@ -2390,13 +2390,13 @@ GOLDEN_JSON_SHA256 = {
     "save_create_second": "c6441f07b30805e57feb25a63f8149310c337d3787fded78bd6dd9d30ba33844",
     # M4 有意再生成：golden-a 保留显式 artifacts（md text 变化）
     # M5 有意再生成：读面固定返回 artifacts 三态探测 + bound_knowledge
-    # M11 有意再生成：移除 bound_knowledge（知识维迁移至 kd，C1 枚举字段）
+    # M11 有意再生成：移除 bound_knowledge（知识维迁移至 knowledgedock，C1 枚举字段）
     "view": "5d63082b5189bbb2df61858e7eb3020e2a8dbf43f9fbd0371be62fc092369ea3",
     "view_history": "5ad0035905da9b96617c1715e0ca7266cd7702b053b687cca8a80dd471f8feeb",
     "list": "7338926f69789b994a2586cb7486d10823a204549d83f0ce574291b998dbb4d9",
     # M4 有意再生成：artifacts 保留（含 missing 探测）与 md text 变化
     # M5 有意再生成：固定返回 bound_knowledge（probe_knowledge_refs）
-    # M11 有意再生成：移除 bound_knowledge（知识维迁移至 kd，C1 枚举字段）
+    # M11 有意再生成：移除 bound_knowledge（知识维迁移至 knowledgedock，C1 枚举字段）
     "use": "fdcdc44397a913e4913f2610cb619ec6c90c7a3ad4398ee13adcf4312ba07d22",
     # M2 有意再生成：tier/matched_terms/score/recall/hint 新字段集
     # M4 有意再生成：golden-a 的 artifacts 保留与 md text 变化

@@ -80,7 +80,7 @@ def run_cli_json(argv: list[str]) -> tuple[int, dict]:
 
 
 def run_save(store, payload, tmp, *flags):
-    """写载荷文件并调 `td save --json-file`；返回 (退出码, JSON)。"""
+    """写载荷文件并调 `topicdock save --json-file`；返回 (退出码, JSON)。"""
     payload_path = Path(tmp) / "save-payload.json"
     payload_path.write_text(
         json.dumps(payload, ensure_ascii=False), encoding="utf-8"
@@ -93,7 +93,7 @@ def run_save(store, payload, tmp, *flags):
 
 
 def make_store(scope: str = "local") -> Path:
-    """在当前 HOME/cwd 环境下建库（td init），返回 store 绝对路径。"""
+    """在当前 HOME/cwd 环境下建库（topicdock init），返回 store 绝对路径。"""
     code, data = run_cli_json(["init", "--scope", scope, "--json"])
     if code != 0 or data.get("status") != "OK":
         raise AssertionError(f"make_store 失败: exit={code} payload={data!r}")

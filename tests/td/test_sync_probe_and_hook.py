@@ -840,7 +840,7 @@ class TestProbeOutcomes(SyncTestCase):
         self.assertLessEqual(len(text.strip()), 600)
         self.assertNotIn("IGNORE", text)
         self.assertNotIn(injected_title, text)
-        self.assertIn("td use alpha --trace auto", text)
+        self.assertIn("topicdock use alpha --trace auto", text)
 
     def test_up_to_date_emits_zero_bytes(self):
         store = make_store()

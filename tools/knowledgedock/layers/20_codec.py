@@ -1,8 +1,8 @@
-# ===================== kd L2: YAML 子集与 Markdown 编解码（C2） =====================
+# ===================== knowledgedock L2: YAML 子集与 Markdown 编解码（C2） =====================
 
 
 class KdYamlError(KdInvalidInputError):
-    """frontmatter / 正文无法按 kd 的 YAML 子集或结构约定解析（fail-soft 归类）。"""
+    """frontmatter / 正文无法按 knowledgedock 的 YAML 子集或结构约定解析（fail-soft 归类）。"""
 
 
 # ---- slug / category 校验（C2 语法契约，违规定格 INVALID_INPUT） ----
@@ -52,51 +52,51 @@ def kd_parse_categories_labels(text: str) -> dict:
     顶层键必须恰为 `schema_version`（整数 1）与 `labels`（dict）；每个键须
     fullmatch `KD_CATEGORY_RE`；每个值须通过 `kd_validate_category_label`。
     `schema_version` 为整数但不等于 1 → SCHEMA_VERSION；JSON 语法损坏或 schema
-    非法 → INVALID_INPUT。错误信息均指向 `kd doctor`。
+    非法 → INVALID_INPUT。错误信息均指向 `knowledgedock doctor`。
     """
     try:
         data = json.loads(text)
     except ValueError as exc:
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} JSON 语法损坏（{exc}）；运行 kd doctor 查看诊断"
+            f"{KD_CATEGORIES_JSON} JSON 语法损坏（{exc}）；运行 knowledgedock doctor 查看诊断"
         )
     if not isinstance(data, dict):
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} 顶层必须是 JSON 对象；运行 kd doctor 查看诊断"
+            f"{KD_CATEGORIES_JSON} 顶层必须是 JSON 对象；运行 knowledgedock doctor 查看诊断"
         )
     version = data.get("schema_version")
     if isinstance(version, bool) or not isinstance(version, int):
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} 缺少整数 schema_version；运行 kd doctor 查看诊断"
+            f"{KD_CATEGORIES_JSON} 缺少整数 schema_version；运行 knowledgedock doctor 查看诊断"
         )
     if version != KD_CATEGORIES_SCHEMA_VERSION:
         raise KdSchemaVersionError(
             f"{KD_CATEGORIES_JSON} schema_version={version} 不受支持"
-            f"（仅支持 {KD_CATEGORIES_SCHEMA_VERSION}）；运行 kd doctor 查看诊断"
+            f"（仅支持 {KD_CATEGORIES_SCHEMA_VERSION}）；运行 knowledgedock doctor 查看诊断"
         )
     extra_keys = sorted(set(data) - {"schema_version", "labels"})
     if extra_keys:
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} 含未知顶层键 {extra_keys}；运行 kd doctor 查看诊断"
+            f"{KD_CATEGORIES_JSON} 含未知顶层键 {extra_keys}；运行 knowledgedock doctor 查看诊断"
         )
     labels_raw = data.get("labels")
     if not isinstance(labels_raw, dict):
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} 缺少 labels 对象；运行 kd doctor 查看诊断"
+            f"{KD_CATEGORIES_JSON} 缺少 labels 对象；运行 knowledgedock doctor 查看诊断"
         )
     labels = {}
     for key, value in labels_raw.items():
         if not isinstance(key, str) or not KD_CATEGORY_RE.fullmatch(key):
             raise KdInvalidInputError(
                 f"{KD_CATEGORIES_JSON} 分类键违反语法"
-                f" ^[a-z0-9][a-z0-9-]{{0,31}}$: {key!r}；运行 kd doctor 查看诊断"
+                f" ^[a-z0-9][a-z0-9-]{{0,31}}$: {key!r}；运行 knowledgedock doctor 查看诊断"
             )
         try:
             kd_validate_category_label(value)
         except KdInvalidInputError as exc:
             raise KdInvalidInputError(
                 f"{KD_CATEGORIES_JSON} 分类 {key!r} 的标签非法（{exc}）；"
-                "运行 kd doctor 查看诊断"
+                "运行 knowledgedock doctor 查看诊断"
             )
         labels[key] = value
     return {key: labels[key] for key in sorted(labels)}
@@ -116,7 +116,7 @@ def kd_read_categories_snapshot(store: KdStore) -> "tuple[dict, object]":
 
     缺失 → `({}, None)`；同一批 bytes 同时用于解析校验与 SHA 计算（不存在
     「解析 A、另读哈希 B」的竞态窗口）。文件损坏 / schema 非法 → INVALID_INPUT；
-    `schema_version != 1` → SCHEMA_VERSION。供 `kd category list/set/remove`
+    `schema_version != 1` → SCHEMA_VERSION。供 `knowledgedock category list/set/remove`
     共用（set/remove 在排他锁内 prepare 中调用并以该 SHA 作为变更 base）。
     """
     path = store.categories_path
@@ -126,17 +126,17 @@ def kd_read_categories_snapshot(store: KdStore) -> "tuple[dict, object]":
         return {}, None
     except IsADirectoryError:
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} 不是普通文件；运行 kd doctor 查看诊断: {path}"
+            f"{KD_CATEGORIES_JSON} 不是普通文件；运行 knowledgedock doctor 查看诊断: {path}"
         )
     except OSError as exc:
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} 无法读取（{_reason(exc)}）；运行 kd doctor 查看诊断"
+            f"{KD_CATEGORIES_JSON} 无法读取（{_reason(exc)}）；运行 knowledgedock doctor 查看诊断"
         )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise KdInvalidInputError(
-            f"{KD_CATEGORIES_JSON} 不是合法 UTF-8（{exc}）；运行 kd doctor 查看诊断"
+            f"{KD_CATEGORIES_JSON} 不是合法 UTF-8（{exc}）；运行 knowledgedock doctor 查看诊断"
         )
     overrides = kd_parse_categories_labels(text)
     return overrides, hashlib.sha256(raw).hexdigest()
@@ -918,7 +918,7 @@ def scan_captures(store: KdStore):
 
 
 def collect_invalid_files(store: KdStore) -> list:
-    """聚合 docs/ + books/ + captures/ 的 fail-soft 归档项（kd doctor 的
+    """聚合 docs/ + books/ + captures/ 的 fail-soft 归档项（knowledgedock doctor 的
     `invalid_files[]` 数据面；doctor 命令本身属后续里程碑）。"""
     _, doc_invalid = scan_docs(store)
     _, book_invalid = scan_books(store)

@@ -1,4 +1,4 @@
-# ===================== kd L4: 有界滚动 undo 环与受保护变更执行（C3 / D3） =====================
+# ===================== knowledgedock L4: 有界滚动 undo 环与受保护变更执行（C3 / D3） =====================
 # 环位于 `<store>/.kd/undo/`：每个条目一个 JSON 文件 `<entry_id>.json`
 # （entry_id = 16 位微秒时间戳 + 4 位随机 hex，文件名字典序即创建序）。
 # 条目 schema（v1）：
@@ -118,7 +118,7 @@ def kd_undo_committed_entries(store: KdStore) -> list:
 
 
 def kd_undo_interrupted_ops(store: KdStore) -> list:
-    """未决 `pending` 条目摘要（INTERRUPTED_OP 门控与 kd doctor 的 `interrupted_ops` 视图）。
+    """未决 `pending` 条目摘要（INTERRUPTED_OP 门控与 knowledgedock doctor 的 `interrupted_ops` 视图）。
 
     必须在排他 FileLock 内调用（门控判定严格锁内）。只读。
     """
@@ -181,7 +181,7 @@ def _kd_guard_interrupted_op(ctx: KdGuardContext) -> None:
         raise KdGuardError(
             KD_GUARD_INTERRUPTED_OP,
             f"存在未解决的 pending undo 条目: {detail}；"
-            "先运行 kd undo 或 kd undo --discard-pending",
+            "先运行 knowledgedock undo 或 knowledgedock undo --discard-pending",
         )
 
 

@@ -1,6 +1,6 @@
 # Legacy TopicDock Knowledge Format (read-only migration input contract)
 
-This document is the **read-only input contract** for `kd migrate-topicdock` (formerly produced by the retired TopicDock `td k` knowledge dimension). It records the legacy on-disk Markdown syntax exactly as emitted/parsed by the pre-split TopicDock `20_l2_codec.py` KnowledgeCodec: frontmatter keys, ledger-indent section bodies, `典型例证` blocks, relation/origin lines, revision shards, and the tombstone/wrapper artifacts that migration reads but does not reproduce. `kd migrate-topicdock` never writes to the legacy source directory.
+This document is the **read-only input contract** for `knowledgedock migrate-topicdock` (formerly produced by the retired TopicDock `topicdock k` knowledge dimension). It records the legacy on-disk Markdown syntax exactly as emitted/parsed by the pre-split TopicDock `20_l2_codec.py` KnowledgeCodec: frontmatter keys, ledger-indent section bodies, `典型例证` blocks, relation/origin lines, revision shards, and the tombstone/wrapper artifacts that migration reads but does not reproduce. `knowledgedock migrate-topicdock` never writes to the legacy source directory.
 
 ---
 
@@ -17,7 +17,7 @@ This document is the **read-only input contract** for `kd migrate-topicdock` (fo
 - `k_slug`: `^[a-z0-9][a-z0-9-]{0,63}$` (must match the file name).
 - `krev-<oid16>.md`: `head_rev_oid[3:19]` = the 16 lowercase hex characters after the `v1:` prefix.
 - Hop-header extension key `knowledge_refs`: `[{k_uid, k_slug, rev_oid, note}]` — a forward-compatible extension key **not** part of the 13-key `compute_hop_oid` hash. Migration does not consume hop bindings (`origin_topics`/`knowledge_refs` are reported as skipped metadata).
-- `absorbed_uids` / `knowledge_absorbed` / `knowledge_edges` cross-document relations and the legacy DB tables (`knowledge_docs`, `knowledge_edges`, `knowledge_absorbed`, `knowledge_tombstones`, `knowledge_fts`, `topic_knowledge_refs`) are **not** part of the Markdown contract; `kd migrate-topicdock` reads only `knowledge/*.md` plus the parent store's tombstone/pending metadata.
+- `absorbed_uids` / `knowledge_absorbed` / `knowledge_edges` cross-document relations and the legacy DB tables (`knowledge_docs`, `knowledge_edges`, `knowledge_absorbed`, `knowledge_tombstones`, `knowledge_fts`, `topic_knowledge_refs`) are **not** part of the Markdown contract; `knowledgedock migrate-topicdock` reads only `knowledge/*.md` plus the parent store's tombstone/pending metadata.
 
 ---
 
@@ -46,7 +46,7 @@ last_model: "opencode-go/glm-5-3-flash"
 
 | Field | Type / syntax | Semantics |
 | --- | --- | --- |
-| `schema_version` | int (always `1`) | `>1` triggered `UNSUPPORTED_SCHEMA_VERSION` in legacy `td` |
+| `schema_version` | int (always `1`) | `>1` triggered `UNSUPPORTED_SCHEMA_VERSION` in legacy `topicdock` |
 | `k_uid` | JSON string, immutable 32-hex | lineage id (preserved as `k_uid` by migration) |
 | `k_slug` | bare `^[a-z0-9][a-z0-9-]{0,63}$` | must match the file name; invalid legacy slugs are normalized with the original recorded in `legacy_slugs` |
 | `rev_seq` | int, monotonic | revision number; `recover_uid` revival restarted at `max_rev_seq + 1` |
@@ -127,18 +127,18 @@ The Chinese labels above (`知识脉络总纲`, `核心定论 (Summary): `, `章
 - First line: `<!-- topicdock-krev: <canonical-json> -->` — `json.dumps(header, ensure_ascii=False, sort_keys=True, separators=(",", ":"))` with escaping `--` → `-\u002d`, then `<` → `\u003c`, `>` → `\u003e`.
 - Header keys: `v`, `k_uid`, `k_slug`, `rev_seq`, `head_rev_oid`, `base_rev_oid`, `title`, `domain`, `aliases`, `summary`, `valid_for`, `parent_oids`, `ancestor_oids`, `absorbed_uids`, `sec_last_rev`, `updated_at`, `last_actor`, `last_model`, `relations`, `origin_topics`.
 - Followed by `# Knowledge Revision <oid16>` and the complete section set in the same `### [S] (role=…) …` block syntax.
-- Shards were write buffers (GC kept only those referenced by the undo window). `kd migrate-topicdock` does **not** import them and reports `k_revs` in `skipped_metadata`.
+- Shards were write buffers (GC kept only those referenced by the undo window). `knowledgedock migrate-topicdock` does **not** import them and reports `k_revs` in `skipped_metadata`.
 
 ---
 
 ## 5. Shared legacy artifacts read by migration (never modified)
 
 - **Tombstones** (`tombstones/index.json`): `{"v": 1, "tombstones": {uid: entry}}` with each entry exactly `{kind, slug, deleted_at, max_rev_seq, last_rev_oid, covered_oids, absorbed_uids, merged_into_uid}` and `kind ∈ {knowledge, topic}`. Delete-Wins for a legacy doc: `head_rev_oid ∈ covered_oids` or `rev_seq <= max_rev_seq`; a merge entry with non-empty `merged_into_uid` rerouted adoption. Reported as `tombstones` in `skipped_metadata`.
-- **Amend crash-window record** (`.topicdock-amend-pending.json`): topic amends keep `{"hop_id", "expected_sha"}`; a legacy joint Topic+Knowledge amend (or standalone `td k save --amend`) appended `"k_entries": [{"k_slug", "k_uid", "old_rev_oid", "new_rev_oid", "expected_md_sha"}]` (empty `hop_id`/`expected_sha` marked a knowledge-only amend). Only a non-empty `k_entries` makes the record a legacy knowledge journal; stripped `td` relocates it post-commit to `.topicdock-amend-pending-legacy.json` (then `-legacy-2.json`, …).
-- **Deletion crash-window record** (`.topicdock-tombstone-pending.json`, strict `v: 2`): legacy knowledge ops were `k_delete` (`deleted_uids`) and `k_merge` (`dst_k_uid`, `dst_slug`, `new_rev_oid`, `old_dst_md_path`, `old_dst_md`, `old_dst_md_sha`, `new_dst_md_sha`, `new_krev_path`, `created_krev`, `new_krev_sha`, `deleted_uids`, `ledger`, `deferred`); `import_propagate` knowledge plan items are `{kind: "knowledge", uid, slug, action: unlink|quarantine, md_path, expected_md_sha}` (a missing `kind` counted as knowledge). Stripped `td` relocates such journals to `.topicdock-tombstone-pending-legacy.json` (then `-legacy-2.json`, …) before consumption; `-legacy*` names are the surviving pending-journal evidence for migration's C6 refusal predicate.
+- **Amend crash-window record** (`.topicdock-amend-pending.json`): topic amends keep `{"hop_id", "expected_sha"}`; a legacy joint Topic+Knowledge amend (or standalone `topicdock k save --amend`) appended `"k_entries": [{"k_slug", "k_uid", "old_rev_oid", "new_rev_oid", "expected_md_sha"}]` (empty `hop_id`/`expected_sha` marked a knowledge-only amend). Only a non-empty `k_entries` makes the record a legacy knowledge journal; stripped `topicdock` relocates it post-commit to `.topicdock-amend-pending-legacy.json` (then `-legacy-2.json`, …).
+- **Deletion crash-window record** (`.topicdock-tombstone-pending.json`, strict `v: 2`): legacy knowledge ops were `k_delete` (`deleted_uids`) and `k_merge` (`dst_k_uid`, `dst_slug`, `new_rev_oid`, `old_dst_md_path`, `old_dst_md`, `old_dst_md_sha`, `new_dst_md_sha`, `new_krev_path`, `created_krev`, `new_krev_sha`, `deleted_uids`, `ledger`, `deferred`); `import_propagate` knowledge plan items are `{kind: "knowledge", uid, slug, action: unlink|quarantine, md_path, expected_md_sha}` (a missing `kind` counted as knowledge). Stripped `topicdock` relocates such journals to `.topicdock-tombstone-pending-legacy.json` (then `-legacy-2.json`, …) before consumption; `-legacy*` names are the surviving pending-journal evidence for migration's C6 refusal predicate.
 
 ---
 
-## 6. Skipped-metadata inventory reported by `kd migrate-topicdock`
+## 6. Skipped-metadata inventory reported by `knowledgedock migrate-topicdock`
 
 `skipped_metadata` explicitly lists the legacy metadata not carried into the native KnowledgeDock format: `k_revs` (revision shards), `absorbed_uids` (and `knowledge_absorbed` closure), `origin_topics` (frozen topic provenance), and `tombstones` (`kind: "knowledge"` tombstone entries in `tombstones/index.json`). `sec_last_rev` and `last_model` are likewise legacy-only; `aliases` map to `tags`, `domain` maps to a normalized `category`, `relations` become `> [!补充]` `[[target-slug]]` links, and status maps to `curated` by default (`raw` for `--mark-raw` slugs).

@@ -1,4 +1,4 @@
-# ===================== kd L1: store 布局与寻址（C2 / D5） =====================
+# ===================== knowledgedock L1: store 布局与寻址（C2 / D5） =====================
 
 _KD_STATE_PLACEHOLDER_FILES = ("knowledgedock.db", ".dirty", ".lock")
 _KD_STATE_PLACEHOLDER_DIRS = ("undo", "site")
@@ -6,7 +6,7 @@ _KD_STATE_PLACEHOLDER_DIRS = ("undo", "site")
 
 @dataclass
 class KdStore:
-    """已定位的 kd store：根目录 + 约定路径（C2 布局，零 .knowledgedock 嵌套碰撞）。"""
+    """已定位的 knowledgedock store：根目录 + 约定路径（C2 布局，零 .knowledgedock 嵌套碰撞）。"""
 
     root: Path
     source: str = ""
@@ -85,7 +85,7 @@ def _marker_payload(marker_path: Path):
 
 
 def _is_store_root(dir_path: Path) -> bool:
-    """目录是 kd store ⇔ 含 .kd/store.json 且 kind == knowledgedock。"""
+    """目录是 knowledgedock store ⇔ 含 .kd/store.json 且 kind == knowledgedock。"""
     return dir_path.is_dir() and (
         _marker_payload(dir_path / KD_STATE_DIRNAME / KD_MARKER_NAME) is not None
     )

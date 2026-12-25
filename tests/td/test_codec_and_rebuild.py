@@ -1,4 +1,4 @@
-"""M1 测试 —— L1 寻址/锁/原子写 + `td init` + L6 CLI 骨架（tests.test_codec_and_rebuild）。"""
+"""M1 测试 —— L1 寻址/锁/原子写 + `topicdock init` + L6 CLI 骨架（tests.test_codec_and_rebuild）。"""
 
 from __future__ import annotations
 
@@ -150,7 +150,7 @@ class TestResolveStore(TopicDockTestCase):
         self.assertIsNone(resolve_store(None, None))
 
 
-# ---------- 2. td init ----------
+# ---------- 2. topicdock init ----------
 
 class TestInit(TopicDockTestCase):
     def _assert_store_layout(self, store: Path) -> None:

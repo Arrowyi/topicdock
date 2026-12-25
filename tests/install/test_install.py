@@ -2,7 +2,7 @@
 ~/.cursor/skills、grok 全局 ~/.grok/skills、codex 项目级 <cwd>/.agents/skills、
 trae/trae-cn 全局根）、哨兵块幂等、按记忆文件定义的 uninstall 归属（AGENTS.md 由
 opencode/codex 跨 client 探测 / CLAUDE.md 仅 claude / trae_rules 共享规则探测 /
-cursor、grok 用户级全局规则文件 + cursor↔grok 去重）、引擎执行位、全局库自动初始化、td 链接、自动
+cursor、grok 用户级全局规则文件 + cursor↔grok 去重）、引擎执行位、全局库自动初始化、topicdock 链接、自动
 build、/topicdock 命令模板（claude/opencode/trae/trae-cn；cursor 已下线，含哨兵的
 遗留文件在安装/卸载时自动清理，codex 无）、TRAE hooks.json 幂等合并、
 managed-hooks.json 清单与注册表驱动的多客户端 flag、OpenCode V2 薄插件
@@ -10,13 +10,17 @@ managed-hooks.json 清单与注册表驱动的多客户端 flag、OpenCode V2 �
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -55,6 +59,30 @@ KD_SKILL_DIR_FILES = (
     "references/legacy-topicdock-format.md",
     "scripts/knowledgedock.py",
 )
+
+ED_SENTINEL_BEGIN = "<!-- experiencedock:begin -->"
+ED_SENTINEL_END = "<!-- experiencedock:end -->"
+ED_COMMAND_SENTINEL = "<!-- experiencedock:command-managed -->"
+ED_RULE_MANAGED_SENTINEL = "<!-- experiencedock:rule-managed -->"
+ED_PLUGIN_SENTINEL = "// experiencedock:plugin-managed"
+ED_MAP_SENTINEL = "<!-- experiencedock:map-managed -->"
+ED_SKILL_DIR_FILES = (
+    "SKILL.md",
+    "references/ed-cli-contract.md",
+    "scripts/experiencedock.py",
+    "scripts/experiencedock_hook.py",
+)
+ED_TEMPLATE = (
+    _REPO_ROOT / "tools" / "experiencedock" / "templates" / "experiencedock-command.md"
+)
+ED_MAP_REGISTRY = "experiencedock-managed-maps.json"
+ED_HOOKS_MANIFEST = "experiencedock-managed-hooks.json"
+# D2：`ed` 短名在本机与 /bin/ed 冲突被拒——ed 资产全程使用全称 `experiencedock`。
+# 模式钉死两类调用形态：`ed <子命令字母>`（词边界 + 空格）与裸别名 `` `ed` ``。
+# 合法词（red/used/based 等字母前缀）与路径片段（ed-cli-contract.md、.ed/）不匹配。
+ED_SHORT_NAME_INVOKE_RE = re.compile(r"(?<![a-z0-9-])ed (?=[a-z])")
+ED_SHORT_NAME_ALIAS_RE = re.compile(r"`ed`")
+ED_REFERENCE_BASENAME = "ed-cli-contract.md"
 
 
 def _snapshot_tree(root: Path, dest: Path | None = None) -> dict:
@@ -215,9 +243,9 @@ class InstallLayoutTestCase(TopicDockTestCase):
         self.assertIn("- **TopicDock Read (Mount)**:", text)
         self.assertIn("- **TopicDock Trace (Lineage)**:", text)
         self.assertIn("- **TopicDock Write (Distill)**:", text)
-        self.assertIn("td exit codes: 0=OK", text)
+        self.assertIn("topicdock exit codes: 0=OK", text)
         self.assertIn("- **Invoke**: `python3", text)
-        self.assertIn("- **Exit codes**: td exit codes:", text)
+        self.assertIn("- **Exit codes**: topicdock exit codes:", text)
         self.assertIn("scripts/topicdock.py", text)
 
 
@@ -394,7 +422,7 @@ class TestUninstall(InstallLayoutTestCase):
     def test_uninstall_reverses_all(self):
         for client in ("claude", "opencode", "cursor", "codex"):
             self.assertEqual(run_install("--client", client).returncode, 0)
-        self.assertTrue((self.home_dir / ".local" / "bin" / "td").is_symlink())
+        self.assertTrue((self.home_dir / ".local" / "bin" / "topicdock").is_symlink())
         for client in ("claude", "opencode", "cursor", "codex"):
             self.assertEqual(run_install("--client", client, "--uninstall").returncode, 0)
         for client in ("claude", "opencode", "cursor", "codex"):
@@ -404,7 +432,7 @@ class TestUninstall(InstallLayoutTestCase):
             self.assertNotIn(SENTINEL_BEGIN, text)
             self.assertNotIn(SENTINEL_END, text)
         self.assertFalse(self._cursor_rule().exists(), "未改动的 cursor 规则文件卸载后应删除")
-        self.assertFalse((self.home_dir / ".local" / "bin" / "td").exists())
+        self.assertFalse((self.home_dir / ".local" / "bin" / "topicdock").exists())
 
     def test_uninstall_keeps_other_memory_content(self):
         original = self._seed_memory("opencode")
@@ -458,7 +486,7 @@ class TestUninstall(InstallLayoutTestCase):
 class TestTdSymlink(InstallLayoutTestCase):
     def test_symlink_points_to_installed_engine(self):
         self.assertEqual(run_install("--client", "claude").returncode, 0)
-        link = self.home_dir / ".local" / "bin" / "td"
+        link = self.home_dir / ".local" / "bin" / "topicdock"
         self.assertTrue(link.is_symlink())
         target = Path(os.readlink(link))
         self.assertEqual(
@@ -475,7 +503,7 @@ class TestTdSymlink(InstallLayoutTestCase):
         finally:
             os.chmod(bin_dir, 0o755)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("alias td=", proc.stdout)
+        self.assertIn("alias topicdock=", proc.stdout)
 
 
 class TestAutoBuild(InstallLayoutTestCase):
@@ -514,7 +542,7 @@ class TestCommandTemplate(InstallLayoutTestCase):
         self.assertEqual(lines[closing + 1], COMMAND_SENTINEL)
         # 关键契约元素：$ARGUMENTS 参数判断、无参引导、列表列序、操作提示
         self.assertIn("$ARGUMENTS", text)
-        self.assertIn("td use", text)
+        self.assertIn("topicdock use", text)
         self.assertIn("序号 | 标题 | id | 更新时间", text)
         self.assertIn("删 <序号>", text)
         # 合并零提及
@@ -526,11 +554,11 @@ class TestCommandTemplate(InstallLayoutTestCase):
         text = self.TEMPLATE_TEXT
         for needle in (
             "knowledge-subspace branches",
-            "td k list",
-            "td k use",
-            "td k view",
-            "td k match",
-            "td k delete",
+            "topicdock k list",
+            "topicdock k use",
+            "topicdock k view",
+            "topicdock k match",
+            "topicdock k delete",
             "`看 <序号>`",
             "`聊 <序号>`",
             "知识库共 N 篇常青教程",
@@ -538,8 +566,8 @@ class TestCommandTemplate(InstallLayoutTestCase):
         ):
             self.assertNotIn(needle, text)
         # 主题分支仍在
-        self.assertIn("`td use <id|序号> --trace auto`", text)
-        self.assertIn("Call `td use` (without arguments)", text)
+        self.assertIn("`topicdock use <id|序号> --trace auto`", text)
+        self.assertIn("Call `topicdock use` (without arguments)", text)
         self.assertIn("序号 | 标题 | id | 更新时间", text)
         self.assertIn("删 <序号>", text)
 
@@ -554,7 +582,7 @@ class TestCommandTemplate(InstallLayoutTestCase):
     def test_command_reinstall_is_idempotent_overwrite(self):
         self.assertEqual(run_install("--client", "claude").returncode, 0)
         path = self._command_path("claude")
-        corrupted = path.read_text(encoding="utf-8").replace("td use", "stale/old-flow")
+        corrupted = path.read_text(encoding="utf-8").replace("topicdock use", "stale/old-flow")
         path.write_text(corrupted, encoding="utf-8")
         self.assertEqual(run_install("--client", "claude").returncode, 0)
         self._assert_command_template("claude")  # 内容恢复为最新模板（含哨兵恰一处）
@@ -619,12 +647,12 @@ class TestSkillMdKnowledgeRules(unittest.TestCase):
     def test_knowledge_dimension_stripped_and_anchors_intact(self):
         text = _SKILL_MD.read_text(encoding="utf-8")
         for needle in (
-            "td k",
+            "topicdock k",
             "bound_knowledge",
             "Knowledge dimension",
             "Knowledge-dimension",
             "14 top-level",
-            "7 `td k`",
+            "7 `topicdock k`",
             "Integral coherent reading iron rule",
             "Section-patch role provenance",
             "Term/Acronym (English full name",
@@ -664,7 +692,7 @@ class TestSkillMdKnowledgeRules(unittest.TestCase):
             self.assertEqual(sum(1 for rule in rules if rule.startswith(prefix)), 1)
         block = mod._guideline_block(Path("/tmp/td/scripts/topicdock.py"))
         self.assertIn("13 top-level subcommands", block)
-        self.assertNotIn("td k", block)
+        self.assertNotIn("topicdock k", block)
         self.assertNotIn("14 top-level", block)
 
 
@@ -678,7 +706,7 @@ class TestEngineExecutable(InstallLayoutTestCase):
 
 
 class TestGlobalStoreInit(InstallLayoutTestCase):
-    """无 --dest 安装后自动 td init --scope global；--dest 跳过；卸载不删库。"""
+    """无 --dest 安装后自动 topicdock init --scope global；--dest 跳过；卸载不删库。"""
 
     def _meta_path(self) -> Path:
         return self.home_dir / ".topicdock" / ".topicdock-meta.json"
@@ -1282,6 +1310,18 @@ class TestTraeHooksJson(InstallLayoutTestCase):
             and "--managed-by topicdock" in item["command"]
         ]
 
+    @staticmethod
+    def _group_managed_by(group, product: str) -> bool:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+            return False
+        marker = "--managed-by " + product
+        return any(
+            isinstance(item, dict)
+            and isinstance(item.get("command"), str)
+            and marker in item["command"]
+            for item in group["hooks"]
+        )
+
     def _assert_group_schema(self, groups):
         """TRAE 文档化结构：事件数组元素是组；组的 `hooks` 是非空命令项数组。"""
         self.assertTrue(groups, "事件数组不得为空")
@@ -1305,9 +1345,14 @@ class TestTraeHooksJson(InstallLayoutTestCase):
         self.assertTrue(data["extra"])
         session = data["hooks"]["SessionStart"]
         self._assert_group_schema(session)
-        # 外来组（含 matcher/timeout）+ 本工具新组；旧扁平受管项已迁移移除
-        self.assertEqual(len(session), 2)
+        # 外来组（含 matcher/timeout）+ 每产品各自的新组；旧扁平受管项已迁移移除
+        self.assertGreaterEqual(len(session), 2)
         self.assertEqual(session[0], self._FOREIGN_SESSION)
+        td_groups = [g for g in session if self._group_managed_by(g, "topicdock")]
+        ed_groups = [g for g in session if self._group_managed_by(g, "experiencedock")]
+        self.assertEqual(len(td_groups), 1)
+        self.assertEqual(len(ed_groups), 1)
+        self.assertEqual(len(session), len(td_groups) + len(ed_groups) + 1)
         managed = self._managed_commands(session)
         self.assertEqual(len(managed), 1)
         self.assertIn("session-start", managed[0])
@@ -1319,6 +1364,12 @@ class TestTraeHooksJson(InstallLayoutTestCase):
 
         prompt = data["hooks"]["UserPromptSubmit"]
         self._assert_group_schema(prompt)
+        prompt_td = [g for g in prompt if self._group_managed_by(g, "topicdock")]
+        prompt_ed = [g for g in prompt if self._group_managed_by(g, "experiencedock")]
+        # 精确分解：种子为空列表 → 只有 topicdock + ed 各一组，绝无外来/多余组
+        self.assertEqual(len(prompt), len(prompt_td) + len(prompt_ed) + 0)
+        self.assertEqual(len(prompt_td), 1)
+        self.assertEqual(len(prompt_ed), 1)
         prompt_managed = self._managed_commands(prompt)
         self.assertEqual(len(prompt_managed), 1)
         self.assertIn("prompt-submit", prompt_managed[0])
@@ -1329,9 +1380,21 @@ class TestTraeHooksJson(InstallLayoutTestCase):
         self.assertEqual(run_install("--client", "trae").returncode, 0)
         again = json.loads(path.read_text(encoding="utf-8"))
         self._assert_group_schema(again["hooks"]["SessionStart"])
-        self.assertEqual(len(again["hooks"]["SessionStart"]), 2)
         self.assertEqual(len(self._managed_commands(again["hooks"]["SessionStart"])), 1)
-        self.assertEqual(len(again["hooks"]["UserPromptSubmit"]), 1)
+        again_prompt = again["hooks"]["UserPromptSubmit"]
+        # 精确分解（幂等重装后同样只 topicdock + ed 各一组）
+        again_prompt_td = [
+            g for g in again_prompt if self._group_managed_by(g, "topicdock")
+        ]
+        again_prompt_ed = [
+            g for g in again_prompt if self._group_managed_by(g, "experiencedock")
+        ]
+        self.assertEqual(
+            len(again_prompt), len(again_prompt_td) + len(again_prompt_ed) + 0
+        )
+        self.assertEqual(len(again_prompt_td), 1)
+        self.assertEqual(len(again_prompt_ed), 1)
+        self.assertEqual(len(self._managed_commands(again_prompt)), 1)
 
         self.assertEqual(run_install("--client", "trae", "--uninstall").returncode, 0)
         final = json.loads(path.read_text(encoding="utf-8"))
@@ -1926,7 +1989,7 @@ assert.strictEqual(appendPointer("hello", ""), "hello");
 assert.strictEqual(appendPointer("hello", " \\n\\t "), "hello");
 assert.strictEqual(appendPointer("hello", null), "hello");
 // 非空 ≤600 → 追加指针块（钩子自身输出自带 [TopicDock sync] 前缀）
-const pointer = "[TopicDock sync] alpha advanced -> td use alpha";
+const pointer = "[TopicDock sync] alpha advanced -> topicdock use alpha";
 assert.strictEqual(appendPointer("hello", pointer + "\\n"), "hello\\n\\n" + pointer);
 // >600（钩子自身会封顶；此处为防御性输入）→ 原样，绝不注入超限字节
 assert.strictEqual(appendPointer("p", "x".repeat(601)), "p");
@@ -1952,7 +2015,7 @@ import mod from "./plugin/index.js";
 const pyBin = process.env.TOPICDOCK_TEST_PY;
 assert.ok(pyBin, "TOPICDOCK_TEST_PY missing");
 const stage = process.cwd();
-const pointer = "[TopicDock sync] alpha advanced -> td use alpha";
+const pointer = "[TopicDock sync] alpha advanced -> topicdock use alpha";
 const markerPath = join(stage, "marker.txt");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -2216,7 +2279,7 @@ class TestOpenCodePlugin(InstallLayoutTestCase):
     def test_prompt_hook_async_settlement_via_node(self):
         """桩 ctx 驱动完整 prompt 钩子：settle 时序 + fail-open + 子会话跳过。"""
         node, stage = self._stage_node_plugin()
-        pointer = "[TopicDock sync] alpha advanced -> td use alpha"
+        pointer = "[TopicDock sync] alpha advanced -> topicdock use alpha"
         stubs = {
             "pointer": f"import time; time.sleep(0.05)\nprint({pointer!r})\n",
             "empty": "pass\n",
@@ -3622,35 +3685,60 @@ class ProductSpecInstallBase(InstallLayoutTestCase):
             for relpath in ("trae/hooks.json", "trae-cn/hooks.json", "managed-hooks.json"):
                 path = dest / relpath
                 if path.is_file():
-                    hooks[relpath] = path.read_bytes().replace(
-                        str(dest).encode(), b"<DEST>"
-                    )
+                    if relpath.endswith("hooks.json"):
+                        # 共享 hooks.json 由多产品共存：仅保留本产品受管项与外来项后
+                        # 重序列化，使逐字节快照不受第三产品条目影响（断言不变弱）。
+                        hooks[relpath] = self._normalize_shared_hooks(path, spec, dest)
+                    else:
+                        hooks[relpath] = path.read_bytes().replace(
+                            str(dest).encode(), b"<DEST>"
+                        )
             plugin = dest / "opencode" / "plugins" / spec.managed_by
             hooks["plugin"] = _snapshot_tree(plugin, dest)
             snapshot["hooks"] = hooks
         return snapshot
 
+    @staticmethod
+    def _normalize_shared_hooks(path: Path, spec, dest: Path) -> bytes:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        marker = "--managed-by " + spec.managed_by
+
+        def keep_item(item) -> bool:
+            command = item.get("command") if isinstance(item, dict) else None
+            return not (
+                isinstance(command, str)
+                and "--managed-by " in command
+                and marker not in command
+            )
+
+        hooks = data.get("hooks")
+        if isinstance(hooks, dict):
+            for event in list(hooks):
+                entries = hooks[event]
+                if not isinstance(entries, list):
+                    continue
+                kept = []
+                for element in entries:
+                    if isinstance(element, dict) and isinstance(element.get("hooks"), list):
+                        inner = [item for item in element["hooks"] if keep_item(item)]
+                        if inner:
+                            group = dict(element)
+                            group["hooks"] = inner
+                            kept.append(group)
+                    elif keep_item(element):
+                        kept.append(element)
+                if kept:
+                    hooks[event] = kept
+                else:
+                    del hooks[event]
+            data["hooks"] = hooks
+        text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        return text.replace(str(dest), "<DEST>").encode("utf-8")
+
     def _shared_file_bytes(self, root: Path, relpath: str, dest: Path) -> bytes:
         path = root / relpath
         data = path.read_bytes() if path.is_file() else b""
         return data.replace(str(dest).encode(), b"<DEST>")
-
-    def _assert_kd_installed_state(self, dest: Path, clients, present: bool) -> None:
-        for client in clients:
-            marker = dest / client / ".knowledgedock-installed"
-            if present:
-                self.assertTrue(marker.is_file(), f"{client} 应存在 kd 标记")
-            else:
-                self.assertFalse(marker.exists(), f"{client} kd 标记应清理")
-        tree = dest / "knowledgedock"
-        if present:
-            self.assertTrue((tree / "SKILL.md").is_file())
-        else:
-            self.assertFalse(tree.exists())
-
-
-class TestProductSpecContract(ProductSpecInstallBase):
-    """ProductSpec 字段契约、kd 唤醒锚点/哨兵与资产路径。"""
 
     def _fresh_install_module(self):
         spec = importlib.util.spec_from_file_location(
@@ -3660,68 +3748,157 @@ class TestProductSpecContract(ProductSpecInstallBase):
         spec.loader.exec_module(mod)
         return mod
 
+    def _assert_kd_installed_state(self, dest: Path, clients, present: bool) -> None:
+        for client in clients:
+            marker = dest / client / ".knowledgedock-installed"
+            if present:
+                self.assertTrue(marker.is_file(), f"{client} 应存在 knowledgedock 标记")
+            else:
+                self.assertFalse(marker.exists(), f"{client} knowledgedock 标记应清理")
+        tree = dest / "knowledgedock"
+        if present:
+            self.assertTrue((tree / "SKILL.md").is_file())
+        else:
+            self.assertFalse(tree.exists())
+
+
+class TestProductSpecContract(ProductSpecInstallBase):
+    """ProductSpec 字段契约、knowledgedock 唤醒锚点/哨兵与资产路径。"""
+
     def test_product_spec_contract_fields(self):
         from adapters.product import PRODUCT_SPECS, PRODUCT_NAMES
 
-        self.assertEqual(set(PRODUCT_NAMES), {"topicdock", "knowledgedock"})
-        td = PRODUCT_SPECS["topicdock"]
-        kd = PRODUCT_SPECS["knowledgedock"]
-        self.assertEqual((td.command, kd.command), ("td", "kd"))
-        self.assertEqual((td.skill_dir_name, kd.skill_dir_name), ("topicdock", "knowledgedock"))
-        self.assertEqual(td.tool, "topicdock")
-        self.assertEqual(kd.tool, "knowledgedock")
-        self.assertEqual(td.skill_md, _SKILL_MD)
-        self.assertEqual(td.template_path, _TEMPLATE)
-        self.assertEqual(kd.skill_md, _REPO_ROOT / "tools" / "knowledgedock" / "SKILL.md")
-        self.assertEqual(kd.references_dir, _REPO_ROOT / "tools" / "knowledgedock" / "references")
-        self.assertEqual(kd.template_path, _REPO_ROOT / "tools" / "knowledgedock" / "templates" / "knowledgedock-command.md")
-        self.assertEqual(kd.engine_path, _REPO_ROOT / "scripts" / "knowledgedock.py")
-        self.assertEqual(kd.engine_script_name, "knowledgedock.py")
-        self.assertTrue(td.skill_md.is_file() and kd.skill_md.is_file())
-        self.assertTrue(td.references_dir.is_dir() and kd.references_dir.is_dir())
+        self.assertEqual(
+            set(PRODUCT_NAMES), {"topicdock", "knowledgedock", "experiencedock"}
+        )
+        topicdock = PRODUCT_SPECS["topicdock"]
+        knowledgedock = PRODUCT_SPECS["knowledgedock"]
+        ed = PRODUCT_SPECS["experiencedock"]
+        self.assertEqual((topicdock.command, knowledgedock.command), ("topicdock", "knowledgedock"))
+        self.assertEqual(ed.command, "experiencedock")
+        self.assertEqual(
+            (topicdock.skill_dir_name, knowledgedock.skill_dir_name, ed.skill_dir_name),
+            ("topicdock", "knowledgedock", "experiencedock"),
+        )
+        self.assertEqual(topicdock.tool, "topicdock")
+        self.assertEqual(knowledgedock.tool, "knowledgedock")
+        self.assertEqual(ed.tool, "experiencedock")
+        self.assertEqual(topicdock.skill_md, _SKILL_MD)
+        self.assertEqual(topicdock.template_path, _TEMPLATE)
+        self.assertEqual(knowledgedock.skill_md, _REPO_ROOT / "tools" / "knowledgedock" / "SKILL.md")
+        self.assertEqual(knowledgedock.references_dir, _REPO_ROOT / "tools" / "knowledgedock" / "references")
+        self.assertEqual(knowledgedock.template_path, _REPO_ROOT / "tools" / "knowledgedock" / "templates" / "knowledgedock-command.md")
+        self.assertEqual(knowledgedock.engine_path, _REPO_ROOT / "scripts" / "knowledgedock.py")
+        self.assertEqual(knowledgedock.engine_script_name, "knowledgedock.py")
+        self.assertTrue(topicdock.skill_md.is_file() and knowledgedock.skill_md.is_file())
+        self.assertTrue(topicdock.references_dir.is_dir() and knowledgedock.references_dir.is_dir())
         # 独立哨兵
-        self.assertEqual(td.sentinel_begin, SENTINEL_BEGIN)
-        self.assertEqual(td.sentinel_end, SENTINEL_END)
-        self.assertEqual(td.command_sentinel, COMMAND_SENTINEL)
-        self.assertEqual(td.rule_managed_sentinel, RULE_MANAGED_SENTINEL)
-        self.assertEqual(kd.sentinel_begin, KD_SENTINEL_BEGIN)
-        self.assertEqual(kd.sentinel_end, KD_SENTINEL_END)
-        self.assertEqual(kd.command_sentinel, KD_COMMAND_SENTINEL)
-        self.assertEqual(kd.rule_managed_sentinel, KD_RULE_MANAGED_SENTINEL)
-        self.assertEqual(kd.managed_by, "knowledgedock")
+        self.assertEqual(topicdock.sentinel_begin, SENTINEL_BEGIN)
+        self.assertEqual(topicdock.sentinel_end, SENTINEL_END)
+        self.assertEqual(topicdock.command_sentinel, COMMAND_SENTINEL)
+        self.assertEqual(topicdock.rule_managed_sentinel, RULE_MANAGED_SENTINEL)
+        self.assertEqual(knowledgedock.sentinel_begin, KD_SENTINEL_BEGIN)
+        self.assertEqual(knowledgedock.sentinel_end, KD_SENTINEL_END)
+        self.assertEqual(knowledgedock.command_sentinel, KD_COMMAND_SENTINEL)
+        self.assertEqual(knowledgedock.rule_managed_sentinel, KD_RULE_MANAGED_SENTINEL)
+        self.assertEqual(knowledgedock.managed_by, "knowledgedock")
         # hooks: 仅 topicdock
-        self.assertTrue(td.installs_hooks)
-        self.assertFalse(kd.installs_hooks)
-        self.assertIsNotNone(td.hook_script_source)
-        self.assertIsNone(kd.hook_script_source)
-        self.assertIsNone(kd.hook_script_name)
+        self.assertTrue(topicdock.installs_hooks)
+        self.assertFalse(knowledgedock.installs_hooks)
+        self.assertIsNotNone(topicdock.hook_script_source)
+        self.assertIsNone(knowledgedock.hook_script_source)
+        self.assertIsNone(knowledgedock.hook_script_name)
         # 规则文件名各自独立
-        self.assertEqual(td.cursor_rule_filename, "topicdock.mdc")
-        self.assertEqual(kd.cursor_rule_filename, "knowledgedock.mdc")
-        self.assertEqual(td.grok_rule_filename, "topicdock.md")
-        self.assertEqual(kd.grok_rule_filename, "knowledgedock.md")
-        self.assertEqual(td.trae_rule_filename, "topicdock.md")
-        self.assertEqual(kd.trae_rule_filename, "knowledgedock.md")
+        self.assertEqual(topicdock.cursor_rule_filename, "topicdock.mdc")
+        self.assertEqual(knowledgedock.cursor_rule_filename, "knowledgedock.mdc")
+        self.assertEqual(topicdock.grok_rule_filename, "topicdock.md")
+        self.assertEqual(knowledgedock.grok_rule_filename, "knowledgedock.md")
+        self.assertEqual(topicdock.trae_rule_filename, "topicdock.md")
+        self.assertEqual(knowledgedock.trae_rule_filename, "knowledgedock.md")
         # 模板哨兵一致
-        self.assertIn(td.command_sentinel, td.template_path.read_text(encoding="utf-8"))
-        self.assertIn(kd.command_sentinel, kd.template_path.read_text(encoding="utf-8"))
+        self.assertIn(topicdock.command_sentinel, topicdock.template_path.read_text(encoding="utf-8"))
+        self.assertIn(knowledgedock.command_sentinel, knowledgedock.template_path.read_text(encoding="utf-8"))
+        self.assertIn(ed.command_sentinel, ed.template_path.read_text(encoding="utf-8"))
+        # ed 产品参数化字段
+        self.assertEqual(ed.sentinel_begin, "<!-- experiencedock:begin -->")
+        self.assertEqual(ed.sentinel_end, "<!-- experiencedock:end -->")
+        self.assertEqual(ed.command_sentinel, "<!-- experiencedock:command-managed -->")
+        self.assertEqual(ed.rule_managed_sentinel, "<!-- experiencedock:rule-managed -->")
+        self.assertEqual(ed.managed_by, "experiencedock")
+        self.assertEqual(ed.display_name, "ExperienceDock")
+        self.assertEqual(ed.store_dir_name, ".experiencedock")
+        self.assertEqual(ed.trae_rule_filename, "experiencedock.md")
+        self.assertEqual(ed.cursor_rule_filename, "experiencedock.mdc")
+        self.assertEqual(ed.grok_rule_filename, "experiencedock.md")
+        self.assertEqual(ed.engine_path, _REPO_ROOT / "scripts" / "experiencedock.py")
+        self.assertEqual(ed.engine_script_name, "experiencedock.py")
+        self.assertEqual(ed.hook_script_name, "experiencedock_hook.py")
+        self.assertEqual(
+            ed.hook_script_source, _REPO_ROOT / "scripts" / "experiencedock_hook.py"
+        )
+        self.assertEqual(
+            ed.skill_md, _REPO_ROOT / "tools" / "experiencedock" / "SKILL.md"
+        )
+        self.assertEqual(
+            ed.template_path,
+            _REPO_ROOT / "tools" / "experiencedock" / "templates"
+            / "experiencedock-command.md",
+        )
+        self.assertEqual(
+            ed.hook_plugin_source_dir,
+            _REPO_ROOT / "adapters" / "opencode_plugin_ed",
+        )
+        self.assertEqual(ed.plugin_sentinel, "// experiencedock:plugin-managed")
+        self.assertTrue(ed.skill_md.is_file() and ed.template_path.is_file())
+        self.assertTrue(ed.references_dir.is_dir())
+        self.assertTrue(ed.hook_plugin_source_dir.is_dir())
+        self.assertTrue((ed.hook_plugin_source_dir / "index.js").is_file())
+        self.assertTrue((ed.hook_plugin_source_dir / "package.json").is_file())
+        self.assertTrue(ed.installs_hooks)
+        self.assertEqual(ed.state_dir_name, "experiencedock")
+        self.assertFalse(ed.runs_watermark_gc)
+        self.assertEqual(ed.legacy_commands, ())
+        self.assertTrue(ed.supports_2b_map)
+        self.assertFalse(ed.delivers_project_rule_files)
+        self.assertTrue(ed.delivers_trae_rule_files)
+        self.assertEqual(ed.retired_legacy_files, ())
+        self.assertEqual(ed.subcommand_summary, "16 top-level subcommands")
+        self.assertEqual(ed.cli_contract_reference, "references/ed-cli-contract.md")
+        self.assertTrue((ed.references_dir / "ed-cli-contract.md").is_file())
+        self.assertIn(
+            "experiencedock exit codes: 0=OK", ed.exit_code_line
+        )
+        # topicdock/kd 参数化字段保持既有行为
+        self.assertEqual(topicdock.state_dir_name, "topicdock")
+        self.assertTrue(topicdock.runs_watermark_gc)
+        self.assertIsNone(knowledgedock.state_dir_name)
+        self.assertFalse(knowledgedock.runs_watermark_gc)
+        self.assertEqual(topicdock.legacy_commands, ("td",))
+        self.assertEqual(knowledgedock.legacy_commands, ("kd",))
+        self.assertFalse(topicdock.supports_2b_map and knowledgedock.supports_2b_map)
+        self.assertTrue(topicdock.delivers_project_rule_files and knowledgedock.delivers_project_rule_files)
+        self.assertTrue(topicdock.delivers_trae_rule_files and knowledgedock.delivers_trae_rule_files)
+        self.assertEqual(
+            (topicdock.plugin_sentinel, knowledgedock.plugin_sentinel),
+            ("// topicdock:plugin-managed", None),
+        )
 
     def test_knowledge_wakeup_anchors_extractable_and_independent_sentinels(self):
         from adapters.product import PRODUCT_SPECS
 
         mod = self._fresh_install_module()
-        kd = PRODUCT_SPECS["knowledgedock"]
-        td = PRODUCT_SPECS["topicdock"]
-        kd_rules = mod._wakeup_rules(kd)
+        knowledgedock = PRODUCT_SPECS["knowledgedock"]
+        topicdock = PRODUCT_SPECS["topicdock"]
+        kd_rules = mod._wakeup_rules(knowledgedock)
         self.assertEqual(len(kd_rules), 3)
-        for prefix in kd.wakeup_anchors:
+        for prefix in knowledgedock.wakeup_anchors:
             self.assertEqual(
                 sum(1 for rule in kd_rules if rule.startswith(prefix)), 1, prefix
             )
         self.assertEqual(kd_rules[0].split("**:", 1)[0], "- **KnowledgeDock Read (Mount)")
         # 设计 C5 收紧护栏：3 行总长 <= 2,200 codepoints（含行首 "- "）
         total_len = sum(len(rule) for rule in kd_rules)
-        self.assertLessEqual(total_len, 2200, f"kd wakeup rules too long: {total_len}")
+        self.assertLessEqual(total_len, 2200, f"knowledgedock wakeup rules too long: {total_len}")
         # 安全护栏子串必须存活在提取出的 3 行中
         joined = "\n".join(kd_rules)
         self.assertIn("Subagents MUST NEVER mutate", joined)
@@ -3729,33 +3906,70 @@ class TestProductSpecContract(ProductSpecInstallBase):
         self.assertIn("Anti-Loss", joined)
         self.assertIn("show-before-consume", joined)
 
-        kd_block = mod._guideline_block(Path("/tmp/kd/scripts/knowledgedock.py"), kd)
+        kd_block = mod._guideline_block(Path("/tmp/kd/scripts/knowledgedock.py"), knowledgedock)
         self.assertIn("## KnowledgeDock Resident Rules (auto-injected by scripts/install.py; do not edit manually)", kd_block)
         self.assertIn(KD_SENTINEL_BEGIN, kd_block)
         self.assertIn(KD_SENTINEL_END, kd_block)
         self.assertIn("18 top-level subcommands", kd_block)
         self.assertIn("references/kd-cli-contract.md", kd_block)
-        self.assertIn("kd exit codes: 0=OK", kd_block)
-        self.assertIn("(alias `kd`)", kd_block)
+        self.assertIn("knowledgedock exit codes: 0=OK", kd_block)
+        self.assertIn("(alias `knowledgedock`)", kd_block)
         self.assertNotIn("<!-- topicdock:", kd_block)
         self.assertNotIn("TopicDock", kd_block)
 
         td_rules = mod._wakeup_rules()
         self.assertEqual(len(td_rules), 3)
-        for prefix in td.wakeup_anchors:
+        for prefix in topicdock.wakeup_anchors:
             self.assertEqual(
                 sum(1 for rule in td_rules if rule.startswith(prefix)), 1, prefix
             )
         td_block = mod._guideline_block(Path("/tmp/td/scripts/topicdock.py"))
         self.assertIn("13 top-level subcommands", td_block)
         self.assertIn("references/cli-contract.md", td_block)
-        self.assertIn("td exit codes: 0=OK", td_block)
+        self.assertIn("topicdock exit codes: 0=OK", td_block)
         self.assertIn(SENTINEL_BEGIN, td_block)
         self.assertNotIn("<!-- knowledgedock:", td_block)
+
+        # MS9 全名翻转：topicdock 3 行锚点同样受 ≤2,200 收紧护栏约束，
+        # 且压缩后的护栏语义子串必须存活（mirror knowledgedock 的 4 子串钉法）。
+        td_total = sum(len(rule) for rule in td_rules)
+        self.assertLessEqual(td_total, 2200, f"topicdock wakeup rules too long: {td_total}")
+        td_joined = "\n".join(td_rules)
+        self.assertIn("never mount evidence", td_joined, "match 仅定位语义")
+        self.assertIn("0 redundant DB lookups", td_joined, "挂载后 0 重复查库")
+        self.assertIn("Subagents MUST NEVER call", td_joined, "子代理禁调用")
+        self.assertIn("top-level primary Agent", td_joined, "仅顶层主 Agent 沉淀")
+
+        # 三产品锚点预算合并断言（ed 的独立详测见 TestExperienceDockSkillAssets）
+        ed = PRODUCT_SPECS["experiencedock"]
+        ed_rules = mod._wakeup_rules(ed)
+        for name, rules in (
+            ("topicdock", td_rules),
+            ("knowledgedock", kd_rules),
+            ("experiencedock", ed_rules),
+        ):
+            total = sum(len(rule) for rule in rules)
+            self.assertLessEqual(total, 2200, f"{name} wakeup rules too long: {total}")
+            self.assertEqual(len(rules), 3, name)
 
 
 class TestToolFlagClientMatrix(ProductSpecInstallBase):
     """AC14：`--tool X` × `{Cursor only, Grok only, Cursor+Grok}` 双向字节隔离。"""
+
+    def test_resolve_state_dir_per_spec_pins_and_kd_none_fallback(self):
+        mod = self._fresh_install_module()
+        from adapters.product import PRODUCT_SPECS
+
+        topicdock = PRODUCT_SPECS["topicdock"]
+        knowledgedock = PRODUCT_SPECS["knowledgedock"]
+        ed = PRODUCT_SPECS["experiencedock"]
+        state_home = Path(os.environ["XDG_STATE_HOME"])
+        self.assertEqual(mod.resolve_state_dir(topicdock), state_home / "topicdock")
+        self.assertEqual(mod.resolve_state_dir(ed), state_home / "experiencedock")
+        # knowledgedock 边界（state_dir_name=None）：fail-safe 回落默认产品 topicdock 根，
+        # 与无参调用同根——绝不静默重定向到别的目录。
+        self.assertEqual(mod.resolve_state_dir(knowledgedock), mod.resolve_state_dir())
+        self.assertEqual(mod.resolve_state_dir(knowledgedock).name, "topicdock")
 
     _CLIENT_CASES = (
         ("cursor",),
@@ -3784,7 +3998,7 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             self.assertEqual(
                 self._product_dest_snapshot(dest, "topicdock"),
                 td_snapshot,
-                f"安装 kd 不得改动 td 产物: {clients}",
+                f"安装 knowledgedock 不得改动 topicdock 产物: {clients}",
             )
             # per-product cursor<->grok 去重独立
             if "cursor" in clients:
@@ -3807,7 +4021,7 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             self.assertEqual(
                 self._product_dest_snapshot(dest, "topicdock"),
                 td_snapshot,
-                f"卸载 kd 不得改动 td 产物: {clients}",
+                f"卸载 knowledgedock 不得改动 topicdock 产物: {clients}",
             )
             self._assert_kd_installed_state(dest, clients, present=False)
             for relpath in (
@@ -3835,7 +4049,7 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             self.assertEqual(
                 self._product_dest_snapshot(dest, "knowledgedock"),
                 kd_snapshot,
-                f"安装 td 不得改动 kd 产物: {clients}",
+                f"安装 topicdock 不得改动 knowledgedock 产物: {clients}",
             )
             self.assertTrue((dest / "topicdock" / "SKILL.md").is_file())
             self.assertTrue(any(
@@ -3850,7 +4064,7 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             self.assertEqual(
                 self._product_dest_snapshot(dest, "knowledgedock"),
                 kd_snapshot,
-                f"卸载 td 不得改动 kd 产物: {clients}",
+                f"卸载 topicdock 不得改动 knowledgedock 产物: {clients}",
             )
             self.assertFalse((dest / "topicdock").exists())
             for client in clients:
@@ -3865,7 +4079,7 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = run_install("--tool", "all", "--client", "all", "--dest", str(dest_all))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        # --tool all 先 kd 后 td
+        # --tool all 先 knowledgedock 后 topicdock
         out = proc.stdout
         self.assertGreaterEqual(out.find("[knowledgedock]"), 0, out)
         self.assertGreater(out.find("[topicdock]"), out.find("[knowledgedock]"), out)
@@ -3883,7 +4097,7 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             self._product_dest_snapshot(dest_all, "topicdock", include_hooks=True),
             td_only,
         )
-        # 共享守则文件逐字节等于 td-only 夹具（kd 块清理无残留空行）
+        # 共享守则文件逐字节等于 td-only 夹具（knowledgedock 块清理无残留空行）
         for relpath in ("rules/AGENTS.md", "rules/CLAUDE.md"):
             self.assertEqual(
                 self._shared_file_bytes(dest_all, relpath, dest_all),
@@ -3917,18 +4131,18 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             )
             self.assertEqual(proc.returncode, 0, (clients, proc.stderr))
             out = proc.stdout
-            kd_start = out.find("[knowledgedock] KnowledgeDock (kd)")
+            kd_start = out.find("[knowledgedock] KnowledgeDock (knowledgedock)")
             kd_done = out.find("[knowledgedock] KnowledgeDock 安装/升级完成")
-            td_start = out.find("[topicdock] TopicDock (td)")
+            td_start = out.find("[topicdock] TopicDock (topicdock)")
             td_done = out.find("[topicdock] TopicDock 安装/升级完成")
             self.assertGreaterEqual(kd_start, 0, out)
             self.assertGreater(kd_done, kd_start, out)
-            self.assertGreater(td_start, kd_done, f"kd 必须先于 td 完成: {out}")
+            self.assertGreater(td_start, kd_done, f"knowledgedock 必须先于 topicdock 完成: {out}")
             self.assertGreater(td_done, td_start, out)
             self.assertEqual(
                 self._product_dest_snapshot(dest_all, "topicdock"),
                 td_only,
-                f"--tool all 的 td 结果必须等于 td-only 夹具: {clients}",
+                f"--tool all 的 topicdock 结果必须等于 td-only 夹具: {clients}",
             )
             self._assert_kd_installed_state(dest_all, clients, present=True)
 
@@ -3940,7 +4154,7 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             self.assertEqual(
                 self._product_dest_snapshot(dest_all, "topicdock"),
                 td_only,
-                f"从 all 卸 kd 后 td 必须逐字节等于 td-only 夹具: {clients}",
+                f"从 all 卸 knowledgedock 后 topicdock 必须逐字节等于 td-only 夹具: {clients}",
             )
             self._assert_kd_installed_state(dest_all, clients, present=False)
             for relpath in (
@@ -3962,14 +4176,14 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             )
             self.assertEqual(proc.returncode, 1, (clients, proc.stdout + proc.stderr))
             self.assertEqual(blocker.read_text(encoding="utf-8"), "blocked\n")
-            self.assertFalse((dest / "topicdock").exists(), f"kd 失败时不得创建 td 技能树: {clients}")
+            self.assertFalse((dest / "topicdock").exists(), f"knowledgedock 失败时不得创建 topicdock 技能树: {clients}")
             for client in clients:
                 self.assertFalse((dest / client / ".topicdock-installed").exists())
                 self.assertFalse((dest / client / ".knowledgedock-installed").exists())
             self.assertFalse((dest / "cursor" / "rules" / "topicdock.mdc").exists())
             self.assertFalse((dest / "grok" / "rules" / "topicdock.md").exists())
 
-            # 既有 td 安装保持逐字节不变
+            # 既有 topicdock 安装保持逐字节不变
             dest2 = self.tmp_root / f"abort-existing-{index}"
             proc = run_install(
                 "--tool", "topicdock", "--client", client_arg, "--dest", str(dest2)
@@ -4036,7 +4250,9 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             ).returncode,
             0,
         )
-        for client_dir, expected in (("cursor", ["topicdock.mdc"]), ("grok", [])):
+        for client_dir, expected in (
+            ("cursor", ["experiencedock.mdc", "topicdock.mdc"]), ("grok", [])
+        ):
             rules = dest / client_dir / "rules"
             leftovers = sorted(p.name for p in rules.iterdir()) if rules.is_dir() else []
             self.assertEqual(leftovers, expected, client_dir)
@@ -4198,7 +4414,7 @@ class TestUpgradeManifestAndBootstrap(ProductSpecInstallBase):
 
 
 class TestKnowledgeDockDistribution(ProductSpecInstallBase):
-    """kd 资产落位、7 客户端 0 钩子、仅 td 钩子接线。"""
+    """knowledgedock 资产落位、7 客户端 0 钩子、仅 topicdock 钩子接线。"""
 
     def test_knowledgedock_assets_and_zero_hooks_across_all_seven_clients(self):
         dest = self.tmp_root / "kd-all"
@@ -4227,7 +4443,7 @@ class TestKnowledgeDockDistribution(ProductSpecInstallBase):
         kd_template = (
             _REPO_ROOT / "tools" / "knowledgedock" / "templates" / "knowledgedock-command.md"
         ).read_text(encoding="utf-8")
-        # 哨兵位于 frontmatter 之后第一行（与 td 命令模板同一约定）
+        # 哨兵位于 frontmatter 之后第一行（与 topicdock 命令模板同一约定）
         kd_lines = kd_template.splitlines()
         kd_closing = kd_lines.index("---", 1)  # frontmatter 结束行
         self.assertEqual(kd_lines[kd_closing + 1], KD_COMMAND_SENTINEL)
@@ -4246,7 +4462,7 @@ class TestKnowledgeDockDistribution(ProductSpecInstallBase):
         self.assertFalse((dest / "opencode" / "plugins").exists())
         self.assertFalse((dest / "topicdock").exists())
 
-        # 独立哨兵：kd 规则块存在且不含 td 块
+        # 独立哨兵：knowledgedock 规则块存在且不含 topicdock 块
         cursor_rule = dest / "cursor" / "rules" / "knowledgedock.mdc"
         self.assertTrue(cursor_rule.is_file())
         cursor_text = cursor_rule.read_text(encoding="utf-8")
@@ -4264,14 +4480,14 @@ class TestKnowledgeDockDistribution(ProductSpecInstallBase):
             self.assertNotIn(SENTINEL_BEGIN, text, name)
             self.assertEqual(text.count(KD_SENTINEL_BEGIN), 1, name)
 
-        # 升级保留外来文件（kd 目录内）
+        # 升级保留外来文件（knowledgedock 目录内）
         foreign = tree / "references" / "my-kd-notes.md"
-        foreign.write_text("# my kd notes\n", encoding="utf-8")
+        foreign.write_text("# my knowledgedock notes\n", encoding="utf-8")
         proc = run_install(
             "--tool", "knowledgedock", "--client", "all", "--dest", str(dest)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(foreign.read_text(encoding="utf-8"), "# my kd notes\n")
+        self.assertEqual(foreign.read_text(encoding="utf-8"), "# my knowledgedock notes\n")
 
     def test_topicdock_hook_wiring_unchanged_under_tool_all(self):
         dest = self.tmp_root / "all-hooks"
@@ -4311,7 +4527,7 @@ class TestLegacyKnowledgeWarningAndDedup(ProductSpecInstallBase):
         proc = run_install("--tool", "topicdock", "--client", "cursor")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("警告", proc.stdout)
-        self.assertNotIn("kd migrate-topicdock", proc.stdout)
+        self.assertNotIn("knowledgedock migrate-topicdock", proc.stdout)
 
         legacy = self.home_dir / ".topicdock" / "knowledge"
         legacy.mkdir(parents=True, exist_ok=True)
@@ -4320,7 +4536,7 @@ class TestLegacyKnowledgeWarningAndDedup(ProductSpecInstallBase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("警告", proc.stdout)
         self.assertIn("--tool all", proc.stdout)
-        self.assertIn("kd migrate-topicdock", proc.stdout)
+        self.assertIn("knowledgedock migrate-topicdock", proc.stdout)
         self.assertIn(str(legacy), proc.stdout)
         self.assertTrue((self.home_dir / ".cursor" / "skills" / "topicdock" / "SKILL.md").is_file())
 
@@ -4329,7 +4545,7 @@ class TestLegacyKnowledgeWarningAndDedup(ProductSpecInstallBase):
         proc = run_install("--tool", "topicdock", "--client", "cursor")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("警告", proc.stdout)
-        self.assertNotIn("kd migrate-topicdock", proc.stdout)
+        self.assertNotIn("knowledgedock migrate-topicdock", proc.stdout)
 
     def test_cursor_grok_dedup_works_independently_per_product(self):
         dest = self.tmp_root / "dedup-products"
@@ -4353,7 +4569,7 @@ class TestLegacyKnowledgeWarningAndDedup(ProductSpecInstallBase):
         td_cursor_bytes = td_cursor.read_bytes()
         kd_cursor_bytes = kd_cursor.read_bytes()
 
-        # 卸载 kd cursor：kd grok 规则物化；td 规则文件逐字节不变
+        # 卸载 knowledgedock cursor：knowledgedock grok 规则物化；topicdock 规则文件逐字节不变
         proc = run_install(
             "--uninstall", "--tool", "knowledgedock",
             "--client", "cursor", "--dest", str(dest),
@@ -4369,7 +4585,7 @@ class TestLegacyKnowledgeWarningAndDedup(ProductSpecInstallBase):
         self.assertEqual(td_cursor.read_bytes(), td_cursor_bytes)
         self.assertFalse((dest / "grok" / "rules" / "topicdock.md").exists())
 
-        # 卸载 td cursor：td grok 规则物化；kd grok 规则逐字节不变
+        # 卸载 topicdock cursor：topicdock grok 规则物化；knowledgedock grok 规则逐字节不变
         kd_grok_bytes = kd_grok.read_bytes()
         proc = run_install(
             "--uninstall", "--tool", "topicdock",
@@ -4389,8 +4605,8 @@ class TestLegacyKnowledgeWarningAndDedup(ProductSpecInstallBase):
         proc = run_install("--tool", "topicdock", "--client", "cursor")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         bin_dir = self.home_dir / ".local" / "bin"
-        td_link = bin_dir / "td"
-        kd_link = bin_dir / "kd"
+        td_link = bin_dir / "topicdock"
+        kd_link = bin_dir / "knowledgedock"
         self.assertTrue(td_link.is_symlink())
         self.assertFalse(kd_link.exists() or kd_link.is_symlink())
         td_target = os.readlink(td_link)
@@ -4643,6 +4859,1139 @@ class TestDedupMalformedRuleReporting(ProductSpecInstallBase):
             self.assertIn("保留原文件", proc.stdout)
             self.assertNotIn("cursor 规则已移除", proc.stdout, tool)
             self.assertNotIn("已为仍安装的 grok 恢复", proc.stdout, tool)
+
+
+class TestExperienceDockInstallMatrix(ProductSpecInstallBase):
+    """MS7：ed 7 客户端安装矩阵 + DP-1 项目文件不投递 + opencode 插件独立。"""
+
+    def _skill_root(self, client: str) -> Path:
+        return {
+            "claude": self.home_dir / ".claude" / "skills" / "experiencedock",
+            "opencode": self.home_dir / ".config" / "opencode" / "skills" / "experiencedock",
+            "cursor": self.home_dir / ".cursor" / "skills" / "experiencedock",
+            "codex": self.workspace_dir / ".agents" / "skills" / "experiencedock",
+            "trae": self.home_dir / ".trae" / "skills" / "experiencedock",
+            "trae-cn": self.home_dir / ".trae-cn" / "skills" / "experiencedock",
+            "grok": self.home_dir / ".grok" / "skills" / "experiencedock",
+        }[client]
+
+    def test_ed_install_matrix_across_all_seven_clients(self):
+        for index, client in enumerate(ALL_CLIENTS):
+            dest = self.tmp_root / f"ed-matrix-{client}-{index}"
+            # 预置外来内容：claude/codex 的项目守则文件绝不被 ed 触碰
+            foreign_agents = dest / "rules" / "AGENTS.md"
+            foreign_claude = dest / "rules" / "CLAUDE.md"
+            for path, content in (
+                (foreign_agents, "# foreign agents\n"),
+                (foreign_claude, "# foreign claude\n"),
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            td_plugin_keep = dest / "opencode" / "plugins" / "topicdock" / "keep.txt"
+            if client == "opencode":
+                td_plugin_keep.parent.mkdir(parents=True, exist_ok=True)
+                td_plugin_keep.write_text("td plugin stays\n", encoding="utf-8")
+
+            proc = run_install(
+                "--tool", "experiencedock", "--client", client, "--dest", str(dest)
+            )
+            self.assertEqual(proc.returncode, 0, (client, proc.stderr))
+            self.assertTrue((dest / client / ".experiencedock-installed").is_file())
+
+            tree = dest / "experiencedock"
+            for rel in ED_SKILL_DIR_FILES:
+                self.assertTrue((tree / rel).is_file(), f"{client} 缺少 {rel}")
+            self.assertTrue(os.access(tree / "scripts" / "experiencedock.py", os.X_OK))
+            manifest = json.loads(
+                (tree / ".managed-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["tool"], "experiencedock")
+            self.assertEqual(set(manifest["files"]), set(ED_SKILL_DIR_FILES))
+            self.assertFalse((tree / "scripts" / "topicdock.py").exists())
+            self.assertFalse((tree / "scripts" / "knowledgedock.py").exists())
+
+            # 命令模板（claude/opencode/trae/trae-cn）
+            if client in ("claude", "opencode", "trae", "trae-cn"):
+                command = dest / client / "commands" / "experiencedock.md"
+                self.assertEqual(
+                    command.read_text(encoding="utf-8"),
+                    ED_TEMPLATE.read_text(encoding="utf-8"),
+                    client,
+                )
+                self.assertFalse(
+                    (dest / client / "commands" / "topicdock.md").exists(), client
+                )
+
+            # DP-1：项目级守则文件绝不投递（预置外来内容字节不变）
+            self.assertEqual(
+                foreign_agents.read_text(encoding="utf-8"), "# foreign agents\n", client
+            )
+            self.assertEqual(
+                foreign_claude.read_text(encoding="utf-8"), "# foreign claude\n", client
+            )
+            self.assertFalse(
+                (self.workspace_dir / "AGENTS.md").exists(), client
+            )
+            self.assertFalse(
+                (self.workspace_dir / "CLAUDE.md").exists(), client
+            )
+
+            # 全局/项目规则文件
+            if client == "cursor":
+                rule = dest / "cursor" / "rules" / "experiencedock.mdc"
+                text = rule.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("---\n"), client)
+                self.assertIn("alwaysApply: true", text)
+                self.assertIn(ED_RULE_MANAGED_SENTINEL, text)
+                self.assertIn(ED_SENTINEL_BEGIN, text)
+                self.assertIn(ED_SENTINEL_END, text)
+                self.assertIn(
+                    str(dest / "experiencedock" / "scripts" / "experiencedock.py"), text
+                )
+            if client == "grok":
+                rule = dest / "grok" / "rules" / "experiencedock.md"
+                text = rule.read_text(encoding="utf-8")
+                self.assertIn(ED_RULE_MANAGED_SENTINEL, text)
+                self.assertIn(ED_SENTINEL_BEGIN, text)
+            if client in ("trae", "trae-cn"):
+                self.assertIn(
+                    ED_SENTINEL_BEGIN,
+                    (dest / "rules" / "experiencedock.md").read_text(encoding="utf-8"),
+                )
+
+            # 钩子：trae hooks.json 合并 --managed-by experiencedock
+            if client in ("trae", "trae-cn"):
+                hooks = json.loads((dest / client / "hooks.json").read_text(encoding="utf-8"))
+                text = json.dumps(hooks, ensure_ascii=False)
+                self.assertIn("--managed-by experiencedock", text)
+                self.assertIn("experiencedock_hook.py", text)
+                self.assertNotIn("--managed-by topicdock", text)
+
+            # opencode 插件：独立目录，绝不触碰 plugins/topicdock
+            if client == "opencode":
+                plugin = dest / "opencode" / "plugins" / "experiencedock"
+                index_js = (plugin / "index.js").read_text(encoding="utf-8")
+                self.assertTrue(index_js.startswith(ED_PLUGIN_SENTINEL))
+                self.assertIn('id: "experiencedock-probe"', index_js)
+                config = json.loads((plugin / "plugin-config.json").read_text(encoding="utf-8"))
+                self.assertEqual(config["managed_by"], "experiencedock")
+                self.assertIn(
+                    "/experiencedock/scripts/experiencedock_hook.py", config["hook_script"]
+                )
+                package = json.loads((plugin / "package.json").read_text(encoding="utf-8"))
+                self.assertEqual(package["managed_by"], "experiencedock")
+                self.assertEqual(
+                    td_plugin_keep.read_text(encoding="utf-8"), "td plugin stays\n"
+                )
+                self.assertFalse((dest / "opencode" / "plugins" / "topicdock" / "index.js").exists())
+            else:
+                self.assertFalse(
+                    (dest / "opencode" / "plugins" / "experiencedock").exists(), client
+                )
+
+            # ed 状态清单独立（仅钩子客户端写入）；绝不创建 topicdock 兼容名清单
+            self.assertEqual(
+                (dest / ED_HOOKS_MANIFEST).is_file(),
+                client in ("opencode", "trae", "trae-cn"),
+                client,
+            )
+            self.assertFalse((dest / "managed-hooks.json").exists(), client)
+
+            # 对称卸载
+            proc = run_install(
+                "--uninstall", "--tool", "experiencedock",
+                "--client", client, "--dest", str(dest),
+            )
+            self.assertEqual(proc.returncode, 0, (client, proc.stderr))
+            self.assertFalse(tree.exists(), client)
+            self.assertFalse((dest / client / ".experiencedock-installed").exists())
+            self.assertEqual(
+                foreign_agents.read_text(encoding="utf-8"), "# foreign agents\n", client
+            )
+            self.assertEqual(
+                foreign_claude.read_text(encoding="utf-8"), "# foreign claude\n", client
+            )
+            if client == "opencode":
+                self.assertFalse((dest / "opencode" / "plugins" / "experiencedock").exists())
+                self.assertEqual(
+                    td_plugin_keep.read_text(encoding="utf-8"), "td plugin stays\n"
+                )
+            if client == "cursor":
+                self.assertFalse((dest / "cursor" / "rules" / "experiencedock.mdc").exists())
+            if client == "grok":
+                self.assertFalse((dest / "grok" / "rules" / "experiencedock.md").exists())
+
+    def test_ed_install_never_runs_watermark_gc_td_control_gates(self):
+        for tool, expect_kept in (("experiencedock", True), ("topicdock", False)):
+            dest = self.tmp_root / f"gc-gate-{tool}"
+            watermarks = dest / "watermarks"
+            watermarks.mkdir(parents=True)
+            stale = watermarks / ("generic-" + "f" * 16 + ".json")
+            stale.write_text("{}", encoding="utf-8")
+            os.utime(stale, (time.time() - 40 * 24 * 60 * 60,) * 2)
+            proc = run_install("--tool", tool, "--client", "trae", "--dest", str(dest))
+            self.assertEqual(proc.returncode, 0, (tool, proc.stderr))
+            self.assertEqual(
+                stale.exists(), expect_kept,
+                f"{tool} 安装的水位 GC 门禁错误",
+            )
+
+    def _assert_no_ed_residue(self, hooks_path: Path) -> None:
+        """卸载后的共享 hooks.json 原始字节断言（绕过快照归一化的盲区）。"""
+        raw = hooks_path.read_bytes()
+        text = raw.decode("utf-8")
+        self.assertNotIn("--managed-by experiencedock", text)
+        self.assertNotIn("experiencedock_hook.py", text)
+        data = json.loads(text)  # 仍须是合法 JSON
+        td_commands = [
+            item.get("command", "")
+            for event in data.get("hooks", {}).values()
+            for group in event
+            if isinstance(group, dict)
+            for item in group.get("hooks", [])
+            if isinstance(item, dict) and isinstance(item.get("command"), str)
+        ]
+        td_kept = [c for c in td_commands if "--managed-by topicdock" in c]
+        self.assertEqual(len(td_kept), 2, td_kept)
+        self.assertTrue(all("topicdock_hook.py" in c for c in td_kept), td_kept)
+
+    def test_ed_uninstall_leaves_zero_ed_residue_in_raw_trae_hooks_json(self):
+        dest = self.tmp_root / "ed-hook-residue"
+        self.assertEqual(
+            run_install("--tool", "topicdock", "--client", "trae", "--dest", str(dest)).returncode,
+            0,
+        )
+        hooks_path = dest / "trae" / "hooks.json"
+        self.assertTrue(hooks_path.is_file())
+        self._assert_no_ed_residue(hooks_path)  # td-only 基线同样干净
+
+        self.assertEqual(
+            run_install("--tool", "experiencedock", "--client", "trae", "--dest", str(dest)).returncode,
+            0,
+        )
+        merged = hooks_path.read_text(encoding="utf-8")
+        self.assertIn("--managed-by experiencedock", merged)  # 安装侧确曾写入
+        self.assertIn("--managed-by topicdock", merged)
+
+        self.assertEqual(
+            run_install(
+                "--uninstall", "--tool", "experiencedock",
+                "--client", "trae", "--dest", str(dest),
+            ).returncode,
+            0,
+        )
+        self._assert_no_ed_residue(hooks_path)
+
+    def test_ed_hook_manifest_is_namespaced_and_symmetric(self):
+        dest = self.tmp_root / "ed-manifest"
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "opencode,trae", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        manifest = json.loads(
+            (dest / ED_HOOKS_MANIFEST).read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["v"], 1)
+        entries = manifest["hooks"]
+        self.assertEqual({entry["client"] for entry in entries}, {"opencode", "trae"})
+        for entry in entries:
+            self.assertTrue(
+                entry["hook_script_path"].endswith(
+                    "/experiencedock/scripts/experiencedock_hook.py"
+                ),
+                entry,
+            )
+            self.assertNotIn("scripts/topicdock_hook.py", entry["hook_script_path"])
+            self.assertNotIn("knowledgedock", entry["hook_script_path"])
+        self.assertFalse((dest / "managed-hooks.json").exists())
+        proc = run_install(
+            "--uninstall", "--tool", "experiencedock",
+            "--client", "opencode,trae", "--dest", str(dest),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        manifest = json.loads(
+            (dest / ED_HOOKS_MANIFEST).read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["hooks"], [])
+
+    def test_ed_install_on_all_seven_with_td_kd_preinstalled_is_byte_isolated(self):
+        dest = self.tmp_root / "ed-isolation"
+        self.assertEqual(
+            run_install("--tool", "topicdock", "--client", "all", "--dest", str(dest)).returncode,
+            0,
+        )
+        self.assertEqual(
+            run_install("--tool", "knowledgedock", "--client", "all", "--dest", str(dest)).returncode,
+            0,
+        )
+        td_before = self._product_dest_snapshot(dest, "topicdock", include_hooks=True)
+        kd_before = self._product_dest_snapshot(dest, "knowledgedock")
+        td_hooks_manifest = (dest / "managed-hooks.json").read_bytes()
+
+        proc = run_install("--tool", "experiencedock", "--client", "all", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self._product_dest_snapshot(dest, "topicdock", include_hooks=True),
+            td_before,
+            "ed 安装不得改动 topicdock 产物",
+        )
+        self.assertEqual(
+            self._product_dest_snapshot(dest, "knowledgedock"),
+            kd_before,
+            "ed 安装不得改动 knowledgedock 产物",
+        )
+        self.assertTrue((dest / ED_HOOKS_MANIFEST).is_file())
+        self.assertEqual(
+            (dest / "managed-hooks.json").read_bytes(), td_hooks_manifest,
+            "ed 安装不得触碰 topicdock 清单",
+        )
+        self.assertTrue((dest / "experiencedock" / "SKILL.md").is_file())
+
+        proc = run_install(
+            "--uninstall", "--tool", "experiencedock",
+            "--client", "all", "--dest", str(dest),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self._product_dest_snapshot(dest, "topicdock", include_hooks=True),
+            td_before,
+            "ed 卸载不得改动 topicdock 产物",
+        )
+        self.assertEqual(
+            self._product_dest_snapshot(dest, "knowledgedock"),
+            kd_before,
+            "ed 卸载不得改动 knowledgedock 产物",
+        )
+        self.assertFalse((dest / "experiencedock").exists())
+        for client in ALL_CLIENTS:
+            self.assertFalse((dest / client / ".experiencedock-installed").exists())
+        self.assertEqual(
+            (dest / "managed-hooks.json").read_bytes(), td_hooks_manifest,
+            "ed 卸载不得触碰 topicdock 清单",
+        )
+
+
+class TestExperienceDockVerify(InstallLayoutTestCase):
+    """`--verify` 覆盖三产品；EXPERIENCEDOCK_DIR 干扰目录零写入。"""
+
+    def test_verify_covers_all_three_products_and_clears_ed_env(self):
+        dest = self.tmp_root / "verify-all"
+        self.assertEqual(
+            run_install("--tool", "all", "--client", "cursor,trae,claude", "--dest", str(dest)).returncode,
+            0,
+        )
+        proc = run_install("--verify", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("[topicdock]", proc.stdout)
+        self.assertIn("[knowledgedock]", proc.stdout)
+        self.assertIn("[experiencedock]", proc.stdout)
+
+    def test_tool_all_output_order_ends_with_ed(self):
+        dest = self.tmp_root / "tool-order-ed"
+        proc = run_install("--tool", "all", "--client", "cursor", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = proc.stdout
+        ed_start = out.find("[experiencedock] ExperienceDock (experiencedock)")
+        ed_done = out.find("[experiencedock] ExperienceDock 安装/升级完成")
+        td_done = out.find("[topicdock] TopicDock 安装/升级完成")
+        kd_done = out.find("[knowledgedock] KnowledgeDock 安装/升级完成")
+        self.assertGreaterEqual(ed_start, 0, out)
+        self.assertGreater(ed_done, td_done, "ed 必须最后完成")
+        self.assertGreater(td_done, kd_done, out)
+
+    def test_ed_verify_rules_cursor_and_grok_pass_and_fail(self):
+        from adapters import ADAPTER_REGISTRY
+        from adapters.base import InstallContext
+        from adapters.product import PRODUCT_SPECS
+
+        ed = PRODUCT_SPECS["experiencedock"]
+
+        def _ed_ctx(dest: Path) -> InstallContext:
+            ctx = InstallContext(
+                dest=dest,
+                repo_root=_REPO_ROOT,
+                skill_md=ed.skill_md,
+                references_dir=ed.references_dir,
+                engine_path=ed.engine_path,
+                hook_script_source=ed.hook_script_source,
+                template_path=ed.template_path,
+                py_bin=sys.executable,
+                hook_mode="off",
+                shell="posix",
+                notes=[],
+                registry=ADAPTER_REGISTRY,
+                spec=ed,
+            )
+            ctx.state_dir = dest
+            ctx.watermark_dir = dest / "watermarks"
+            return ctx
+
+        for client, rule_rel in (
+            ("cursor", "cursor/rules/experiencedock.mdc"),
+            ("grok", "grok/rules/experiencedock.md"),
+        ):
+            dest = self.tmp_root / f"ed-verify-{client}"
+            self.assertEqual(
+                run_install(
+                    "--tool", "experiencedock", "--client", client, "--dest", str(dest)
+                ).returncode,
+                0,
+            )
+            ctx = _ed_ctx(dest)
+            self.assertEqual(
+                ADAPTER_REGISTRY[client].verify_rules(ctx), [],
+                f"{client} 规则在位时 verify_rules 应通过",
+            )
+            rule = dest / rule_rel
+            rule.unlink()
+            errors = ADAPTER_REGISTRY[client].verify_rules(ctx)
+            self.assertEqual(len(errors), 1, (client, errors))
+            self.assertIn(str(rule), errors[0], client)
+            self.assertIn("experiencedock", errors[0], client)
+
+    def test_verify_ed_ignores_interference_dir_from_parent_env(self):
+        dest = self.tmp_root / "verify-ed"
+        self.assertEqual(
+            run_install(
+                "--tool", "experiencedock", "--client", "cursor,claude",
+                "--dest", str(dest),
+            ).returncode,
+            0,
+        )
+        interference = self.tmp_root / "interference"
+        interference.mkdir()
+        marker = interference / "must-not-change.json"
+        marker.write_text('{"keep": true}\n', encoding="utf-8")
+        before = _snapshot_tree(interference)
+
+        backup = os.environ.get("EXPERIENCEDOCK_DIR")
+        os.environ["EXPERIENCEDOCK_DIR"] = str(interference)
+        try:
+            proc = run_install("--verify", "--tool", "experiencedock", "--dest", str(dest))
+        finally:
+            if backup is None:
+                os.environ.pop("EXPERIENCEDOCK_DIR", None)
+            else:
+                os.environ["EXPERIENCEDOCK_DIR"] = backup
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("自检通过", proc.stdout)
+        self.assertIn("[experiencedock]", proc.stdout)
+        self.assertIn("cursor", proc.stdout)
+        self.assertEqual(_snapshot_tree(interference), before, "干扰目录必须零写入")
+
+
+class TestExperienceDockMaps(InstallLayoutTestCase):
+    """2B 地图注册表：installer 写注册表，去重裁决复用，卸载清理。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._ed_env_backup = os.environ.get("EXPERIENCEDOCK_DIR")
+        os.environ.pop("EXPERIENCEDOCK_DIR", None)
+        self.addCleanup(self._restore_ed_env)
+
+    def _restore_ed_env(self) -> None:
+        if self._ed_env_backup is None:
+            os.environ.pop("EXPERIENCEDOCK_DIR", None)
+        else:
+            os.environ["EXPERIENCEDOCK_DIR"] = self._ed_env_backup
+
+    def _registry(self, dest: Path):
+        path = dest / ED_MAP_REGISTRY
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _expected_store_root(self) -> str:
+        return str((self.home_dir / ".experiencedock").resolve())
+
+    def test_cursor_grok_install_registers_cursor_map_and_suppresses_grok(self):
+        dest = self.tmp_root / "maps-both"
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "cursor,grok", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = self._registry(dest)
+        self.assertIsNotNone(data)
+        self.assertEqual(data["schema_version"], 1)
+        rows = {row["client"]: row for row in data["maps"]}
+        self.assertEqual(set(rows), {"cursor"}, rows)
+        cursor_row = rows["cursor"]
+        self.assertEqual(
+            cursor_row["path"], str(dest / "cursor" / "rules" / "experiencedock-map.mdc")
+        )
+        self.assertEqual(cursor_row["store_root"], self._expected_store_root())
+        self.assertEqual(cursor_row["sentinel"], ED_MAP_SENTINEL)
+        self.assertEqual(
+            set(cursor_row), {"client", "path", "store_root", "sentinel"}
+        )
+        # grok 被抑制：无注册行、无地图文件；grok config.toml 未被创建
+        self.assertFalse((dest / "grok" / "rules" / "experiencedock-map.md").exists())
+        self.assertFalse((dest / "grok" / "config.toml").exists())
+
+    def test_suppression_lifted_recovery_install_registers_grok_map(self):
+        dest = self.tmp_root / "maps-recovery"
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "cursor,grok", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        config = dest / "grok" / "config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("[compat.cursor]\nrules = false\n", encoding="utf-8")
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "grok", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = {row["client"]: row for row in self._registry(dest)["maps"]}
+        self.assertEqual(set(rows), {"cursor", "grok"})
+        self.assertEqual(
+            rows["grok"]["path"], str(dest / "grok" / "rules" / "experiencedock-map.md")
+        )
+        self.assertEqual(rows["grok"]["store_root"], self._expected_store_root())
+
+    def test_suppressed_grok_map_file_and_row_are_cleaned_on_cursor_install(self):
+        dest = self.tmp_root / "maps-cleanup"
+        # 预置残留：grok 注册行 + 引擎产出的 grok 地图文件（含哨兵）
+        registry = dest / ED_MAP_REGISTRY
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        stale_row = {
+            "client": "grok",
+            "path": str(dest / "grok" / "rules" / "experiencedock-map.md"),
+            "store_root": self._expected_store_root(),
+            "sentinel": ED_MAP_SENTINEL,
+        }
+        registry.write_text(
+            json.dumps({"schema_version": 1, "maps": [stale_row]}, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        grok_map = dest / "grok" / "rules" / "experiencedock-map.md"
+        grok_map.parent.mkdir(parents=True, exist_ok=True)
+        grok_map.write_text(f"{ED_MAP_SENTINEL}\nhint: x\n", encoding="utf-8")
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "cursor", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = {row["client"]: row for row in self._registry(dest)["maps"]}
+        self.assertEqual(set(rows), {"cursor"})
+        self.assertFalse(grok_map.exists(), "被抑制的 grok 地图文件应清理")
+
+    def test_uninstall_removes_sentinel_map_file_and_registry_rows(self):
+        dest = self.tmp_root / "maps-uninstall"
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "cursor,grok", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        config = dest / "grok" / "config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("[compat.cursor]\nrules = false\n", encoding="utf-8")
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "grok", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # 模拟引擎产出的地图文件：cursor 含哨兵、grok 为外来内容（无哨兵）
+        cursor_map = dest / "cursor" / "rules" / "experiencedock-map.mdc"
+        cursor_map.parent.mkdir(parents=True, exist_ok=True)
+        cursor_map.write_text(
+            "---\ndescription: map\n---\n" + ED_MAP_SENTINEL + "\n- x\n",
+            encoding="utf-8",
+        )
+        foreign = dest / "grok" / "rules" / "experiencedock-map.md"
+        foreign.write_text("# user notes\n", encoding="utf-8")
+
+        proc = run_install(
+            "--uninstall", "--tool", "experiencedock",
+            "--client", "cursor", "--dest", str(dest),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(cursor_map.exists(), "含哨兵的地图文件应删除")
+        self.assertTrue(
+            foreign.is_file()
+            and foreign.read_text(encoding="utf-8") == "# user notes\n",
+            "外来地图文件绝不触碰",
+        )
+        rows = {row["client"] for row in self._registry(dest)["maps"]}
+        self.assertNotIn("cursor", rows)
+        self.assertIn("grok", rows)
+
+        proc = run_install(
+            "--uninstall", "--tool", "experiencedock",
+            "--client", "grok", "--dest", str(dest),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = {row["client"] for row in self._registry(dest)["maps"]}
+        self.assertEqual(rows, set())
+        self.assertTrue(foreign.is_file())
+
+    def test_corrupt_registry_fails_safe_without_registration(self):
+        dest = self.tmp_root / "maps-corrupt"
+        registry = dest / ED_MAP_REGISTRY
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        corrupt = "{not json"
+        registry.write_text(corrupt, encoding="utf-8")
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "cursor", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(registry.read_text(encoding="utf-8"), corrupt, "损坏注册表绝不覆写")
+        self.assertIn("managed-maps", proc.stdout)
+
+
+class TestExperienceDockProjectRuleFiles(InstallLayoutTestCase):
+    """DP-1 pin：ed 在 opencode/codex/claude 上绝不投递项目守则文件。"""
+
+    def test_ed_install_uninstall_leaves_preexisting_agents_md_byte_identical(self):
+        dest = self.tmp_root / "ed-agents-md"
+        self.assertEqual(
+            run_install("--tool", "topicdock", "--client", "opencode", "--dest", str(dest)).returncode,
+            0,
+        )
+        self.assertEqual(
+            run_install("--tool", "knowledgedock", "--client", "opencode", "--dest", str(dest)).returncode,
+            0,
+        )
+        agents = dest / "rules" / "AGENTS.md"
+        before = agents.read_bytes()
+        self.assertIn(SENTINEL_BEGIN, agents.read_text(encoding="utf-8"))
+        self.assertIn(KD_SENTINEL_BEGIN, agents.read_text(encoding="utf-8"))
+
+        proc = run_install(
+            "--tool", "experiencedock", "--client", "opencode", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(agents.read_bytes(), before, "ed 安装不得改动 AGENTS.md")
+        self.assertNotIn(ED_SENTINEL_BEGIN, agents.read_text(encoding="utf-8"))
+
+        proc = run_install(
+            "--uninstall", "--tool", "experiencedock",
+            "--client", "opencode", "--dest", str(dest),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(agents.read_bytes(), before, "ed 卸载不得改动 AGENTS.md")
+
+    def test_ed_codex_and_claude_never_write_project_rule_files(self):
+        for client, project_file in (("codex", "AGENTS.md"), ("claude", "CLAUDE.md")):
+            dest = self.tmp_root / f"ed-norule-{client}"
+            seeded = dest / "rules" / project_file
+            seeded.parent.mkdir(parents=True, exist_ok=True)
+            seeded.write_text("# pre-existing\n", encoding="utf-8")
+            proc = run_install(
+                "--tool", "experiencedock", "--client", client, "--dest", str(dest)
+            )
+            self.assertEqual(proc.returncode, 0, (client, proc.stderr))
+            self.assertEqual(seeded.read_text(encoding="utf-8"), "# pre-existing\n", client)
+            self.assertNotIn(
+                ED_SENTINEL_BEGIN, seeded.read_text(encoding="utf-8"), client
+            )
+            self.assertFalse((self.workspace_dir / project_file).exists(), client)
+            self.assertTrue(
+                (dest / client / ".experiencedock-installed").is_file(), client
+            )
+
+
+class TestLegacySymlinkRetirement(InstallLayoutTestCase):
+    """legacy_commands 退役机制：仅 synthetic spec 验证（TEST-ONLY 注入）。"""
+
+    def _fresh_install_module(self):
+        spec = importlib.util.spec_from_file_location(
+            f"topicdock_install_legacy_{id(self)}", _INSTALL
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # TEST-ONLY 注入：synthetic spec 不在 PRODUCT_NAMES 里（import 时刻冻结），
+        # 而安装模块的 argparse choices 读自身命名空间——加载后补齐。
+        from adapters import product as product_mod
+
+        if "fullname-x" in product_mod.PRODUCT_SPECS and "fullname-x" not in mod.PRODUCT_NAMES:
+            mod.PRODUCT_NAMES = tuple(mod.PRODUCT_NAMES) + ("fullname-x",)
+        return mod
+
+    def _inject_synthetic_spec(self):
+        import dataclasses
+
+        from adapters import product as product_mod
+
+        topicdock = product_mod.PRODUCT_SPECS["topicdock"]
+        spec = dataclasses.replace(
+            topicdock,
+            tool="fullname-x",
+            display_name="FullNameX",
+            command="fullname-x",
+            legacy_commands=("legacy-x",),
+            skill_dir_name="fullname-x",
+            store_dir_name=".fullname-x",
+            engine_script_name="fullname-x.py",
+            hook_script_name=None,
+            hook_script_source=None,
+            hook_plugin_source_dir=None,
+            plugin_sentinel=None,
+            cursor_rule_filename="fullname-x.mdc",
+            grok_rule_filename="fullname-x.md",
+            trae_rule_filename="fullname-x.md",
+            command_file_name="fullname-x.md",
+            state_dir_name="fullname-x",
+            installs_hooks=False,
+            supports_2b_map=False,
+            runs_watermark_gc=False,
+        )
+        product_mod.PRODUCT_SPECS["fullname-x"] = spec
+        self.addCleanup(product_mod.PRODUCT_SPECS.pop, "fullname-x", None)
+        return spec, topicdock
+
+    def _legacy_link(self) -> Path:
+        return self.home_dir / ".local" / "bin" / "legacy-x"
+
+    def _seed_old_installed_clients(self) -> None:
+        """两个“旧版已装”客户端：trae 带旧引擎副本，cursor 仅目录标记。"""
+        old_engine = (
+            self.home_dir / ".trae" / "skills" / "fullname-x" / "scripts" / "fullname-x.py"
+        )
+        old_engine.parent.mkdir(parents=True, exist_ok=True)
+        old_engine.write_text("# stale engine copy\n", encoding="utf-8")
+        (self.home_dir / ".cursor" / "skills" / "fullname-x").mkdir(parents=True)
+        self._legacy_link().parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(old_engine, self._legacy_link())
+
+    def test_partial_upgrade_then_full_upgrade_retires_managed_link(self):
+        spec, _td = self._inject_synthetic_spec()
+        mod = self._fresh_install_module()
+        self._seed_old_installed_clients()
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(mod.main(["--tool", "fullname-x", "--client", "trae"]), 0)
+        out = buffer.getvalue()
+        self.assertTrue(self._legacy_link().is_symlink(), "未全升级时遗留链接必须保留")
+        self.assertIn("legacy-x", out)
+        self.assertIn("尚未升级", out)
+        self.assertIn("cursor", out)
+        self.assertNotIn("已退役遗留命令链接", out)
+
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(
+                mod.main(["--tool", "fullname-x", "--client", "trae,cursor"]), 0
+            )
+        out = buffer.getvalue()
+        self.assertFalse(
+            os.path.lexists(self._legacy_link()),
+            "全部客户端升级后遗留链接应退役（含悬空链接：exists() 对悬空 symlink 为 False）",
+        )
+        self.assertIn("已退役遗留命令链接", out)
+        self.assertTrue((self.home_dir / ".local" / "bin" / "fullname-x").is_symlink())
+
+    def test_external_regular_file_with_legacy_name_is_never_touched(self):
+        _spec, _td = self._inject_synthetic_spec()
+        mod = self._fresh_install_module()
+        self._legacy_link().parent.mkdir(parents=True, exist_ok=True)
+        self._legacy_link().write_text("#!/bin/sh\necho mine\n", encoding="utf-8")
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(mod.main(["--tool", "fullname-x", "--client", "trae"]), 0)
+        self.assertEqual(
+            self._legacy_link().read_text(encoding="utf-8"), "#!/bin/sh\necho mine\n",
+            "外来常规文件绝不触碰",
+        )
+        self.assertNotIn("已退役遗留命令链接", buffer.getvalue())
+
+    def test_uninstall_removes_managed_legacy_link_when_no_client_remains(self):
+        spec, _td = self._inject_synthetic_spec()
+        mod = self._fresh_install_module()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.main(["--tool", "fullname-x", "--client", "trae"]), 0)
+        managed_copy = (
+            self.home_dir / ".trae" / "skills" / "fullname-x" / "scripts" / "fullname-x.py"
+        )
+        self._legacy_link().parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(managed_copy, self._legacy_link())
+        # 外来目标链接对照
+        foreign_target = self.home_dir / "elsewhere.sh"
+        foreign_target.write_text("#!/bin/sh\n", encoding="utf-8")
+        foreign_link = self.home_dir / ".local" / "bin" / "fullname-x"
+        foreign_link.unlink()
+        os.symlink(foreign_target, foreign_link)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self.assertEqual(
+                mod.main(["--uninstall", "--tool", "fullname-x", "--client", "trae"]), 0
+            )
+        out = buffer.getvalue()
+        self.assertFalse(
+            os.path.lexists(self._legacy_link()),
+            "无已装客户端时应移除受管遗留链接（含悬空链接）",
+        )
+        self.assertIn("已移除遗留命令链接", out)
+        self.assertTrue(
+            foreign_link.is_symlink() and os.readlink(foreign_link) == str(foreign_target),
+            "指向他处的符号链接绝不触碰",
+        )
+
+
+class TestExperienceDockSkillAssets(unittest.TestCase):
+    """ed SKILL 锚点（C5 ≤2200）、SKILL 内容覆盖与命令模板哨兵契约。"""
+
+    def _fresh_install_module(self):
+        spec = importlib.util.spec_from_file_location(
+            f"topicdock_install_assets_{id(self)}", _INSTALL
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_ed_assets_never_invoke_the_rejected_short_name(self):
+        """D2：ed 资产全程使用全称 `experiencedock`；被拒绝的短名 `ed` 零命中。"""
+        from adapters.product import PRODUCT_SPECS
+
+        ed = PRODUCT_SPECS["experiencedock"]
+        files = (
+            ed.skill_md,
+            ed.template_path,
+            ed.references_dir / ED_REFERENCE_BASENAME,
+        )
+        for path in files:
+            self.assertTrue(path.is_file(), path)
+            text = path.read_text(encoding="utf-8")
+            invoke_hits = [
+                text[max(0, match.start() - 30):match.end() + 20].splitlines()[-1]
+                for match in ED_SHORT_NAME_INVOKE_RE.finditer(text)
+            ]
+            self.assertEqual(
+                invoke_hits, [],
+                f"{path.name} 含被拒短名调用 'ed <sub>'（D2，本机有 /bin/ed）: {invoke_hits[:5]}",
+            )
+            alias_hits = [
+                text[max(0, match.start() - 30):match.end() + 20].splitlines()[-1]
+                for match in ED_SHORT_NAME_ALIAS_RE.finditer(text)
+            ]
+            self.assertEqual(
+                alias_hits, [],
+                f"{path.name} 含被拒短名裸别名 `ed`（D2）: {alias_hits[:5]}",
+            )
+        # 模式健康哨兵：正则本身必须仍能命中短名调用（防模式退化成永真），
+        # 且不误伤合法英语词与路径片段。
+        self.assertTrue(ED_SHORT_NAME_INVOKE_RE.search("run ed init --scope global"))
+        self.assertTrue(ED_SHORT_NAME_ALIAS_RE.search("alias `ed`"))
+        for legit in ("based on live code", "used for recall", "red apple",
+                      "ed-cli-contract.md", ".ed/store.json", "experiencedock init"):
+            self.assertIsNone(ED_SHORT_NAME_INVOKE_RE.search(legit), legit)
+            self.assertIsNone(ED_SHORT_NAME_ALIAS_RE.search(legit), legit)
+
+    def test_ed_wakeup_anchors_extractable_within_budget_and_c5_coverage(self):
+        from adapters.product import PRODUCT_SPECS
+
+        mod = self._fresh_install_module()
+        ed = PRODUCT_SPECS["experiencedock"]
+        rules = mod._wakeup_rules(ed)
+        self.assertEqual(len(rules), 3)
+        for prefix in ed.wakeup_anchors:
+            self.assertEqual(
+                sum(1 for rule in rules if rule.startswith(prefix)), 1, prefix
+            )
+        total_len = sum(len(rule) for rule in rules)
+        self.assertLessEqual(total_len, 2200, f"ed wakeup rules too long: {total_len}")
+        joined = "\n".join(rules)
+        # C5 覆盖项逐一钉死
+        self.assertIn("Subagents MUST NEVER", joined, "子代理禁写")
+        self.assertIn("days~weeks", joined, "时间跨度标尺 topicdock 侧")
+        self.assertIn("half a year~years", joined, "时间跨度标尺 ed 侧")
+        self.assertIn("60-day observation window", joined, "1A 搭便车观察窗")
+        self.assertIn("silent auto-write", joined, "工程 lessons 禁静默自动写")
+        self.assertIn("live_code_and_tests", joined, "活代码权威顺位")
+        self.assertIn("advisory_experience", joined, "advisory 定位")
+        self.assertIn("[private]", joined, "私密遮蔽")
+        self.assertIn("对外草稿", joined, "对外草稿禁带入")
+        self.assertIn("user_direct|confirmed|migrated", joined, "origin 政策门禁")
+        self.assertIn("file_sha256", joined, "F1 keys → base-sha 流")
+        # SKILL 正文覆盖（C5）：观察窗 TTL、purge 纪律与交互模式章节
+        skill_text = ed.skill_md.read_text(encoding="utf-8")
+        self.assertIn("60-day TTL", skill_text)
+        self.assertIn("--dry-run", skill_text)
+        self.assertIn("中文序号总览", skill_text)
+        self.assertIn("改前→改后对照", skill_text)
+        self.assertIn("交互式 doctor", skill_text)
+
+        block = mod._guideline_block(
+            Path("/tmp/ed/scripts/experiencedock.py"), ed
+        )
+        self.assertIn(
+            "## ExperienceDock Resident Rules (auto-injected by scripts/install.py; "
+            "do not edit manually)",
+            block,
+        )
+        self.assertIn(ED_SENTINEL_BEGIN, block)
+        self.assertIn(ED_SENTINEL_END, block)
+        self.assertIn("16 top-level subcommands", block)
+        self.assertIn("references/ed-cli-contract.md", block)
+        self.assertIn("experiencedock exit codes: 0=OK", block)
+        self.assertIn("(alias `experiencedock`)", block)
+        self.assertNotIn("<!-- topicdock:", block)
+        self.assertNotIn("<!-- knowledgedock:", block)
+        self.assertNotIn("TopicDock", block)
+        self.assertNotIn("KnowledgeDock", block)
+
+    def test_ed_command_template_frontmatter_and_sentinel_position(self):
+        text = ED_TEMPLATE.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\n"), "frontmatter 必须位于首字节")
+        lines = text.splitlines()
+        closing = lines.index("---", 1)
+        self.assertEqual(lines[closing + 1], ED_COMMAND_SENTINEL)
+        self.assertIn("$ARGUMENTS", text)
+        self.assertIn("/experiencedock", text)
+
+    def test_install_tool_order_pins_kd_td_ed(self):
+        from adapters.product import INSTALL_TOOL_ORDER
+
+        self.assertEqual(
+            INSTALL_TOOL_ORDER, ("knowledgedock", "topicdock", "experiencedock")
+        )
+
+
+class TestRealSpecLegacyCommandRetirement(InstallLayoutTestCase):
+    """MS9 全名翻转后真实 spec 的 legacy_commands（td/kd）退役机制生效。
+
+    sandbox `~/.local/bin` 预置遗留短名符号链接（指向受管引擎副本）与外来同名
+    常规文件：全量升级退役受管链接、外来常规文件不动；部分升级保留链接并给
+    升级指引；卸载后无任何已装客户端时移除受管遗留链接。
+    """
+
+    REAL_CASES = (("topicdock", "td"), ("knowledgedock", "kd"))
+
+    def _install_clients(self, tool: str, clients: str):
+        proc = run_install("--tool", tool, "--client", clients)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc
+
+    def _managed_copy(self, tool: str, client: str) -> Path:
+        skill_roots = {
+            "claude": self.home_dir / ".claude" / "skills" / tool,
+            "cursor": self.home_dir / ".cursor" / "skills" / tool,
+            "trae": self.home_dir / ".trae" / "skills" / tool,
+        }
+        return skill_roots[client] / "scripts" / f"{tool}.py"
+
+    def _legacy_link(self, legacy: str) -> Path:
+        return self.home_dir / ".local" / "bin" / legacy
+
+    def test_full_coverage_upgrade_retires_managed_legacy_link(self):
+        for tool, legacy in self.REAL_CASES:
+            with self.subTest(tool=tool):
+                bin_dir = self.home_dir / ".local" / "bin"
+                shutil.rmtree(bin_dir, ignore_errors=True)  # 迭代间隔离 bin 目录
+                self._install_clients(tool, "claude,cursor")
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                os.symlink(self._managed_copy(tool, "claude"), self._legacy_link(legacy))
+                # 外来同名常规文件对照：另一产品遗留名位放常规文件（互不干扰）
+                other_legacy = {"topicdock": "kd", "knowledgedock": "td"}[tool]
+                external = bin_dir / other_legacy
+                external.write_text("#!/bin/sh\necho mine\n", encoding="utf-8")
+                proc = run_install("--tool", tool, "--client", "claude,cursor")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = proc.stdout
+                self.assertFalse(
+                    os.path.lexists(self._legacy_link(legacy)),
+                    f"{tool}: 全部已装客户端升级后遗留链接 {legacy} 应退役"
+                    "（含悬空链接：exists() 对悬空 symlink 为 False）",
+                )
+                self.assertIn("已退役遗留命令链接", out)
+                self.assertTrue(
+                    (bin_dir / tool).is_symlink(),
+                    f"{tool}: 新全名命令链接应建立",
+                )
+                self.assertEqual(
+                    external.read_text(encoding="utf-8"), "#!/bin/sh\necho mine\n",
+                    "外来常规文件绝不触碰",
+                )
+
+    def test_partial_upgrade_keeps_legacy_link_with_guidance(self):
+        for tool, legacy in self.REAL_CASES:
+            with self.subTest(tool=tool):
+                shutil.rmtree(self.home_dir / ".local" / "bin", ignore_errors=True)
+                self._install_clients(tool, "trae")
+                stale = self._managed_copy(tool, "trae")
+                stale.write_text("# stale engine copy\n", encoding="utf-8")
+                # cursor 仅目录标记（detect_installed 命中但引擎副本缺失 → 未升级）
+                (self.home_dir / ".cursor" / "skills" / tool).mkdir(parents=True)
+                bin_dir = self._legacy_link(legacy).parent
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                os.symlink(stale, self._legacy_link(legacy))
+                proc = run_install("--tool", tool, "--client", "trae")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = proc.stdout
+                self.assertTrue(
+                    self._legacy_link(legacy).is_symlink(),
+                    f"{tool}: 存在未升级客户端时遗留链接必须保留",
+                )
+                self.assertIn(legacy, out)
+                self.assertIn("尚未升级", out)
+                self.assertIn("cursor", out)
+                self.assertNotIn("已退役遗留命令链接", out)
+
+    def test_external_regular_file_with_legacy_name_is_never_touched(self):
+        for tool, legacy in self.REAL_CASES:
+            with self.subTest(tool=tool):
+                shutil.rmtree(self.home_dir / ".local" / "bin", ignore_errors=True)
+                bin_dir = self._legacy_link(legacy).parent
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                self._legacy_link(legacy).write_text(
+                    "#!/bin/sh\necho mine\n", encoding="utf-8"
+                )
+                self._install_clients(tool, "claude")
+                self.assertEqual(
+                    self._legacy_link(legacy).read_text(encoding="utf-8"),
+                    "#!/bin/sh\necho mine\n",
+                    "外来常规文件绝不触碰",
+                )
+
+    def test_uninstall_removes_managed_legacy_link_when_no_client_remains(self):
+        for tool, legacy in self.REAL_CASES:
+            with self.subTest(tool=tool):
+                shutil.rmtree(self.home_dir / ".local" / "bin", ignore_errors=True)
+                self._install_clients(tool, "claude")
+                managed = self._managed_copy(tool, "claude")
+                bin_dir = self._legacy_link(legacy).parent
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                os.symlink(managed, self._legacy_link(legacy))
+                # 指向他处的外来链接对照（占用新命令名位；相对目标避免沙箱路径
+                # 恰好含 "topicdock" 字样触发 readlink 子串误判）
+                foreign_link = bin_dir / tool
+                if foreign_link.is_symlink() or foreign_link.exists():
+                    foreign_link.unlink()
+                os.symlink("elsewhere.sh", foreign_link)
+                proc = run_install(
+                    "--uninstall", "--tool", tool, "--client", "claude"
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = proc.stdout
+                self.assertFalse(
+                    os.path.lexists(self._legacy_link(legacy)),
+                    f"{tool}: 无已装客户端时应移除受管遗留链接（含悬空链接）",
+                )
+                self.assertIn("已移除遗留命令链接", out)
+                self.assertTrue(
+                    foreign_link.is_symlink()
+                    and os.readlink(foreign_link) == "elsewhere.sh",
+                    "指向他处的符号链接绝不触碰",
+                )
+
+
+class TestZeroShortCommandRuntimeOutput(unittest.TestCase):
+    """MS9 承诺：三产品运行时 stdout/stderr 与钩子指针零旧短命令 token。
+
+    模式与 MS7 短名扫描同源的反误伤设计：`topicdock`/`knowledgedock` 全名
+    内部不含 `td ` / `kd ` token；`(?<![a-z0-9-])td (?=\\S)` 只命中命令语境
+    （`.td` / `td-` / `std ` 等均不命中；lookahead 放宽到任意非空白以捕获
+    `usage: td [-h]` / `td <subcommand>` 等 argparse `prog=` 形态）。
+    """
+
+    TD_RE = re.compile(r"(?<![a-z0-9-])td (?=\S)")
+    KD_RE = re.compile(r"(?<![a-z0-9-])kd (?=\S)")
+
+    @classmethod
+    def setUpClass(cls):
+        cls._engines = {
+            tool: _REPO_ROOT / "scripts" / f"{tool}.py"
+            for tool in ("topicdock", "knowledgedock", "experiencedock")
+        }
+        missing = [str(p) for p in cls._engines.values() if not p.is_file()]
+        if missing:
+            raise unittest.SkipTest(f"构建产物缺失（先运行 scripts/build.py --tool all）: {missing}")
+
+    def _run(self, tool: str, *args: str, cwd=None):
+        return subprocess.run(
+            [sys.executable, str(self._engines[tool]), *args],
+            capture_output=True, text=True, cwd=str(cwd) if cwd else None,
+        )
+
+    def _assert_no_short_commands(self, tool: str, proc, label: str):
+        for stream_name in ("stdout", "stderr"):
+            text = getattr(proc, stream_name)
+            self.assertIsNone(
+                self.TD_RE.search(text),
+                f"{tool} {label} {stream_name} 含旧短命令 'td <sub>': "
+                f"{self.TD_RE.findall(text)[:5]}",
+            )
+            self.assertIsNone(
+                self.KD_RE.search(text),
+                f"{tool} {label} {stream_name} 含旧短命令 'kd <sub>': "
+                f"{self.KD_RE.findall(text)[:5]}",
+            )
+        # 模式健康哨兵：正则必须仍能命中真短名调用（含 argparse usage 的
+        # `prog=` 形态；防模式退化成永真）
+        self.assertTrue(self.TD_RE.search("run td init --scope global"))
+        self.assertTrue(self.KD_RE.search("run kd init --scope global"))
+        self.assertTrue(self.TD_RE.search("usage: td [-h]"))
+        self.assertTrue(self.KD_RE.search("usage: kd [-h]"))
+        self.assertTrue(self.TD_RE.search("td <subcommand>"))
+        self.assertTrue(self.KD_RE.search("kd <subcommand>"))
+        for legit in ("topicdock use <id>", "knowledgedock read <slug>",
+                      "std lib", "cd path", "std.", "td, and", "kd: OK"):
+            self.assertIsNone(self.TD_RE.search(legit), legit)
+            self.assertIsNone(self.KD_RE.search(legit), legit)
+
+    def test_help_output_starts_with_fullname_usage(self):
+        for tool in self._engines:
+            with self.subTest(tool=tool):
+                proc = self._run(tool, "--help")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                first = (proc.stdout or proc.stderr).splitlines()[0] if (
+                    proc.stdout or proc.stderr
+                ).splitlines() else ""
+                self.assertTrue(
+                    first.startswith(f"usage: {tool}"),
+                    f"{tool} --help 首行必须以 'usage: {tool}' 开头: {first!r}",
+                )
+
+    def test_help_output_has_zero_short_commands(self):
+        for tool in self._engines:
+            with self.subTest(tool=tool):
+                proc = self._run(tool, "--help")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self._assert_no_short_commands(tool, proc, "--help")
+
+    def test_command_error_pointers_have_zero_short_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # topicdock 响亮拒绝面：cwd 本地库就绪后 match --scope knowledge
+            # 指向 knowledgedock（exit 7）
+            store = os.path.join(tmp, ".topicdock")
+            proc = self._run("topicdock", "init", "--scope", "local", cwd=tmp)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = self._run("topicdock", "match", "--scope", "knowledge",
+                             "--store-dir", store, "--json", cwd=tmp)
+            self.assertEqual(proc.returncode, 7, proc.stderr)
+            self._assert_no_short_commands("topicdock", proc, "match --scope knowledge")
+            # topicdock 未知子命令 → argparse usage（prog 为全名）
+            proc = self._run("topicdock", "bogus-subcommand", cwd=tmp)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self._assert_no_short_commands("topicdock", proc, "bogus-subcommand")
+            # knowledgedock 未知子命令 → argparse usage
+            proc = self._run("knowledgedock", "bogus-subcommand", cwd=tmp)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self._assert_no_short_commands("knowledgedock", proc, "bogus-subcommand")
+            # experiencedock 未知子命令 → argparse usage
+            proc = self._run("experiencedock", "bogus-subcommand", cwd=tmp)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self._assert_no_short_commands("experiencedock", proc, "bogus-subcommand")
+
+    def test_topicdock_hook_pointer_render_has_zero_short_commands(self):
+        hook_path = _REPO_ROOT / "scripts" / "topicdock_hook.py"
+        spec = importlib.util.spec_from_file_location("topicdock_hook_zsc", hook_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        result = {
+            "status": "OK",
+            "items": [
+                {"kind": "topic", "active": True, "topic_id": "alpha",
+                 "from": "H001", "to": "H005", "unverified": True},
+                {"kind": "topic", "active": False, "topic_id": "gone",
+                 "state": "MISSING_OR_MERGED"},
+            ],
+        }
+        pointer = mod.render_pointer(result)
+        self.assertTrue(pointer.strip())
+        self.assertIsNone(
+            self.TD_RE.search(pointer),
+            f"钩子指针含旧短命令: {self.TD_RE.findall(pointer)[:5]}",
+        )
+        self.assertIsNone(self.KD_RE.search(pointer))
+        self.assertIn("topicdock use alpha --trace auto", pointer)
+        self.assertIn("topicdock match --recent", pointer)
 
 
 if __name__ == "__main__":

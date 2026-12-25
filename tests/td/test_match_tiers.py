@@ -1083,7 +1083,7 @@ def _seed_docs(rows, path=None):
     """在全新 store 的 DB 里种入主题 + 匹配索引（绕过磁盘 md）。
 
     `path` 传入时在该路径独立 init（同一用例需要多个互不共享的库）；
-    缺省按 cwd 解析 `td init`（幂等：同用例多次调用共享同一 store）。
+    缺省按 cwd 解析 `topicdock init`（幂等：同用例多次调用共享同一 store）。
     """
     store = make_store() if path is None else _init_at(Path(path))
     conn = _connect(store)

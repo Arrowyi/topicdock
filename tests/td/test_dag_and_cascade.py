@@ -415,7 +415,7 @@ class TestGetItemTrace(TopicDockTestCase):
         self.assertEqual(trace["successors"], [])
 
 
-# ===================== M6：td trace 命令层（场景 4 全历史/去向/跨主题递归） =====================
+# ===================== M6：topicdock trace 命令层（场景 4 全历史/去向/跨主题递归） =====================
 
 
 class TestTraceCommand(TopicDockTestCase):

@@ -26,7 +26,7 @@ err() { printf '%s\n' "$*" >&2; }
 usage() {
     cat <<'EOF'
 TopicDock 安装脚本
-用法: install.sh [--tool topicdock|knowledgedock|all] [--client <name>[,<name>...]|auto|all]
+用法: install.sh [--tool topicdock|knowledgedock|experiencedock|all] [--client <name>[,<name>...]|auto|all]
                  [--with-hooks|--no-hooks] [--upgrade-only] [--dest <dir>] [--uninstall]
                  [--list-clients] [--detect-installed] [--detect-available] [--verify]
   不带参数时自动升级本机已装客户端；一个都没装过会打印示例命令并以退出码 2 结束。
@@ -201,5 +201,5 @@ if [ "$VERIFY_RC" -ne 0 ]; then
 fi
 
 say ""
-say "在 Agent 中输入 /topicdock（主题记忆）或 /knowledgedock（知识库）开始使用。"
+say "在 Agent 中输入 /topicdock（主题记忆）、/knowledgedock（知识库）或 /experiencedock（个人经验）开始使用。"
 exit 0

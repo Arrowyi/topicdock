@@ -72,6 +72,33 @@ def atomic_write_text_unique(path: Path, content: str) -> None:
         os.close(dir_fd)
 
 
+def _resolve_symlink_target(path: Path) -> Path:
+    """符号链接的最终目标；环路（3.9 抛 RuntimeError，3.13 返回仍是链接的路径）→ OSError。"""
+    try:
+        real = path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise OSError(f"符号链接 {path} 无法解析（可能存在环路）: {exc}") from exc
+    if real.is_symlink():
+        raise OSError(f"符号链接 {path} 存在环路，无法解析真实目标")
+    return real
+
+
+def atomic_write_text_symlink_safe(path: Path, content: str) -> None:
+    """原子写文本；路径是符号链接时写入其真实目标，链接本身绝不被替换或断开。
+
+    非链接路径直接委托 `atomic_write_text_unique`；链接路径先解析最终真实目标
+    （环路 → OSError），并要求目标父目录已存在（缺失 → OSError，零部分写入）。
+    """
+    path = Path(path)
+    if not path.is_symlink():
+        atomic_write_text_unique(path, content)
+        return
+    real = _resolve_symlink_target(path)
+    if not real.parent.is_dir():
+        raise OSError(f"符号链接 {path} 的真实目标父目录不存在: {real.parent}")
+    atomic_write_text_unique(real, content)
+
+
 def sha256_text(content: str) -> str:
     """UTF-8 编码后 SHA-256，64 位小写 hex。"""
     return hashlib.sha256(content.encode("utf-8")).hexdigest()

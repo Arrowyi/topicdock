@@ -1,4 +1,4 @@
-# ===================== kd L7: 安全纯 Python Markdown 子集渲染与 Mermaid flowchart 编译器（D4/C5） =====================
+# ===================== knowledgedock L7: 安全纯 Python Markdown 子集渲染与 Mermaid flowchart 编译器（D4/C5） =====================
 # 默认转义所有源文本（无裸 <script>/<iframe>/内联事件处理器）；URL 协议白名单
 # (`http`/`https`/`mailto`/`#`/相对路径)，阻断 `javascript:`/`data:`；SVG 标签
 # 文本全部 XML 转义。Mermaid `flowchart LR|TD` 子集编成原生 HTML+SVG（含可点击

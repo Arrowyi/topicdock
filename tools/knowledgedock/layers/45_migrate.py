@@ -1,5 +1,5 @@
-# ===================== kd L4.5: 旧版迁移、再平衡规划与 doctor --fix-rebind（C6 / D5） =====================
-# `kd migrate-topicdock` 只读读取旧版 `~/.topicdock/knowledge/*.md`（账本缩进
+# ===================== knowledgedock L4.5: 旧版迁移、再平衡规划与 doctor --fix-rebind（C6 / D5） =====================
+# `knowledgedock migrate-topicdock` 只读读取旧版 `~/.topicdock/knowledge/*.md`（账本缩进
 # 语法，见 legacy-topicdock-format 契约），映射为原生标准 Markdown 文档与
 # 确定性书籍；覆盖核对（frontmatter 等价 + 正文/章节/例证文本全覆盖）全部
 # 通过后才经 `kd_apply_with_guards` 一次受保护写入。R1–R4 再平衡规划函数只
@@ -188,7 +188,7 @@ def _kd_parse_legacy_doc_text(text: str, filename_stem: str = "") -> dict:
         key = key.strip()
         raw[key] = value.strip()
         if key not in _KD_LEGACY_FRONTMATTER_KEYS:
-            # 旧版未知键按原始物理行保留（供 kd raw_blocks 透传）
+            # 旧版未知键按原始物理行保留（供 knowledgedock raw_blocks 透传）
             frontmatter_extra.append({"key": key, "line": line})
 
     k_uid = _kd_legacy_text_value(raw, "k_uid")
@@ -405,7 +405,7 @@ def _kd_normalize_slug_value(raw, fallback_seed) -> str:
 
 
 def _kd_normalize_legacy_domain(domain) -> str:
-    """旧版 domain -> kd category 语法；违规按确定性规则归一，空/不可救回落 `general`。"""
+    """旧版 domain -> knowledgedock category 语法；违规按确定性规则归一，空/不可救回落 `general`。"""
     raw = str(domain or "").strip()
     if raw and KD_CATEGORY_RE.fullmatch(raw):
         return raw
@@ -993,7 +993,7 @@ def _kd_build_migration_plan(
         book_specs,
     )
     for book in books:
-        # 书籍必须可按 kd 编解码器解析（fail closed）
+        # 书籍必须可按 knowledgedock 编解码器解析（fail closed）
         try:
             parse_book_text(book["text"], book_id=book["book_id"])
         except (KdYamlError, KdInvalidInputError) as exc:
@@ -1034,7 +1034,7 @@ def _kd_build_migration_plan(
 
 
 def cmd_migrate_topicdock(args):
-    """`kd migrate-topicdock --from <legacy_knowledge_dir> [--mark-raw <slugs>]
+    """`knowledgedock migrate-topicdock --from <legacy_knowledge_dir> [--mark-raw <slugs>]
     [--books-from-extends | --book <id:title:slugs>] [--ignore-pending]`。"""
     store = _kd_resolve_cli_store(args)
     from_dir = getattr(args, "from_dir", None)
@@ -1182,7 +1182,7 @@ def kd_plan_r1_section_fusion(
                 "combined_chars": sizes[idx] + sizes[idx + 1],
                 "reason": (
                     f"相邻小节均不超过 {max_section_chars} 字符，"
-                    "可合并为更完整的一节（经 kd write --base-sha 执行）"
+                    "可合并为更完整的一节（经 knowledgedock write --base-sha 执行）"
                 ),
                 "command": {
                     "command": "write",
@@ -1481,7 +1481,7 @@ def kd_plan_r4_shelf_rebalance(store: KdStore) -> dict:
                 "shared_terms": sorted(shared),
                 "reason": (
                     f"两篇文档词元重叠 {score:.2f} >= "
-                    f"{KD_REBALANCE_OVERLAP_THRESHOLD}，建议 kd merge"
+                    f"{KD_REBALANCE_OVERLAP_THRESHOLD}，建议 knowledgedock merge"
                 ),
                 "command": {
                     "command": "merge",
@@ -1606,7 +1606,7 @@ def kd_plan_fix_rebind(store: KdStore):
 
 
 def _kd_cmd_doctor_fix_rebind(store: KdStore, args):
-    """`kd doctor --fix-rebind [--dry-run] [--yes --plan-token <tok>]
+    """`knowledgedock doctor --fix-rebind [--dry-run] [--yes --plan-token <tok>]
     [--no-undo] [--ignore-interrupted]`（守卫优先多文件变更）。"""
     dry_run = bool(getattr(args, "dry_run", False))
     plan_token_text = getattr(args, "plan_token", None)

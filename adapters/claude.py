@@ -26,7 +26,12 @@ class ClaudeAdapter(ClientAdapter):
         return commands_root_for(ctx, self.name, (".claude", "commands"))
 
     def rule_delivery(self, ctx=None):
-        return OwnedBlockRule(claude_rule_path, spec_for(ctx))
+        spec = spec_for(ctx)
+        if not spec.delivers_project_rule_files:
+            return None
+        return OwnedBlockRule(claude_rule_path, spec)
 
     def memory_paths(self, ctx):
+        if not spec_for(ctx).delivers_project_rule_files:
+            return []
         return [claude_rule_path(ctx)]
