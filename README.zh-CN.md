@@ -78,14 +78,17 @@ topicdock save --stdin --json --amend < payload.json   # 同会话增量：原�
 
 重装会升级 TopicDock 管理的命令文件，卸载会将其删除；你自己创建的同名自定义文件不会被改动：安装时会提示并跳过，**绝不静默覆盖**。
 
-## 跨窗口同步钩子
+## 跨窗口同步钩子与轮末保存守卫
 
-为支持钩子的宿主（OpenCode V2 经薄插件、TRAE 经 `hooks.json`）安装 TopicDock 后，独立探针脚本（`topicdock_hook.py`）会在每次提交 prompt 时运行，让已挂载主题的前提在跨窗口时保持新鲜——零额外用户轮次：
+为支持钩子的宿主安装 TopicDock 后，独立探针脚本（`topicdock_hook.py`）会在钩子事件时运行，履行两项职责（完整契约见 [`references/cli-contract.md`](tools/topicdock/references/cli-contract.md) §9–§10）：
 
-- **稳态零开销**：当没有其他窗口改动你挂载的实体时，探针返回 0 字节、不注入任何内容——0 注入 token、0 额外工具步骤、不破坏 prompt 缓存。OpenCode 插件桥接上限 500ms。
-- **有变化时只注入一条仅含 ID 的指针**：注入一行 `[TopicDock sync] …`（≤600 字符），只携带经校验的 ID（主题/跳/条目/知识 id）——绝不携带存储正文，绝不携带 CAS 凭证——并附上应重跑的权威命令，例如 `auth-refactor advanced H001->H005 -> topicdock use auth-refactor --trace auto`。Agent 会在同一轮内执行该重挂载，在新鲜前提下继续。
-- **处处 fail-open**：脚本被删、解释器缺失、锁争用、存储忙、数据库损坏——一律退出码 0 且不注入任何内容；TopicDock 永远不会阻塞 prompt。钩子状态是咨询性的：`topicdock doctor` 在顶层 `sync_hook` 检查中报告已装钩子的健康状态（缺脚本/配置失效诊断），且不改变退出码。
-- **Cursor 没有注入前提示的能力**（Layer-1 回退）：在 Cursor 上，新鲜度只依赖 [`SKILL.md`](tools/topicdock/SKILL.md) 中的工作流纪律本身；`topicdock` 的行为不因客户端而异。
+- **跨窗口同步指针**。每次提交 prompt 时（OpenCode V2 经薄插件、TRAE 经 `hooks.json`），让已挂载主题的前提在跨窗口时保持新鲜——零额外用户轮次：
+  - **稳态零开销**：当没有其他窗口改动你挂载的实体时，探针返回 0 字节、不注入任何内容——0 注入 token、0 额外工具步骤、不破坏 prompt 缓存。OpenCode 插件桥接上限 500ms。
+  - **有变化时只注入一条仅含 ID 的指针**：注入一行 `[TopicDock sync] …`（≤600 字符），只携带经校验的 ID（主题/跳/条目 id）——绝不携带存储正文，绝不携带 CAS 凭证——并附上应重跑的权威命令，例如 `auth-refactor advanced H001->H005 -> topicdock use auth-refactor --trace auto`。Agent 会在同一轮内执行该重挂载，在新鲜前提下继续。
+- **轮末遗忘保存守卫**（四个已接线宿主：OpenCode V2、TRAE/TRAE-CN、Claude Code、Cursor——Grok Build Desktop 随 cursor 适配器一并接线）。轮末时，已挂载主题若有实质性未保存工作，会收到**一次有界的救援续轮**——每个用户轮最多 1 次，且救援文本始终允许在未触及收敛节点时回复一行 no-op。真实执行 `topicdock save` 会把退避计数清零；连续谢绝后退守卫自适应退避（6 → 12 个实质轮之间再救援，随后静默，仅保留 1 次有界的收尾逃生口）。**未挂载**的会话越过实质性工作阈值时收到 1 次被动提醒（0 额外轮次）加一次独立的、仅一次的极端单轮救援。救援在已接线宿主上有意延长一轮——这正是它的用途；它绝非陷阱，也绝非循环。
+- **双退出通道**。安装期：`--no-stop-guard` / `--with-stop-guard`（裸 `--upgrade-only` 升级保持已持久化的选择；`--with-stop-guard` 可为已退出的客户端重新接线）。运行期：kill switch `TOPICDOCK_STOP_GUARD=0`（也接受 `false` / `off` / `no`，大小写不敏感）。
+- **处处 fail-open**。同步指针与所有钩子的全部失败路径（脚本被删、解释器缺失、锁争用、存储忙、数据库损坏）一律退出码 0 且不注入任何内容；稳态永远不会阻塞 prompt。钩子状态是咨询性的：`topicdock doctor` 在顶层 `sync_hook` 检查中报告已装钩子的健康状态（缺脚本/配置失效诊断），且不改变退出码。
+- **Cursor 没有注入前提示同步指针的能力**（Layer-1 回退）：在 Cursor 上，跨窗口新鲜度只依赖 [`SKILL.md`](tools/topicdock/SKILL.md) 中的工作流纪律本身——但 Cursor 是轮末保存守卫宿主（轮次打点、工具后观察、stop 救援）；Grok Build Desktop（cursor 适配器）同样如此。
 - **TRAE 说明**：钩子可能需要本地/受许可的运行模式才能读取存储并写入水位；全新或子代理会话没有已记录的水位时不会注入任何内容。`topicdock doctor` 的 `sync_hook` 检查会给出缺脚本或配置失效的诊断——缓解手段是诊断可见性，而非静默失败。
 
 ## 安装指南
@@ -100,13 +103,13 @@ curl -fsSL https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/inst
 
 - 想先审查脚本再执行：`curl -fsSL https://raw.githubusercontent.com/Arrowyi/topicdock/main/scripts/install.sh | less`（纯文本，无压缩无混淆）。
 - 在 AI Agent（Claude Code / Cursor / OpenCode / Codex / TRAE）聊天里，把上面这条命令原样粘贴发送即可，Agent 会执行它完成安装。
-- **一行安装，任意客户端组合**：加 `--client auto` 安装本机检测到的所有宿主；用逗号列表精确指定（`--client opencode,cursor,trae`）；或单个名称（`--client cursor`、`--client grok`、`--client trae`、TRAE 中国版用 `--client trae-cn`）。不带参数时自动升级本机已装客户端（保留其既有钩子状态）。一个都没装过时会打印全部客户端示例命令并以退出码 2 结束，请带 `--client` 重跑。`--with-hooks` / `--no-hooks` 显式控制钩子接线；裸升级绝不给未接钩子的安装静默新增钩子。
+- **一行安装，任意客户端组合**：加 `--client auto` 安装本机检测到的所有宿主；用逗号列表精确指定（`--client opencode,cursor,trae`）；或单个名称（`--client cursor`、`--client grok`、`--client trae`、TRAE 中国版用 `--client trae-cn`）。不带参数时自动升级本机已装客户端（保留其既有钩子状态）。一个都没装过时会打印全部客户端示例命令并以退出码 2 结束，请带 `--client` 重跑。`--with-hooks` / `--no-hooks` 显式控制钩子接线；裸升级绝不给未接钩子的安装静默新增钩子。`--no-stop-guard` / `--with-stop-guard` 退出/重新启用轮末保存守卫（裸升级下粘滞保持）。
 - 安装会把常驻唤醒守则块注入**当前工作目录**下的 `<cwd>/AGENTS.md`（`opencode` / `codex`；`cursor` 与 `grok` 改用用户级全局守则文件 `~/.cursor/rules/topicdock.mdc`、`~/.grok/rules/topicdock.md`，含去重，详见下文说明，在任意工作区均加载；`claude` 为 `<cwd>/CLAUDE.md`；`trae` / `trae-cn` 为 `<cwd>/.trae/rules/topicdock.md`，两个 TRAE 构建共享）。请在项目根目录运行安装命令，这样守则才会落在你项目根的守则文件里。注入内容含你本机的引擎调用路径，重复运行只会原地更新守则块（幂等），可以放心重跑；卸载时按其余已装客户端探测式保留或移除。
 
 **从源码安装**，克隆仓库后运行：
 
 ```bash
-python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|grok|auto|all [--dest <dir>] [--with-hooks|--no-hooks] [--uninstall]
+python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|grok|auto|all [--dest <dir>] [--with-hooks|--no-hooks] [--no-stop-guard|--with-stop-guard] [--uninstall]
 ```
 
 `install.py` 会依次完成：
@@ -114,7 +117,7 @@ python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|gr
 1. 把 `tools/topicdock/SKILL.md`、`tools/topicdock/references/` 和引擎（`scripts/topicdock.py` + 同步钩子探针 `scripts/topicdock_hook.py`）复制到对应客户端的技能目录。
 2. 向 `<cwd>/CLAUDE.md`（`claude`）或 `<cwd>/AGENTS.md`（`opencode` / `codex`；`trae` / `trae-cn` 为 `<cwd>/.trae/rules/topicdock.md`，两个 TRAE 构建共享）幂等注入常驻唤醒守则块；`cursor` / `grok` 则写入用户级全局守则文件：`~/.cursor/rules/topicdock.mdc`（`alwaysApply: true`）/ `~/.grok/rules/topicdock.md`（与 cursor 守则去重）。
 3. 为 `claude` 与 `opencode` 安装 `/topicdock` 命令文件（见下表）。`--dest <dir>` 表示装到默认客户端位置之外的目录，同时把命令文件根重定向到 `<dest>/<client>/commands/`、共享守则重定向到 `<dest>/rules/`、全局守则重定向到 `<dest>/<client>/rules/`，并跳过全局库的创建。
-4. 为支持钩子的客户端接线同步钩子（OpenCode 插件目录并记录解释器/脚本绝对路径；TRAE `~/.trae[-cn]/hooks.json` 的 `SessionStart` + `UserPromptSubmit` 条目，幂等 JSON 合并）——除非给定 `--no-hooks`；每条钩子命令都以 `; exit 0` 结尾，绝不会阻塞 prompt。
+4. 为支持钩子的客户端接线同步钩子（OpenCode 插件目录并记录解释器/脚本绝对路径；TRAE `~/.trae[-cn]/hooks.json` 的 `SessionStart` + `UserPromptSubmit` 条目，幂等 JSON 合并）——除非给定 `--no-hooks`；每条钩子命令都以 `; exit 0` 结尾，脚本被删或解释器缺失时绝不会阻塞 prompt。对四个守卫宿主还会接线轮末保存守卫（Claude Code `~/.claude/settings.json` 与 Cursor `~/.cursor/hooks.json` 的 stop 事件；TRAE `PostToolUse` + `Stop` 条目；OpenCode 插件的轮末钩子），`--no-stop-guard` 跳过并持久退出该客户端。
 5. 在 `~/.local/bin/topicdock` 建立指向已安装引擎的符号链接（该目录需在 `PATH` 中；不可写时会打印 `alias` 提示）。
 6. 未指定 `--dest` 时，末尾自动建立/确认全局库 `~/.topicdock/`（幂等）。
 
@@ -124,19 +127,19 @@ python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|gr
 
 | 客户端 | 技能目录 | 命令文件 | 同步钩子 |
 |---|---|---|---|
-| `claude` | `~/.claude/skills/topicdock` | `~/.claude/commands/topicdock.md` | — |
-| `opencode` | `~/.config/opencode/skills/topicdock` | `~/.config/opencode/commands/topicdock.md` | V2 插件 `~/.config/opencode/plugins/topicdock/` |
-| `cursor` | `~/.cursor/skills/topicdock` | 无（由 skill 承载入口） | —（无注入能力） |
+| `claude` | `~/.claude/skills/topicdock` | `~/.claude/commands/topicdock.md` | `~/.claude/settings.json`（`SessionStart` / `UserPromptSubmit` / `PostToolUse` / `Stop`；仅 topicdock） |
+| `opencode` | `~/.config/opencode/skills/topicdock` | `~/.config/opencode/commands/topicdock.md` | V2 插件 `~/.config/opencode/plugins/topicdock/`（轮末保存守卫随同一插件） |
+| `cursor` | `~/.cursor/skills/topicdock` | 无（由 skill 承载入口） | `~/.cursor/hooks.json`（五个扁平事件；仅 topicdock；仍无注入前提示的同步指针） |
 | `grok` | `~/.grok/skills/topicdock` | 无（由 skill 承载入口） | — |
 | `codex` | `<cwd>/.agents/skills/topicdock` | 无（由 skill 承载入口） | — |
-| `trae` | `~/.trae/skills/topicdock` | `~/.trae/commands/topicdock.md` | `~/.trae/hooks.json`（`SessionStart` + `UserPromptSubmit`） |
-| `trae-cn` | `~/.trae-cn/skills/topicdock` | `~/.trae-cn/commands/topicdock.md` | `~/.trae-cn/hooks.json`（`SessionStart` + `UserPromptSubmit`） |
+| `trae` | `~/.trae/skills/topicdock` | `~/.trae/commands/topicdock.md` | `~/.trae/hooks.json`（`SessionStart` + `UserPromptSubmit` + `PostToolUse` + `Stop`） |
+| `trae-cn` | `~/.trae-cn/skills/topicdock` | `~/.trae-cn/commands/topicdock.md` | `~/.trae-cn/hooks.json`（`SessionStart` + `UserPromptSubmit` + `PostToolUse` + `Stop`） |
 
 说明：
 
 - 安装/卸载 `cursor`（或 `all`）时，会自动清理旧版 TopicDock 管理的 `~/.cursor/commands/topicdock.md`；你自己创建的同名文件不会被改动，`--dest` 模式下该清理仅作用 `<dest>/cursor/commands`。
 - `codex` 技能目录是唯一的项目级共享根 `<cwd>/.agents/skills/topicdock`；`<cwd>/AGENTS.md` 守则块由 `opencode` / `codex` 共注，`<cwd>/.trae/rules/topicdock.md` 守则块由 `trae` / `trae-cn` 共注。卸载任一方时按同组其余客户端**探测式**保留或移除；`<cwd>/CLAUDE.md` 的块仅属 `claude`。
-- `cursor` 与 `grok` 不再写 `<cwd>/AGENTS.md`，改用用户级全局守则文件：`~/.cursor/rules/topicdock.mdc`（`alwaysApply: true`，任意工作区均加载）与 `~/.grok/rules/topicdock.md`；两者都不接线同步钩子。**去重**：当 cursor 守则含 TopicDock 块、且 Grok CLI 的 cursor 规则兼容加载确信开启（环境变量 `GROK_CURSOR_RULES_ENABLED`，否则 `~/.grok/config.toml` 的 `[compat.cursor] rules`，默认开启）时，不再写 grok 文件（Grok CLI 已加载 cursor 守则）；任何不可读或有歧义的设置都 fail-safe 倾向于写入，卸载 `cursor` 而 `grok` 仍在时会重建 grok 守则。修改 `[compat.cursor] rules` 后请重跑 `install.py --client grok`。同名但不含 TopicDock 标记的文件绝不覆盖（安装会提示，`--verify` 报失败）；符号链接的守则文件保持为符号链接；升级只替换 TopicDock 块；卸载仅在没有你自己的内容残留时才删除文件。安装/卸载 `cursor` 时还会迁移 `<cwd>/AGENTS.md` 中遗留的 cursor 所属块（移除，或改指向已装的 `opencode` / `codex`），其他客户端所属的块绝不触碰。`--dest` 下守则落 `<dest>/<client>/rules/`，Grok 配置只读 `<dest>/grok/config.toml`，忽略环境变量，且跳过遗留迁移。
+- `cursor` 与 `grok` 不再写 `<cwd>/AGENTS.md`，改用用户级全局守则文件：`~/.cursor/rules/topicdock.mdc`（`alwaysApply: true`，任意工作区均加载）与 `~/.grok/rules/topicdock.md`。Cursor 会为 topicdock 接线轮末保存守卫钩子（见上表），但仍无注入前提示的同步指针；grok 不接任何钩子。**去重**：当 cursor 守则含 TopicDock 块、且 Grok CLI 的 cursor 规则兼容加载确信开启（环境变量 `GROK_CURSOR_RULES_ENABLED`，否则 `~/.grok/config.toml` 的 `[compat.cursor] rules`，默认开启）时，不再写 grok 文件（Grok CLI 已加载 cursor 守则）；任何不可读或有歧义的设置都 fail-safe 倾向于写入，卸载 `cursor` 而 `grok` 仍在时会重建 grok 守则。修改 `[compat.cursor] rules` 后请重跑 `install.py --client grok`。同名但不含 TopicDock 标记的文件绝不覆盖（安装会提示，`--verify` 报失败）；符号链接的守则文件保持为符号链接；升级只替换 TopicDock 块；卸载仅在没有你自己的内容残留时才删除文件。安装/卸载 `cursor` 时还会迁移 `<cwd>/AGENTS.md` 中遗留的 cursor 所属块（移除，或改指向已装的 `opencode` / `codex`），其他客户端所属的块绝不触碰。`--dest` 下守则落 `<dest>/<client>/rules/`，Grok 配置只读 `<dest>/grok/config.toml`，忽略环境变量，且跳过遗留迁移。
 - `topicdock` 符号链接运行的是 `PATH` 中找到的 `python3`，它必须 ≥ 3.9。如果默认的 `python3` 低于 3.9，或 `~/.local/bin` 不在 `PATH` 中，请用指定的 Python ≥ 3.9 解释器直接调用引擎，例如 `python3.11 <技能目录>/scripts/topicdock.py <子命令>`。
 - TopicDock v1 面向 macOS / Linux（一键安装脚本是 bash）；Windows 用户请经 WSL（Windows 的 Linux 子系统）使用一键安装，或走上方「从源码安装」。
 

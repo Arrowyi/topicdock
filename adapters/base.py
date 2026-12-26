@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -142,6 +143,71 @@ def read_json_object(path) -> dict:
     except (OSError, ValueError, UnicodeDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _read_json_object_strict(path: Path):
+    """严格读取 JSON 对象，供钩子配置合并器的 fail-safe 门禁。
+
+    文件缺失或全空白 → `({}, False)`；读取失败 / 非法 JSON / 非对象 →
+    `(None, True)`（调用方返回 False 且绝不覆写字节）。
+    """
+    if not path.is_file():
+        return {}, False
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None, True
+    if not raw.strip():
+        return {}, False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None, True
+    if not isinstance(data, dict):
+        return None, True
+    return data, False
+
+
+def _mode_preserving_write(path, text: str, default_mode: int) -> None:
+    """写穿符号链接的原子写，逐位保留目标真实文件的权限位。
+
+    既有文件的模式取自符号链接解析后的真实目标；同目录唯一临时文件以 0o600
+    建立，写入后 `os.chmod` 回原模式再 `os.replace` —— umask 永远无法改变
+    最终权限（settings.json 可能携带环境机密，须严格保留 0o600）。新建文件
+    用 `default_mode`。链接本身绝不替换，目标目录不存在时抛 OSError。
+    """
+    path = Path(path)
+    if path.is_symlink():
+        real = _resolve_symlink_target(path)
+        if not real.parent.is_dir():
+            raise OSError(f"符号链接 {path} 的目标目录 {real.parent} 不存在")
+    else:
+        real = path
+        real.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(os.stat(real).st_mode)
+    except OSError:
+        mode = default_mode
+    tmp_path = real.parent / f"{real.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)  # fdopen 失败路径：显式回收已打开的 fd，杜绝泄漏
+            raise
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, real)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # ---------- 守则块注入 ----------
@@ -311,20 +377,41 @@ def build_hook_command(python_bin, hook_script, extra_args=(), *,
     return " ".join(parts) + " ; exit 0"
 
 
+def _managed_marker_forms(marker: str) -> tuple:
+    """托管标记的两种命令行形态：POSIX 明文与 PowerShell 逐 token 单引号。
+
+    `build_hook_command(shell="powershell")` 用 `_ps_quote` 包裹每个 argv token
+    （内嵌 `'` 双写为 `''`），故已装命令中标记呈 `'--managed-by' '<product>'`；
+    匹配器必须同时识别两种形态，否则 Windows 重装产生重复受管钩子、卸载
+    产生孤儿受管钩子（AF3）。
+    """
+    forms = (marker,)
+    tokens = marker.split()
+    if len(tokens) > 1:
+        ps = " ".join(_ps_quote(token) for token in tokens)
+        if ps != marker:
+            forms = forms + (ps,)
+    return forms
+
+
 def _is_managed_hook_item(item, marker: str = MANAGED_MARKER) -> bool:
-    """单个 hook 项是否由本工具管理（命令含 `--managed-by <product>`）。"""
-    return (
-        isinstance(item, dict)
-        and isinstance(item.get("command"), str)
-        and marker in item["command"]
-    )
+    """单个 hook 项是否由本工具管理（命令含 POSIX 或 PowerShell 形态的托管标记）。"""
+    if not isinstance(item, dict) or not isinstance(item.get("command"), str):
+        return False
+    command = item["command"]
+    return any(form in command for form in _managed_marker_forms(marker))
 
 
-def _split_groups(entries: list, marker: str = MANAGED_MARKER) -> tuple:
-    """从事件数组中移除受管 hook 项并剪除空组，保留外来组/项与组级字段。
+def _split_groups(entries: list, marker: str = MANAGED_MARKER,
+                  preserve_empties: bool = False) -> tuple:
+    """从事件数组中移除受管 hook 项；保留外来组/项与组级字段。
 
     事件数组元素应为 TRAE 文档化的 hook 组 `{matcher?, hooks: [...]}`；同时
     兼容旧版本写下的扁平受管项（直接删除，迁移到新组形态），其余扁平项原样保留。
+    - `preserve_empties=False`（嵌套家族既有文档化契约）：剪除空组——含被本
+      工具移除清空的组，也包括先前就为空的组。
+    - `preserve_empties=True`（settings/flat 家族）：仅剪除**被本工具移除清空**
+      的组；先前就为空的外来组逐字节保留。
     返回 `(kept_groups, changed)`。
     """
     kept: list = []
@@ -337,14 +424,14 @@ def _split_groups(entries: list, marker: str = MANAGED_MARKER) -> tuple:
             ]
             if len(kept_inner) != len(inner):
                 changed = True
-            if not kept_inner:
-                continue
-            if len(kept_inner) != len(inner):
-                group = dict(element)
-                group["hooks"] = kept_inner
-                kept.append(group)
-            else:
+                if kept_inner:
+                    group = dict(element)
+                    group["hooks"] = kept_inner
+                    kept.append(group)
+                # 被本工具移除清空的组：剪除
+            elif kept_inner or preserve_empties:
                 kept.append(element)
+            # preserve_empties=False 时的既有空组：剪除（嵌套家族契约）
         elif _is_managed_hook_item(element, marker):
             changed = True  # 旧版扁平受管项：迁移时移除
         else:
@@ -411,48 +498,186 @@ def merge_managed_hooks(path, entries_by_event: dict,
     return True
 
 
-def remove_managed_hooks(path, marker: str = MANAGED_MARKER) -> bool:
-    """卸载：从各组内移除受管 hook 项，剪除空组；空事件键一并移除。
+def _strip_managed_events(hooks: dict, marker: str, events=None,
+                          preserve_empties: bool = False) -> bool:
+    """就地剥离 hooks.<event> 中的受管项；返回是否发生变更。
 
-    非法 JSON 原样保留并返回 False；没有本工具管理的项时返回 False。
+    `events` 给定时只处理命名事件（同事件内的外来项与其余事件原样保留）；
+    缺省处理全部事件。仅处理列表形态的事件值（非法结构原样保留）。
+    - `preserve_empties=False`（嵌套家族既有契约）：事件值变为空即剪除该键，
+      与变更与否无关。
+    - `preserve_empties=True`（settings/flat 家族）：仅在本工具实际移除了内容
+      时才重写/剪除该键——先前就为空的外来事件键逐字节保留。
     """
-    path = Path(path)
-    if not path.is_file():
-        return False
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return False
-    if not raw.strip():
-        return False
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return False
-    if not isinstance(data, dict):
-        return False
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        return False
     changed = False
-    for event in list(hooks):
-        entries = hooks[event]
+    for event in (list(events) if events is not None else list(hooks)):
+        entries = hooks.get(event)
         if not isinstance(entries, list):
             continue
-        kept, event_changed = _split_groups(entries, marker)
+        kept, event_changed = _split_groups(entries, marker, preserve_empties)
         if event_changed:
             changed = True
+        if not event_changed and preserve_empties:
+            continue
         if kept:
             hooks[event] = kept
         else:
             del hooks[event]
-    if not changed:
+    return changed
+
+
+def remove_managed_hooks(path, marker: str = MANAGED_MARKER, events=None) -> bool:
+    """卸载：从各组内移除受管 hook 项，剪除空组；空事件键一并移除。
+
+    `events` 给定时只从命名事件中移除（同事件内的外来项与其余事件原样保留），
+    缺省移除全部受管项。非法 JSON 原样保留并返回 False；没有本工具管理的项时
+    返回 False。结果恰为 `{version, hooks}` 空骨架时删除文件。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return False
+    data, invalid = _read_json_object_strict(path)
+    if invalid:
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    if not _strip_managed_events(hooks, marker, events):
         return False
     if not hooks and set(data) <= {"version", "hooks"}:
         path.unlink()
         return True
     data["hooks"] = hooks
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return True
+
+
+def merge_settings_hooks(path, entries_by_event: dict,
+                         marker: str = MANAGED_MARKER) -> bool:
+    """Claude `~/.claude/settings.json` 家族幂等合并（hooks.<Event> 组数组）。
+
+    组形态与 TRAE 家族一致（`{matcher?, hooks: [...]}`）；绝不写 "version" 键。
+    既有文件非法 JSON / 非对象 → False，字节不动；外来顶层键（env/model 等）
+    与外来组逐字保留（含先前就为空的组）。文件不存在以 0o600 新建（settings
+    可能携带环境机密）；既有文件的权限位经同目录 0o600 临时写 + os.chmod 逐位
+    保留；符号链接写穿真实目标且链接本身绝不替换。
+    """
+    path = Path(path)
+    data, invalid = _read_json_object_strict(path)
+    if invalid:
+        return False
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+    if not isinstance(hooks, dict):
+        return False
+    for event, new_groups in entries_by_event.items():
+        existing = hooks.get(event)
+        if existing is None:
+            existing = []
+        if not isinstance(existing, list):
+            return False
+        kept, _changed = _split_groups(existing, marker, preserve_empties=True)
+        kept.extend(new_groups)
+        hooks[event] = kept
+    data["hooks"] = hooks
+    _mode_preserving_write(
+        path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o600
+    )
+    return True
+
+
+def remove_settings_hooks(path, marker: str = MANAGED_MARKER, events=None) -> bool:
+    """Claude settings.json 家族卸载：移除受管 hook 项，但**绝不 unlink 文件**。
+
+    `events` 给定时只从命名事件中移除（同事件内的外来项与其余事件原样保留），
+    缺省移除全部受管项。仅被本工具移除清空的组与事件键一并移除；先前就为空的
+    外来组/事件键逐字节保留，文件保留（其余键与外来钩子原样）；非法 JSON 原样
+    保留并返回 False；没有本工具管理的项时返回 False。权限位逐位保留，符号
+    链接写穿真实目标。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return False
+    data, invalid = _read_json_object_strict(path)
+    if invalid:
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    if not _strip_managed_events(hooks, marker, events, preserve_empties=True):
+        return False
+    data["hooks"] = hooks
+    _mode_preserving_write(
+        path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o600
+    )
+    return True
+
+
+def merge_flat_hooks(path, entries_by_event: dict,
+                     marker: str = MANAGED_MARKER) -> bool:
+    """Cursor `~/.cursor/hooks.json` 家族幂等合并（扁平 items 形态）。
+
+    `hooks.<Event>` 是 **扁平 hook 项** 的数组（`{type: "command", command,
+    matcher?, timeout?}`，无组嵌套）；合并时移除本工具管理的项（含旧版本组
+    形态遗留），追加新扁平项，外来项与组级字段保留。`"version": 1` 经
+    setdefault 维护——绝不移除或改写既有值。模式保留（新建 0o644，与
+    atomic_write_text 约定一致）与符号链接写穿同 settings 家族；非法 JSON /
+    非对象 → False，字节不动。
+    """
+    path = Path(path)
+    data, invalid = _read_json_object_strict(path)
+    if invalid:
+        return False
+    data.setdefault("version", 1)
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+    if not isinstance(hooks, dict):
+        return False
+    for event, new_items in entries_by_event.items():
+        existing = hooks.get(event)
+        if existing is None:
+            existing = []
+        if not isinstance(existing, list):
+            return False
+        kept, _changed = _split_groups(existing, marker, preserve_empties=True)
+        kept.extend(new_items)
+        hooks[event] = kept
+    data["hooks"] = hooks
+    _mode_preserving_write(
+        path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o644
+    )
+    return True
+
+
+def remove_flat_hooks(path, marker: str = MANAGED_MARKER, events=None) -> bool:
+    """Cursor hooks.json 家族卸载：移除受管 hook 项；空骨架时才 unlink。
+
+    `events` 给定时只从命名事件中移除（同事件内的外来项与其余事件原样保留），
+    缺省移除全部受管项。仅当结果恰为 `{version, hooks}` 空骨架（无其余顶层
+    键且无任何剩余 hook 项）时删除文件（符号链接除外：写穿空骨架到真实目标，
+    绝不移除链接本身，也绝不删除链接指向的用户文件），否则保留（外来项/键
+    原样）。非法 JSON 原样保留并返回 False；没有本工具管理的项时返回 False。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return False
+    data, invalid = _read_json_object_strict(path)
+    if invalid:
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    if not _strip_managed_events(hooks, marker, events, preserve_empties=True):
+        return False
+    if not hooks and set(data) <= {"version", "hooks"} and not path.is_symlink():
+        path.unlink()
+        return True
+    data["hooks"] = hooks
+    _mode_preserving_write(
+        path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o644
+    )
     return True
 
 
@@ -1583,7 +1808,7 @@ class InstallContext:
 
     def __init__(self, *, dest, repo_root, skill_md, references_dir, engine_path,
                  hook_script_source, template_path, py_bin, hook_mode, shell,
-                 notes, registry, spec=None):
+                 notes, registry, spec=None, stop_guard_enabled=True):
         self.dest = dest
         self.repo_root = repo_root
         self.skill_md = skill_md
@@ -1601,6 +1826,7 @@ class InstallContext:
         self.state_dir = None
         self.watermark_dir = None
         self.block_factory = None
+        self.stop_guard_enabled = stop_guard_enabled
 
 
 class ClientAdapter(ABC):

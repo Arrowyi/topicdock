@@ -10,6 +10,10 @@
   才 `unverified: false`，否则 `unverified: true`。
 - 遗留知识维兼容：水位中的遗留 `"knowledge"` 键（及 topic 条目里的 `known_bound_k`）
   只读忽略、原样保留（0 删除），不再写入任何知识维映射。
+- `last_save_at`（可选，float Unix 秒）：仅写路径（mode create/modify：save、
+  --fork-as、merge）盖时间戳；读路径（mode read：use）原样保留（缺失即缺失）。
+- doctor 以 fail-open 调 `_gc_stop_guard()` 清理 `<state_dir>/stop-guard`
+  （`${TOPICDOCK_STOP_GUARD_DIR:-<state_dir>/stop-guard}`）白名单文件。
 """
 
 import time
@@ -153,6 +157,9 @@ def _merge_topic_updates(topics_map: dict, updates) -> None:
         entry["base_sha"] = str(update.get("base_sha") or "")
         entry["unverified"] = bool(unverified)
         entry["seen_at"] = now
+        if mode in ("create", "modify"):
+            # 写路径盖 `last_save_at`；读路径原样保留（缺失即缺失，不合成 0.0）
+            entry["last_save_at"] = time.time()
         topics_map[topic_id] = entry
 
 
@@ -276,18 +283,16 @@ def _record_spec_from_topic_merge(result: dict, prior_row) -> dict:
 # ---------- 白名单 GC 与 doctor 咨询项 ----------
 
 
-def _gc_watermarks(state_dir=None, watermark_dir=None, now=None) -> dict:
-    """白名单 GC：仅 `^[a-z0-9-]+-[0-9a-f]{16}\\.json$` 及其 `.lock`。
+def _gc_whitelist_dir(root: Path, now_ts: float) -> dict:
+    """白名单 GC 主体（水位与 stop-guard 共用）：仅
+    `^[a-z0-9-]+-[0-9a-f]{16}\\.json$` 及其 `.lock`。
 
     阈值：>30 天 或 保有多于 200 个（按 mtime 保留最新 200）。绝不触碰
     `managed-hooks.json` / `recorder-metrics.json` 或其他文件名。
     """
-    state_root = Path(state_dir) if state_dir is not None else resolve_state_dir()
-    wm_root = Path(watermark_dir) if watermark_dir is not None else resolve_watermark_dir()
-    now_ts = time.time() if now is None else float(now)
     removed = 0
     try:
-        entries = list(wm_root.iterdir())
+        entries = list(root.iterdir())
     except OSError:
         return {"removed": 0, "kept": 0}
     watermarks: list = []
@@ -333,6 +338,39 @@ def _gc_watermarks(state_dir=None, watermark_dir=None, now=None) -> dict:
         except OSError:
             pass
     return {"removed": removed, "kept": len(kept)}
+
+
+def _gc_watermarks(state_dir=None, watermark_dir=None, now=None) -> dict:
+    """白名单 GC：仅 `^[a-z0-9-]+-[0-9a-f]{16}\\.json$` 及其 `.lock`。
+
+    阈值：>30 天 或 保有多于 200 个（按 mtime 保留最新 200）。绝不触碰
+    `managed-hooks.json` / `recorder-metrics.json` 或其他文件名。
+    """
+    state_root = Path(state_dir) if state_dir is not None else resolve_state_dir()
+    wm_root = Path(watermark_dir) if watermark_dir is not None else resolve_watermark_dir()
+    now_ts = time.time() if now is None else float(now)
+    return _gc_whitelist_dir(wm_root, now_ts)
+
+
+def _resolve_stop_guard_dir(state_dir=None) -> Path:
+    """stop-guard 目录 `${TOPICDOCK_STOP_GUARD_DIR:-<state_dir>/stop-guard}`。"""
+    override = os.environ.get("TOPICDOCK_STOP_GUARD_DIR") or ""
+    if override:
+        return Path(override).expanduser()
+    root = Path(state_dir) if state_dir is not None else resolve_state_dir()
+    return root / "stop-guard"
+
+
+def _gc_stop_guard(state_dir=None, stop_guard_dir=None, now=None) -> dict:
+    """stop-guard 目录白名单 GC（engine 腿）：语义与 `_gc_watermarks` 一致。"""
+    state_root = Path(state_dir) if state_dir is not None else resolve_state_dir()
+    guard_root = (
+        Path(stop_guard_dir)
+        if stop_guard_dir is not None
+        else _resolve_stop_guard_dir(state_root)
+    )
+    now_ts = time.time() if now is None else float(now)
+    return _gc_whitelist_dir(guard_root, now_ts)
 
 
 def _sync_hook_doctor_report() -> dict:

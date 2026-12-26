@@ -137,6 +137,7 @@ class InstallLayoutTestCase(TopicDockTestCase):
                 "TOPICDOCK_CLIENT",
                 "XDG_STATE_HOME",
                 "TOPICDOCK_WATERMARK_DIR",
+                "TOPICDOCK_STOP_GUARD_DIR",
                 "GROK_CURSOR_RULES_ENABLED",
             )
         }
@@ -145,10 +146,13 @@ class InstallLayoutTestCase(TopicDockTestCase):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
         self.watermark_home = self.tmp_root / "watermarks"
+        self.stop_guard_home = self.tmp_root / "stop-guards"
         self.state_home.mkdir()
         self.watermark_home.mkdir()
+        self.stop_guard_home.mkdir()
         os.environ["XDG_STATE_HOME"] = str(self.state_home)
         os.environ["TOPICDOCK_WATERMARK_DIR"] = str(self.watermark_home)
+        os.environ["TOPICDOCK_STOP_GUARD_DIR"] = str(self.stop_guard_home)
         self.addCleanup(self._restore_sync_env)
 
     def _restore_sync_env(self) -> None:
@@ -318,7 +322,8 @@ class TestInstallLayout(InstallLayoutTestCase):
             hooks = json.loads(self._hooks_path(client).read_text(encoding="utf-8"))
             self.assertEqual(hooks["version"], 1)
             self.assertEqual(
-                set(hooks["hooks"]), {"SessionStart", "UserPromptSubmit"}
+                set(hooks["hooks"]),
+                {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"},
             )
 
     def test_dest_overrides_skills_root(self):
@@ -892,6 +897,7 @@ class TestInstallShell(TopicDockTestCase):
             key: os.environ.get(key)
             for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID",
                         "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR",
+                        "TOPICDOCK_STOP_GUARD_DIR",
                         "GROK_CURSOR_RULES_ENABLED")
         }
         for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
@@ -899,10 +905,13 @@ class TestInstallShell(TopicDockTestCase):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
         self.watermark_home = self.tmp_root / "watermarks"
+        self.stop_guard_home = self.tmp_root / "stop-guards"
         self.state_home.mkdir()
         self.watermark_home.mkdir()
+        self.stop_guard_home.mkdir()
         os.environ["XDG_STATE_HOME"] = str(self.state_home)
         os.environ["TOPICDOCK_WATERMARK_DIR"] = str(self.watermark_home)
+        os.environ["TOPICDOCK_STOP_GUARD_DIR"] = str(self.stop_guard_home)
         self.addCleanup(self._restore_sync_env)
 
     def _restore_sync_env(self) -> None:
@@ -1409,7 +1418,10 @@ class TestTraeHooksJson(InstallLayoutTestCase):
             self.assertEqual(run_install("--client", client).returncode, 0)
             data = json.loads(self._hooks_path(client).read_text(encoding="utf-8"))
             self.assertEqual(data["version"], 1)
-            self.assertEqual(set(data["hooks"]), {"SessionStart", "UserPromptSubmit"})
+            self.assertEqual(
+                set(data["hooks"]),
+                {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"},
+            )
             for event in ("SessionStart", "UserPromptSubmit"):
                 groups = data["hooks"][event]
                 self._assert_group_schema(groups)
@@ -1500,6 +1512,1477 @@ class TestTraeHooksJson(InstallLayoutTestCase):
         proc = run_install("--client", "trae", "--uninstall")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(path.read_text(encoding="utf-8"), raw)
+
+
+# ---------- M5：停止守卫（stop-guard）安装矩阵 ----------
+
+_TD_SETTINGS = "settings.json"
+
+
+class TestStopGuardTraeHooks(InstallLayoutTestCase):
+    """TRAE stop-guard 两事件（M5/B）：默认接线、opt-out 精准移除、ed 零停止事件。"""
+
+    _assert_group_schema = TestTraeHooksJson._assert_group_schema
+    _managed_commands = TestTraeHooksJson._managed_commands
+    _inner_items = staticmethod(TestTraeHooksJson._inner_items)
+
+    def _stop_events(self, client="trae"):
+        return json.loads(
+            self._hooks_path(client).read_text(encoding="utf-8")
+        )["hooks"]
+
+    def test_stop_guard_events_wired_by_default(self):
+        self.assertEqual(run_install("--client", "trae").returncode, 0)
+        hooks = self._stop_events()
+        self.assertEqual(
+            set(hooks),
+            {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"},
+        )
+        post_groups = hooks["PostToolUse"]
+        self._assert_group_schema(post_groups)
+        self.assertEqual(len(post_groups), 1)
+        self.assertEqual(post_groups[0]["matcher"], "Write|Edit|RunCommand")
+        post_cmd = post_groups[0]["hooks"][0]["command"]
+        self.assertIn("post-tool-use", post_cmd)
+        self.assertIn("--client trae", post_cmd)
+        self.assertIn("--stdin", post_cmd)
+        stop_groups = hooks["Stop"]
+        self._assert_group_schema(stop_groups)
+        self.assertEqual(len(stop_groups), 1)
+        self.assertNotIn("matcher", stop_groups[0])
+        self.assertEqual(stop_groups[0]["loop_limit"], 2,
+                         "loop_limit 属于 hook 组层级（TRAE 官方文档形态）")
+        stop_item = stop_groups[0]["hooks"][0]
+        self.assertNotIn("loop_limit", stop_item, "hook item 不携带 loop_limit")
+        self.assertIn("stop-check", stop_item["command"])
+        self.assertIn("--client trae", stop_item["command"])
+
+    def test_no_stop_guard_removes_exactly_the_two_managed_events(self):
+        path = self._hooks_path("trae")
+        self.assertEqual(run_install("--client", "trae").returncode, 0)
+        # 预置外来 PostToolUse/Stop 组与其他键：opt-out 只准移除受管项
+        data = json.loads(path.read_text(encoding="utf-8"))
+        foreign_post = {"matcher": "*", "hooks": [
+            {"type": "command", "command": "echo foreign-post"}]}
+        foreign_stop = {"hooks": [
+            {"type": "command", "command": "echo foreign-stop"}]}
+        data["hooks"]["PostToolUse"].append(foreign_post)
+        data["hooks"]["Stop"].append(foreign_stop)
+        data["extra"] = True
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+
+        self.assertEqual(
+            run_install("--client", "trae", "--no-stop-guard").returncode, 0)
+        after = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(after["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"},
+            "SessionStart/UserPromptSubmit 必须保留；外来组所在事件键不剪除",
+        )
+        self.assertEqual(after["hooks"]["PostToolUse"], [foreign_post])
+        self.assertEqual(after["hooks"]["Stop"], [foreign_stop])
+        self.assertTrue(after["extra"])
+        self.assertEqual(len(self._managed_commands(after["hooks"]["SessionStart"])), 1)
+        self.assertEqual(
+            len(self._managed_commands(after["hooks"]["UserPromptSubmit"])), 1)
+        # 幂等：再次 opt-out 不再变化
+        self.assertEqual(
+            run_install("--client", "trae", "--no-stop-guard").returncode, 0)
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8"))["hooks"]["PostToolUse"],
+            [foreign_post],
+        )
+
+    def test_experiencedock_installs_zero_trae_stop_events(self):
+        self.assertEqual(
+            run_install("--tool", "experiencedock", "--client", "trae").returncode, 0)
+        hooks = json.loads(
+            self._hooks_path("trae").read_text(encoding="utf-8"))
+        text = json.dumps(hooks, ensure_ascii=False)
+        self.assertIn("--managed-by experiencedock", text)
+        self.assertNotIn("stop-check", text, "ed 不得接线 stop-check")
+        self.assertNotIn("post-tool-use", text, "ed 不得接线 post-tool-use")
+        self.assertEqual(
+            set(hooks["hooks"]), {"SessionStart", "UserPromptSubmit"})
+
+
+class TestClaudeHooksSettings(InstallLayoutTestCase):
+    """Claude settings.json 钩子（M5/C）：四事件、无 version、opt-out 精准移除、
+    外来键原样、卸载不 unlink、Windows POSIX 引号、ed/kd 零写入。"""
+
+    def _settings_path(self):
+        return self.home_dir / ".claude" / "settings.json"
+
+    def _seed_foreign(self):
+        path = self._settings_path()
+        path.parent.mkdir(parents=True)
+        data = {
+            "model": "opus",
+            "hooks": {
+                "SessionStart": [{
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": "echo foreign"}],
+                }],
+                "PreToolUse": [{"hooks": [
+                    {"type": "command", "command": "echo foreign-tool"}]}],
+            },
+        }
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+        return data
+
+    def test_default_install_wires_four_events_without_version(self):
+        self.assertEqual(run_install("--client", "claude").returncode, 0)
+        data = json.loads(self._settings_path().read_text(encoding="utf-8"))
+        self.assertNotIn("version", data, "settings 家族绝不写 version 键")
+        self.assertEqual(
+            set(data["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"},
+        )
+        post_group = data["hooks"]["PostToolUse"][0]
+        self.assertEqual(
+            post_group["matcher"],
+            "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        )
+        post_cmd = post_group["hooks"][0]["command"]
+        self.assertIn("post-tool-use", post_cmd)
+        self.assertIn("--client claude", post_cmd)
+        self.assertIn("--stdin", post_cmd)
+        self.assertTrue(post_cmd.endswith("; exit 0"))
+        stop_cmd = data["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertIn("stop-check", stop_cmd)
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        entry = [e for e in manifest["hooks"] if e["client"] == "claude"][0]
+        self.assertIs(entry["stop_guard"], True)
+
+    def test_no_stop_guard_removes_managed_stop_events_keeps_foreign(self):
+        self._seed_foreign()
+        self.assertEqual(run_install("--client", "claude").returncode, 0)
+        self.assertEqual(
+            run_install("--client", "claude", "--no-stop-guard").returncode, 0)
+        data = json.loads(self._settings_path().read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(data["hooks"]), {"SessionStart", "UserPromptSubmit", "PreToolUse"})
+        self.assertEqual(data["model"], "opus")
+        self.assertEqual(data["hooks"]["PreToolUse"], [{"hooks": [
+            {"type": "command", "command": "echo foreign-tool"}]}])
+        session = data["hooks"]["SessionStart"]
+        self.assertEqual(len(session), 2, "外来组 + 受管组共存")
+        self.assertEqual(session[0]["matcher"], "*")
+        self.assertEqual(
+            [item["command"] for item in session[0]["hooks"]],
+            ["echo foreign"],
+        )
+        managed = [item["command"] for item in session[1]["hooks"]
+                   if "--managed-by topicdock" in item["command"]]
+        self.assertEqual(len(managed), 1, "SessionStart 受管项必须保留")
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        entry = [e for e in manifest["hooks"] if e["client"] == "claude"][0]
+        self.assertIs(entry["stop_guard"], False, "opt-out 必须持久化 stop_guard")
+
+    def test_uninstall_never_unlinks_settings_json(self):
+        self.assertEqual(run_install("--client", "claude").returncode, 0)
+        self.assertTrue(self._settings_path().is_file())
+        self.assertEqual(
+            run_install("--client", "claude", "--uninstall").returncode, 0)
+        self.assertTrue(self._settings_path().is_file(),
+                        "settings 家族卸载绝不 unlink 文件")
+        data = json.loads(self._settings_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["hooks"], {})
+
+    def test_windows_ctx_still_emits_posix_quoted_commands(self):
+        """Claude Code 命令钩子默认跑 Git Bash：powershell ctx 也必须 POSIX 引号。"""
+        from adapters.base import InstallContext
+        from adapters.claude import ClaudeAdapter
+        from adapters.product import PRODUCT_SPECS
+
+        settings_dir = self.home_dir / ".claude"
+        settings_dir.mkdir(parents=True)
+        ctx = InstallContext(
+            dest=None, repo_root=str(_REPO_ROOT), skill_md="/x/SKILL.md",
+            references_dir="/x/ref", engine_path="/x/engine.py",
+            hook_script_source="/x/hook.py", template_path="/x/t.md",
+            py_bin="/Applications/Python 3.13/bin/python3",
+            hook_mode="force", shell="powershell",
+            notes=[], registry={},
+            spec=PRODUCT_SPECS["topicdock"],
+        )
+        adapter = ClaudeAdapter()
+        skill_dir = self.home_dir / ".claude" / "skills" / "topicdock"
+        self.assertTrue(adapter.install_hooks(ctx, skill_dir))
+        data = json.loads(self._settings_path().read_text(encoding="utf-8"))
+        command = data["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        # 钉死 POSIX 引号命令串：空格解释器路径被 shlex 单引号包裹；脚本路径
+        # 无特殊字符保持裸写；绝无 PowerShell 形态。
+        self.assertIn(
+            "'/Applications/Python 3.13/bin/python3' "
+            f"{skill_dir / 'scripts' / 'topicdock_hook.py'} "
+            "session-start --client claude --stdin --managed-by topicdock ; exit 0",
+            command,
+        )
+        self.assertNotIn("& '", command)
+        self.assertNotIn("'--managed-by'", command)
+
+    def test_ed_and_kd_write_zero_claude_settings(self):
+        for tool in ("experiencedock", "knowledgedock"):
+            proc = run_install("--tool", tool, "--client", "claude")
+            self.assertEqual(proc.returncode, 0, (tool, proc.stderr))
+            self.assertFalse(
+                self._settings_path().exists(),
+                f"{tool} 不得写 ~/.claude/settings.json",
+            )
+
+
+class TestCursorHooksFlat(InstallLayoutTestCase):
+    """Cursor hooks.json flat 五事件包（M5/D）：默认接线、opt-out 一体移除但保留
+    清单条目 stop_guard: false、外来项原样、符号链接安全、ed 零钩子。"""
+
+    def _hooks_path(self):
+        return self.home_dir / ".cursor" / "hooks.json"
+
+    def test_default_install_wires_five_flat_events(self):
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        data = json.loads(self._hooks_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(
+            set(data["hooks"]),
+            {"sessionStart", "beforeSubmitPrompt", "postToolUse",
+             "afterAgentResponse", "stop"},
+        )
+        for event, array in data["hooks"].items():
+            self.assertEqual(len(array), 1, event)
+            item = array[0]
+            self.assertNotIn("hooks", item, "flat 家族不得引入组嵌套")
+            self.assertEqual(item["type"], "command")
+        post = data["hooks"]["postToolUse"][0]
+        self.assertEqual(post["matcher"], "Write|Shell")
+        self.assertIn("post-tool-use", post["command"])
+        self.assertIn("--client cursor", post["command"])
+        self.assertIn("--stdin", post["command"])
+        self.assertIsNone(data["hooks"]["stop"][0]["loop_limit"])
+        self.assertIn("stop-check", data["hooks"]["stop"][0]["command"])
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        entry = [e for e in manifest["hooks"] if e["client"] == "cursor"][0]
+        self.assertIs(entry["stop_guard"], True)
+
+    def test_no_stop_guard_removes_all_managed_but_retains_manifest_entry(self):
+        path = self._hooks_path()
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        foreign = {"type": "command", "command": "echo foreign"}
+        data["hooks"]["preToolUse"] = [dict(foreign)]
+        data["custom"] = {"keep": True}
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+        self.assertEqual(
+            run_install("--client", "cursor", "--no-stop-guard").returncode, 0)
+        after = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(after["hooks"]), {"preToolUse"},
+            "五个受管事件一体移除；外来事件键保留",
+        )
+        self.assertEqual(after["hooks"]["preToolUse"], [foreign])
+        self.assertEqual(after["custom"], {"keep": True})
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        entry = [e for e in manifest["hooks"] if e["client"] == "cursor"]
+        self.assertEqual(len(entry), 1, "opt-out 后清单条目必须保留")
+        self.assertIs(entry[0]["stop_guard"], False)
+
+    def test_symlinked_hooks_json_survives_opt_out(self):
+        target = self.home_dir / "real-hooks.json"
+        target.write_text(json.dumps({"version": 1, "hooks": {}}),
+                          encoding="utf-8")
+        link = self._hooks_path()
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        self.assertEqual(run_install("--client", "cursor").returncode, 0)
+        self.assertTrue(link.is_symlink(), "安装不得替换符号链接")
+        self.assertEqual(
+            run_install("--client", "cursor", "--no-stop-guard").returncode, 0)
+        self.assertTrue(link.is_symlink(), "opt-out 移除不得删符号链接本身")
+        self.assertEqual(
+            json.loads(target.read_text(encoding="utf-8")),
+            {"version": 1, "hooks": {}},
+            "写穿链接清空真实目标的受管项",
+        )
+
+    def test_fresh_install_no_stop_guard_wires_nothing_but_keeps_entry(self):
+        proc = run_install("--client", "cursor", "--no-stop-guard")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self._hooks_path().exists(), "新装 opt-out 不写 hooks.json")
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        entry = [e for e in manifest["hooks"] if e["client"] == "cursor"]
+        self.assertEqual(len(entry), 1, "客户端保持 hook-managed 清单口径")
+        self.assertIs(entry[0]["stop_guard"], False)
+
+    def test_ed_installs_zero_cursor_hooks(self):
+        proc = run_install("--tool", "experiencedock", "--client", "cursor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self._hooks_path().exists())
+
+
+class TestHookMatcherRegexes(TopicDockTestCase):
+    """停止守卫 matcher 必须是可编译的正则交替：从各适配器实际产出的钩子条目
+    取 matcher 字符串，用 re 验证真实工具名逐一命中（钉死 `\|` 反斜杠转义
+    ——`\|` 是字面竖线，任何工具名都不匹配——不得回潮）。"""
+
+    def _built_matchers(self):
+        from adapters.base import InstallContext
+        from adapters.claude import ClaudeAdapter
+        from adapters.cursor import CursorAdapter
+        from adapters.product import PRODUCT_SPECS
+        from adapters.trae import _TraeBase
+
+        spec = PRODUCT_SPECS["topicdock"]
+        ctx = InstallContext(
+            dest=None, repo_root=str(_REPO_ROOT), skill_md="/x/SKILL.md",
+            references_dir="/x/ref", engine_path="/x/engine.py",
+            hook_script_source="/x/hook.py", template_path="/x/t.md",
+            py_bin="/py", hook_mode="force", shell="posix",
+            notes=[], registry={}, spec=spec,
+        )
+        skill_dir = Path("/x/skills/topicdock")
+        return {
+            "claude": ClaudeAdapter()._entries(
+                ctx, skill_dir)["PostToolUse"][0]["matcher"],
+            "trae": _TraeBase()._entries(
+                ctx, skill_dir)["PostToolUse"][0]["matcher"],
+            "cursor": CursorAdapter()._entries(
+                ctx, skill_dir)["postToolUse"][0]["matcher"],
+        }
+
+    def test_matchers_regex_match_real_tool_names(self):
+        matchers = self._built_matchers()
+        for client, tool_names in (
+            ("claude", ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")),
+            ("trae", ("Write", "Edit", "RunCommand")),
+            ("cursor", ("Write", "Shell")),
+        ):
+            matcher = matchers[client]
+            self.assertFalse(
+                "\\" in matcher, f"{client} matcher 不得含反斜杠: {matcher!r}")
+            for name in tool_names:
+                self.assertIsNotNone(
+                    re.fullmatch(matcher, name),
+                    f"{client} matcher {matcher!r} 未命中工具名 {name}",
+                )
+        # 负例：cursor 的两路交替不得命中非成员工具名。
+        self.assertIsNone(re.fullmatch(matchers["cursor"], "Edit"))
+        self.assertIsNone(re.fullmatch(matchers["cursor"], "RunCommand"))
+
+
+class TestOpenCodeStopGuardConfig(InstallLayoutTestCase):
+    """OpenCode plugin-config stop_guard（M5/E）：td 写布尔；ed 字节形态 0 干扰。"""
+
+    def _config_path(self):
+        return (self.home_dir / ".config" / "opencode" / "plugins" / "topicdock"
+                / "plugin-config.json")
+
+    def test_plugin_config_carries_stop_guard_true_by_default(self):
+        self.assertEqual(run_install("--client", "opencode").returncode, 0)
+        config = json.loads(self._config_path().read_text(encoding="utf-8"))
+        self.assertIs(config["stop_guard"], True)
+
+    def test_plugin_config_stop_guard_false_under_opt_out(self):
+        self.assertEqual(
+            run_install("--client", "opencode", "--no-stop-guard").returncode, 0)
+        config = json.loads(self._config_path().read_text(encoding="utf-8"))
+        self.assertIs(config["stop_guard"], False)
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        entry = [e for e in manifest["hooks"] if e["client"] == "opencode"][0]
+        self.assertIs(entry["stop_guard"], False)
+
+    def test_ed_plugin_config_stays_byte_unchanged(self):
+        """0-干扰 pin：ed 的 plugin-config.json 不得新增 stop_guard 键。"""
+        self.assertEqual(
+            run_install("--tool", "experiencedock", "--client", "opencode")
+            .returncode, 0)
+        path = (self.home_dir / ".config" / "opencode" / "plugins"
+                / "experiencedock" / "plugin-config.json")
+        config = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(config),
+            {"v", "managed_by", "python_bin", "hook_script"},
+            "ed plugin-config 键集合必须与 M5 之前完全一致",
+        )
+        self.assertNotIn("stop_guard", config)
+
+
+class TestStickyStopGuardChain(InstallLayoutTestCase):
+    """AC6 粘性链（M5/F）：默认四客户端 → opt-out 粘滞 → 裸升级保持 →
+    --with-stop-guard 重接（含 cursor 强制重接）。"""
+
+    _CLIENTS = "claude,opencode,cursor,trae"
+
+    def _manifest_entries(self):
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        return {e["client"]: e for e in manifest["hooks"]}
+
+    def _cursor_hooks(self):
+        return self.home_dir / ".cursor" / "hooks.json"
+
+    def _trae_hooks(self):
+        return self.home_dir / ".trae" / "hooks.json"
+
+    def _settings_path(self):
+        return self.home_dir / ".claude" / "settings.json"
+
+    def _plugin_config(self):
+        return (self.home_dir / ".config" / "opencode" / "plugins" / "topicdock"
+                / "plugin-config.json")
+
+    def test_sticky_opt_out_and_with_stop_guard_rewire_chain(self):
+        # 1) 默认安装：四客户端全接线，stop_guard: true
+        self.assertEqual(run_install("--client", self._CLIENTS).returncode, 0)
+        entries = self._manifest_entries()
+        self.assertEqual(sorted(entries), ["claude", "cursor", "opencode", "trae"])
+        self.assertTrue(all(e["stop_guard"] is True for e in entries.values()))
+        self.assertIn("PostToolUse", json.loads(
+            self._settings_path().read_text(encoding="utf-8"))["hooks"])
+        self.assertIn("stop", json.loads(
+            self._cursor_hooks().read_text(encoding="utf-8"))["hooks"])
+
+        # 2) --no-stop-guard：主动移除 + stop_guard: false 粘滞持久化
+        self.assertEqual(
+            run_install("--client", self._CLIENTS, "--no-stop-guard").returncode, 0)
+        entries = self._manifest_entries()
+        self.assertTrue(all(e["stop_guard"] is False for e in entries.values()))
+        self.assertEqual(
+            set(json.loads(
+                self._settings_path().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit"})
+        # cursor opt-out：全部受管项移除；纯受管文件按 flat 家族契约可整档 unlink，
+        # 有外来项时保留——两种形态下受管项都必须为 0。
+        cursor_path = self._cursor_hooks()
+        if cursor_path.is_file():
+            self.assertEqual(
+                json.loads(cursor_path.read_text(encoding="utf-8"))["hooks"], {})
+        self.assertIs(self._manifest_entries()["cursor"]["stop_guard"], False)
+        trae_data = json.loads(self._trae_hooks().read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(trae_data["hooks"]), {"SessionStart", "UserPromptSubmit"})
+        self.assertIs(
+            json.loads(self._plugin_config().read_text(encoding="utf-8"))[
+                "stop_guard"],
+            False)
+
+        # 3) 裸 --upgrade-only：保持 opt-out 到处不变
+        proc = run_install("--upgrade-only")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        entries = self._manifest_entries()
+        self.assertTrue(all(e["stop_guard"] is False for e in entries.values()))
+        self.assertEqual(
+            set(json.loads(
+                self._settings_path().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit"})
+        if self._cursor_hooks().is_file():
+            self.assertEqual(
+                json.loads(
+                    self._cursor_hooks().read_text(encoding="utf-8"))["hooks"],
+                {})
+
+        # 4) --upgrade-only --with-stop-guard：四客户端全部重接（含 cursor）
+        proc = run_install("--upgrade-only", "--with-stop-guard")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        entries = self._manifest_entries()
+        self.assertTrue(all(e["stop_guard"] is True for e in entries.values()))
+        self.assertEqual(
+            set(json.loads(
+                self._settings_path().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"})
+        self.assertEqual(
+            set(json.loads(
+                self._cursor_hooks().read_text(encoding="utf-8"))["hooks"]),
+            {"sessionStart", "beforeSubmitPrompt", "postToolUse",
+             "afterAgentResponse", "stop"},
+            "cursor 经 force 覆盖重接五事件包")
+
+    def test_upgrade_with_stop_guard_leaves_entryless_clients_untouched(self):
+        """真未接线（无清单条目）的安装 --with-stop-guard 升级不得静默接线。"""
+        self.assertEqual(
+            run_install("--client", self._CLIENTS, "--no-hooks").returncode, 0)
+        self.assertFalse(self.manifest_path.is_file(), "未接线不得创建清单")
+        proc = run_install("--upgrade-only", "--with-stop-guard")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self._trae_hooks().exists())
+        self.assertFalse(self._cursor_hooks().exists())
+        self.assertFalse(self._settings_path().exists())
+        self.assertFalse(self._plugin_config().exists())
+        self.assertFalse(self.manifest_path.is_file())
+
+    def test_upgrade_with_stop_guard_respects_no_hooks(self):
+        """`--no-hooks` 是硬否决：off 模式不得被 `--with-stop-guard` 的
+        force 提升覆盖——已有清单条目的客户端也不得写入宿主钩子配置。"""
+        self.assertEqual(
+            run_install("--client", self._CLIENTS, "--no-stop-guard").returncode, 0)
+        self.assertTrue(all(
+            e["stop_guard"] is False for e in self._manifest_entries().values()))
+        proc = run_install(
+            "--upgrade-only", "--with-stop-guard", "--no-hooks")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            set(json.loads(
+                self._settings_path().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit"},
+            "claude 停止两事件不得被重新接线",
+        )
+        self.assertNotIn("PostToolUse", json.loads(
+            self._trae_hooks().read_text(encoding="utf-8"))["hooks"])
+        self.assertNotIn("Stop", json.loads(
+            self._trae_hooks().read_text(encoding="utf-8"))["hooks"])
+        cursor_path = self._cursor_hooks()
+        if cursor_path.is_file():
+            self.assertEqual(
+                json.loads(cursor_path.read_text(encoding="utf-8"))["hooks"],
+                {}, "cursor 五事件包不得被重接")
+        self.assertIs(
+            json.loads(self._plugin_config().read_text(encoding="utf-8"))[
+                "stop_guard"],
+            False)
+        entries = self._manifest_entries()
+        self.assertTrue(all(e["stop_guard"] is False for e in entries.values()))
+
+    def test_fresh_install_no_stop_guard_persists_false_from_start(self):
+        self.assertEqual(
+            run_install("--client", self._CLIENTS, "--no-stop-guard").returncode, 0)
+        entries = self._manifest_entries()
+        self.assertEqual(sorted(entries), ["claude", "cursor", "opencode", "trae"])
+        self.assertTrue(all(e["stop_guard"] is False for e in entries.values()))
+        self.assertEqual(
+            set(json.loads(
+                self._settings_path().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit"})
+
+    def test_m7_sticky_chain_under_dest_redirection(self):
+        """AC6 补全：同一粘性 opt-out 链在 `--dest` 全重定向下逐字节等价成立。"""
+        dest = self.tmp_root / "m7 dest chain"
+        clients = "claude,opencode,cursor,trae"
+
+        def d_settings():
+            return dest / "claude" / "settings.json"
+
+        def d_cursor():
+            return dest / "cursor" / "hooks.json"
+
+        def d_trae():
+            return dest / "trae" / "hooks.json"
+
+        def d_plugin_config():
+            return (dest / "opencode" / "plugins" / "topicdock"
+                    / "plugin-config.json")
+
+        def entries():
+            manifest = json.loads(
+                (dest / "managed-hooks.json").read_text(encoding="utf-8"))
+            return {e["client"]: e for e in manifest["hooks"]}
+
+        # 1) 默认安装：四客户端全接线，stop_guard: true
+        proc = run_install("--client", clients, "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sorted(entries()),
+                         ["claude", "cursor", "opencode", "trae"])
+        self.assertTrue(all(e["stop_guard"] is True for e in entries().values()))
+        self.assertEqual(
+            set(json.loads(d_settings().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"})
+        self.assertEqual(
+            set(json.loads(d_cursor().read_text(encoding="utf-8"))["hooks"]),
+            {"sessionStart", "beforeSubmitPrompt", "postToolUse",
+             "afterAgentResponse", "stop"})
+        self.assertIs(
+            json.loads(d_plugin_config().read_text(encoding="utf-8"))["stop_guard"],
+            True)
+
+        # 2) --no-stop-guard：主动移除 + stop_guard: false 粘滞持久化（dest 清单）
+        proc = run_install("--client", clients, "--dest", str(dest),
+                           "--no-stop-guard")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(all(e["stop_guard"] is False for e in entries().values()))
+        self.assertEqual(
+            set(json.loads(d_settings().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit"})
+        # cursor 纯受管文件按 flat 家族契约可整档 unlink；在场时受管项必须为 0
+        if d_cursor().is_file():
+            self.assertEqual(
+                json.loads(d_cursor().read_text(encoding="utf-8"))["hooks"], {})
+        self.assertEqual(
+            set(json.loads(d_trae().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit"})
+        self.assertIs(
+            json.loads(d_plugin_config().read_text(encoding="utf-8"))["stop_guard"],
+            False)
+
+        # 3) 裸 --upgrade-only：保持 opt-out 到处不变
+        proc = run_install("--upgrade-only", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(all(e["stop_guard"] is False for e in entries().values()))
+        self.assertEqual(
+            set(json.loads(d_settings().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit"})
+        if d_cursor().is_file():
+            self.assertEqual(
+                json.loads(d_cursor().read_text(encoding="utf-8"))["hooks"], {})
+
+        # 4) --upgrade-only --with-stop-guard：四客户端全部重接（含 cursor）
+        proc = run_install("--upgrade-only", "--with-stop-guard", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(all(e["stop_guard"] is True for e in entries().values()))
+        self.assertEqual(
+            set(json.loads(d_settings().read_text(encoding="utf-8"))["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"})
+        self.assertEqual(
+            set(json.loads(d_cursor().read_text(encoding="utf-8"))["hooks"]),
+            {"sessionStart", "beforeSubmitPrompt", "postToolUse",
+             "afterAgentResponse", "stop"})
+        self.assertIs(
+            json.loads(d_plugin_config().read_text(encoding="utf-8"))["stop_guard"],
+            True)
+
+    def test_m7_dest_with_stop_guard_leaves_entryless_clients_untouched(self):
+        """AC6 补全：--dest 下真未接线（无清单条目）的安装不被 --with-stop-guard
+        静默接线。"""
+        dest = self.tmp_root / "m7 dest entryless"
+        proc = run_install("--client", "claude,opencode,cursor,trae",
+                           "--dest", str(dest), "--no-hooks")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((dest / "managed-hooks.json").is_file(),
+                         "未接线不得创建清单")
+        proc = run_install("--upgrade-only", "--with-stop-guard", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((dest / "trae" / "hooks.json").exists())
+        self.assertFalse((dest / "cursor" / "hooks.json").exists())
+        self.assertFalse((dest / "claude" / "settings.json").exists())
+        self.assertFalse((dest / "opencode" / "plugins" / "topicdock").exists())
+        self.assertFalse((dest / "managed-hooks.json").is_file())
+
+
+class TestM7ExperienceDockZeroInterference(InstallLayoutTestCase):
+    """M_7/矩阵 7 收口：ed 安装在四个守卫客户端零接线，且
+    experiencedock_hook.py 源文件字节不变（分发只拷贝，不加工）。"""
+
+    def test_ed_install_leaves_experiencedock_hook_source_untouched(self):
+        hook_source = _REPO_ROOT / "scripts" / "experiencedock_hook.py"
+        before = hook_source.read_bytes()
+        proc = run_install("--tool", "experiencedock",
+                           "--client", "claude,cursor,trae,opencode")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            hook_source.read_bytes(), before,
+            "ed 安装不得改写仓库内 scripts/experiencedock_hook.py",
+        )
+        installed = (self.home_dir / ".trae" / "skills" / "experiencedock"
+                     / "scripts" / "experiencedock_hook.py")
+        self.assertTrue(installed.is_file())
+        self.assertEqual(installed.read_bytes(), before)
+        # 零接线：四个客户端不出现 ed 的 stop/post 遥测命令
+        self.assertFalse((self.home_dir / ".cursor" / "hooks.json").exists())
+        self.assertFalse((self.home_dir / ".claude" / "settings.json").exists())
+        trae_text = (self.home_dir / ".trae" / "hooks.json").read_text(
+            encoding="utf-8")
+        self.assertNotIn("stop-check", trae_text)
+        self.assertNotIn("post-tool-use", trae_text)
+
+
+class TestStopGuardFlagsAndNotes(InstallLayoutTestCase):
+    """M5/F flag 冲突、升级重接提示与升级提示能力过滤。"""
+
+    def test_conflicting_stop_guard_flags_exit_2(self):
+        proc = run_install("--client", "trae",
+                           "--no-stop-guard", "--with-stop-guard")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("--no-stop-guard", proc.stderr)
+        self.assertIn("--with-stop-guard", proc.stderr)
+
+    def test_rewired_upgrade_prints_both_opt_outs(self):
+        self.assertEqual(run_install("--client", "trae").returncode, 0)
+        self.assertEqual(
+            run_install("--client", "trae", "--no-stop-guard").returncode, 0)
+        proc = run_install("--upgrade-only", "--with-stop-guard")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("TOPICDOCK_STOP_GUARD=0", proc.stdout)
+        self.assertIn("--no-stop-guard", proc.stdout)
+
+    def test_upgrade_hint_lists_addable_clients_per_product(self):
+        # topicdock：claude 未接线（无清单条目）→ 保留式升级提示列出 claude
+        self.assertEqual(
+            run_install("--client", "claude", "--no-hooks").returncode, 0)
+        proc = run_install("--upgrade-only")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("claude", proc.stdout)
+        self.assertIn("--with-hooks", proc.stdout)
+
+    def test_ed_upgrade_hint_never_lists_claude_or_cursor(self):
+        self.assertEqual(
+            run_install("--tool", "experiencedock", "--client", "claude",
+                        "--no-hooks").returncode, 0)
+        proc = run_install("--tool", "experiencedock", "--upgrade-only")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("保留式升级", proc.stdout,
+                         "ed 的 claude/cursor 槽位未激活，不得列为可接线")
+
+
+class TestStopGuardGcIsolation(InstallLayoutTestCase):
+    """stop-guard GC（M5/F4/F5）：--dest 定向 <dest>/stop-guard 忽略环境变量；
+    环境变量指向的真实目录在 --dest 安装与 --verify 下逐字节幸存。"""
+
+    @staticmethod
+    def _eligible_old_files(root):
+        root.mkdir(parents=True, exist_ok=True)
+        ancient = time.time() - 40 * 24 * 60 * 60
+        names = []
+        for index in range(3):
+            path = root / f"generic-{index:016x}.json"
+            path.write_text("{}", encoding="utf-8")
+            os.utime(path, (ancient, ancient))
+            names.append(path.name)
+        return names
+
+    @staticmethod
+    def _snapshot(root):
+        if not root.is_dir():
+            return None
+        return sorted(
+            (p.name, p.stat().st_mtime_ns, p.read_bytes())
+            for p in root.iterdir() if p.is_file()
+        )
+
+    def test_dest_install_targets_dest_stop_guard_and_env_dir_survives(self):
+        env_dir = self.stop_guard_home / "real-stop-guard-state"
+        self._eligible_old_files(env_dir)
+        before = self._snapshot(env_dir)
+
+        dest = self.tmp_root / "gc-dest"
+        self._eligible_old_files(dest / "stop-guard")
+        proc = run_install("--client", "trae", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self._snapshot(env_dir), before,
+            "环境变量 TOPICDOCK_STOP_GUARD_DIR 指向的真实状态不得被 --dest 安装触碰")
+        self.assertEqual(
+            [p.name for p in (dest / "stop-guard").iterdir() if p.is_file()],
+            [],
+            "安装 GC 必须定向 <dest>/stop-guard 清理同白名单过期文件")
+
+        proc = run_install("--verify", "--dest", str(dest))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            self._snapshot(env_dir), before,
+            "--verify 的 doctor GC 同样不得触碰真实 stop-guard 状态")
+
+    def test_harness_scrubs_stop_guard_env(self):
+        self.assertEqual(
+            os.environ.get("TOPICDOCK_STOP_GUARD_DIR"),
+            str(self.stop_guard_home),
+        )
+
+
+# ---------- 宿主钩子配置合并器单测（C5(2)(3)(4)） ----------
+
+from adapters.base import (
+    merge_flat_hooks,
+    merge_managed_hooks,
+    merge_settings_hooks,
+    remove_flat_hooks,
+    remove_managed_hooks,
+    remove_settings_hooks,
+)
+
+
+def _hook_item(command, **extra):
+    item = {"type": "command", "command": command}
+    item.update(extra)
+    return item
+
+
+def _hook_group(command, matcher=None):
+    group = {"hooks": [_hook_item(command)]}
+    if matcher is not None:
+        group["matcher"] = matcher
+    return group
+
+
+def _flatten_hook_commands(entries):
+    """事件数组中全部命令字符串（组内 items 与扁平 items，按出现顺序）。"""
+    commands = []
+    for element in entries:
+        if not isinstance(element, dict):
+            continue
+        if isinstance(element.get("hooks"), list):
+            commands.extend(
+                item.get("command") for item in element["hooks"]
+                if isinstance(item, dict)
+            )
+        else:
+            commands.append(element.get("command"))
+    return commands
+
+
+def _managed_command_count(entries, marker):
+    """按双形态托管标记（POSIX 明文 + PowerShell 引号）统计受管命令数。"""
+    from adapters.base import _managed_marker_forms
+
+    forms = _managed_marker_forms(marker)
+    return sum(
+        1 for command in _flatten_hook_commands(entries)
+        if isinstance(command, str) and any(form in command for form in forms)
+    )
+
+
+_TD_MARKER = "--managed-by topicdock"
+
+
+class TestManagedMarkerForms(unittest.TestCase):
+    """托管标记双形态匹配（C5(4)，AF3 修复）：POSIX 明文 + PowerShell 引号形态。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="td-marker-forms-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_posix_and_powershell_forms_match_for_all_three_products(self):
+        from adapters.base import _is_managed_hook_item, build_hook_command
+        from adapters.product import PRODUCT_SPECS
+
+        self.assertEqual(len(PRODUCT_SPECS), 3)
+        for spec in PRODUCT_SPECS.values():
+            marker = "--managed-by " + spec.managed_by
+            posix_cmd = build_hook_command(
+                "python3", "/hooks/hook.py", ["probe"], managed_by=spec.managed_by
+            )
+            ps_cmd = build_hook_command(
+                "python3", r"C:\hooks\hook.py", ["probe"],
+                shell="powershell", managed_by=spec.managed_by,
+            )
+            self.assertIn(marker, posix_cmd, spec.managed_by)
+            self.assertIn(
+                "'--managed-by' '{}'".format(spec.managed_by), ps_cmd, spec.managed_by
+            )
+            self.assertTrue(
+                _is_managed_hook_item(_hook_item(posix_cmd), marker), spec.managed_by
+            )
+            self.assertTrue(
+                _is_managed_hook_item(_hook_item(ps_cmd), marker), spec.managed_by
+            )
+            self.assertFalse(
+                _is_managed_hook_item(_hook_item("echo foreign"), marker),
+                spec.managed_by,
+            )
+            other = [
+                other for other in PRODUCT_SPECS.values()
+                if other.managed_by != spec.managed_by
+            ]
+            other_cmd = build_hook_command(
+                "python3", "/hooks/hook.py", ["probe"],
+                managed_by=other[0].managed_by,
+            )
+            self.assertFalse(
+                _is_managed_hook_item(_hook_item(other_cmd), marker),
+                spec.managed_by,
+            )
+
+    def test_powershell_marker_doubles_embedded_single_quotes(self):
+        from adapters.base import _is_managed_hook_item, build_hook_command
+
+        marker = "--managed-by o'brien"
+        ps_cmd = build_hook_command(
+            "python3", r"C:\Users\o'brien\hook.py", ["probe"],
+            shell="powershell", managed_by="o'brien",
+        )
+        self.assertIn("'--managed-by' 'o''brien'", ps_cmd)
+        self.assertTrue(_is_managed_hook_item(_hook_item(ps_cmd), marker))
+        self.assertFalse(_is_managed_hook_item(_hook_item(ps_cmd), "--managed-by other"))
+
+    def test_ps_quoted_managed_item_replaced_and_removed_in_nested_family(self):
+        from adapters.base import (
+            build_hook_command, merge_managed_hooks, remove_managed_hooks,
+        )
+
+        path = self.tmp / "hooks.json"
+        ps_cmd = build_hook_command(
+            "python3", r"C:\hooks\hook.py", ["probe"],
+            shell="powershell", managed_by="topicdock",
+        )
+        foreign_group = {"matcher": "*", "hooks": [_hook_item("echo foreign")]}
+        data = {
+            "version": 1,
+            "extra": True,
+            "hooks": {
+                "SessionStart": [
+                    _hook_group(ps_cmd, matcher="x"),
+                    foreign_group,
+                ],
+            },
+        }
+        path.write_text(json.dumps(data), encoding="utf-8")
+        new_cmd = "python3 /new/hooks/topicdock_hook.py probe --managed-by topicdock ; exit 0"
+        self.assertTrue(
+            merge_managed_hooks(path, {"SessionStart": [_hook_group(new_cmd)]})
+        )
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 1)
+        self.assertIn(foreign_group, entries)
+        self.assertTrue(remove_managed_hooks(path))
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 0)
+        self.assertEqual(entries, [foreign_group])
+
+    def test_ps_quoted_managed_item_replaced_and_removed_in_settings_family(self):
+        from adapters.base import (
+            build_hook_command, merge_settings_hooks, remove_settings_hooks,
+        )
+
+        path = self.tmp / "settings.json"
+        ps_cmd = build_hook_command(
+            "python3", r"C:\hooks\hook.py", ["probe"],
+            shell="powershell", managed_by="topicdock",
+        )
+        foreign_group = {"matcher": "*", "hooks": [_hook_item("echo foreign")]}
+        data = {
+            "env": {"FOO": "1"},
+            "hooks": {"SessionStart": [_hook_group(ps_cmd), foreign_group]},
+        }
+        path.write_text(json.dumps(data), encoding="utf-8")
+        new_cmd = "python3 /new/hooks/topicdock_hook.py probe --managed-by topicdock ; exit 0"
+        self.assertTrue(
+            merge_settings_hooks(path, {"SessionStart": [_hook_group(new_cmd)]})
+        )
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("version", parsed, "settings 家族绝不写 version 键")
+        entries = parsed["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 1)
+        self.assertIn(foreign_group, entries)
+        self.assertTrue(remove_settings_hooks(path))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        entries = parsed["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 0)
+        self.assertEqual(entries, [foreign_group])
+
+    def test_ps_quoted_managed_item_replaced_and_removed_in_flat_family(self):
+        from adapters.base import build_hook_command, merge_flat_hooks, remove_flat_hooks
+
+        path = self.tmp / "hooks.json"
+        ps_cmd = build_hook_command(
+            "python3", r"C:\hooks\hook.py", ["probe"],
+            shell="powershell", managed_by="topicdock",
+        )
+        foreign_item = _hook_item("echo foreign", matcher="*")
+        data = {
+            "version": 1,
+            "hooks": {"SessionStart": [_hook_item(ps_cmd), foreign_item]},
+        }
+        path.write_text(json.dumps(data), encoding="utf-8")
+        new_item = _hook_item(
+            "python3 /new/hooks/topicdock_hook.py probe --managed-by topicdock ; exit 0",
+            timeout=10,
+        )
+        self.assertTrue(merge_flat_hooks(path, {"SessionStart": [new_item]}))
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 1)
+        self.assertIn(foreign_item, entries)
+        for element in entries:
+            self.assertNotIn("hooks", element, "扁平家族不得引入组嵌套")
+        self.assertTrue(remove_flat_hooks(path))
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 0)
+        self.assertEqual(entries, [foreign_item])
+
+
+class TestSettingsHooksFamily(unittest.TestCase):
+    """Claude settings.json 家族（C5(2)）：组形态、绝不写 version、模式逐位保留
+    （含 0o600）、写穿符号链接、非法 JSON fail-safe、绝不 unlink、事件域卸载。
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="td-settings-hooks-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    @staticmethod
+    def _managed_group(tag):
+        return _hook_group(
+            "python3 /hooks/{}.py --managed-by topicdock ; exit 0".format(tag)
+        )
+
+    def test_existing_file_mode_preserved_exactly_after_merge_and_remove(self):
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps({"env": {"A": "1"}}), encoding="utf-8")
+        for mode in (0o600, 0o640):
+            os.chmod(path, mode)
+            self.assertTrue(merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]}))
+            self.assertEqual(os.stat(path).st_mode & 0o777, mode,
+                             "合并后权限位必须逐位保留（umask 不得改变）")
+            self.assertTrue(remove_settings_hooks(path))
+            self.assertEqual(os.stat(path).st_mode & 0o777, mode,
+                             "卸载后权限位必须逐位保留")
+
+    def test_new_file_created_with_conservative_0o600(self):
+        path = self.tmp / "settings.json"
+        self.assertTrue(merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]}))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600,
+                         "可能携带环境机密的 settings 文件新建须 0o600")
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("version", parsed)
+
+    def test_symlinked_settings_target_updated_link_inode_preserved(self):
+        target = self.tmp / "real-settings.json"
+        target.write_text(json.dumps({"model": "opus", "hooks": {}}), encoding="utf-8")
+        os.chmod(target, 0o600)
+        link = self.tmp / "settings.json"
+        os.symlink(target.name, link)
+        inode_before = os.lstat(link).st_ino
+        self.assertTrue(merge_settings_hooks(link, {"SessionStart": [self._managed_group("s")]}))
+        self.assertTrue(link.is_symlink(), "符号链接本身绝不替换")
+        self.assertEqual(os.lstat(link).st_ino, inode_before)
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(_managed_command_count(parsed["hooks"]["SessionStart"], _TD_MARKER), 1)
+        self.assertEqual(parsed["model"], "opus")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+        self.assertTrue(remove_settings_hooks(link))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.lstat(link).st_ino, inode_before)
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertNotIn("SessionStart", parsed["hooks"], "剪空的事件键一并移除")
+        self.assertEqual(parsed["model"], "opus")
+        self.assertTrue(link.is_symlink())
+
+    def test_foreign_top_level_keys_and_groups_preserved_verbatim(self):
+        path = self.tmp / "settings.json"
+        env = {"FOO": "bar"}
+        model = "opus"
+        permissions = {"allow": ["Bash(ls:*)"]}
+        foreign_group = {"matcher": "*", "hooks": [_hook_item("echo foreign", timeout=5)]}
+        data = {
+            "env": env,
+            "model": model,
+            "permissions": permissions,
+            "hooks": {"SessionStart": [foreign_group], "Stop": []},
+        }
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]}))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["env"], env)
+        self.assertEqual(parsed["model"], model)
+        self.assertEqual(parsed["permissions"], permissions)
+        self.assertEqual(parsed["hooks"]["SessionStart"][0], foreign_group)
+        self.assertEqual(parsed["hooks"]["Stop"], [])
+
+    def test_invalid_json_and_non_object_failsafe_bytes_untouched(self):
+        path = self.tmp / "settings.json"
+        raw = "{definitely not json"
+        path.write_text(raw, encoding="utf-8")
+        self.assertFalse(merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]}))
+        self.assertEqual(path.read_text(encoding="utf-8"), raw)
+        self.assertFalse(remove_settings_hooks(path))
+        self.assertEqual(path.read_text(encoding="utf-8"), raw)
+        path.write_text("[1, 2]", encoding="utf-8")
+        self.assertFalse(merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]}))
+        self.assertEqual(path.read_text(encoding="utf-8"), "[1, 2]")
+
+    def test_double_merge_is_idempotent(self):
+        path = self.tmp / "settings.json"
+        foreign_group = {"hooks": [_hook_item("echo foreign")]}
+        path.write_text(json.dumps({"hooks": {"SessionStart": [foreign_group]}}),
+                        encoding="utf-8")
+        self.assertTrue(merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]}))
+        self.assertTrue(merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]}))
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 1)
+        self.assertEqual(entries, [foreign_group, self._managed_group("s")])
+
+    def test_remove_never_unlinks_even_when_hooks_become_empty(self):
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps({"hooks": {"SessionStart": [self._managed_group("s")]}}),
+                        encoding="utf-8")
+        self.assertTrue(remove_settings_hooks(path))
+        self.assertTrue(path.is_file(), "settings 家族卸载绝不 unlink 文件")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"hooks": {}})
+        self.assertFalse(remove_settings_hooks(path), "已无受管项时返回 False")
+
+    def test_event_scoped_removal_only_touches_named_events(self):
+        path = self.tmp / "settings.json"
+        foreign_session = {"matcher": "*", "hooks": [_hook_item("echo foreign")]}
+        foreign_tool = _hook_item("echo tool")
+        managed_session = self._managed_group("session")
+        managed_stop = self._managed_group("stop")
+        data = {
+            "env": {"K": "v"},
+            "hooks": {
+                "SessionStart": [managed_session, foreign_session],
+                "Stop": [managed_stop],
+                "PreToolUse": [foreign_tool],
+            },
+        }
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(remove_settings_hooks(path, events=["SessionStart"]))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(_managed_command_count(parsed["hooks"]["SessionStart"], _TD_MARKER), 0)
+        self.assertEqual(parsed["hooks"]["SessionStart"], [foreign_session])
+        self.assertEqual(parsed["hooks"]["Stop"], [managed_stop])
+        self.assertEqual(parsed["hooks"]["PreToolUse"], [foreign_tool])
+        self.assertEqual(parsed["env"], {"K": "v"})
+        self.assertTrue(remove_settings_hooks(path), "缺省（无 events）移除全部受管项")
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(path.is_file())
+        self.assertNotIn("Stop", parsed["hooks"], "剪空的事件键一并移除")
+        self.assertEqual(parsed["hooks"]["SessionStart"], [foreign_session])
+        self.assertEqual(parsed["hooks"]["PreToolUse"], [foreign_tool])
+
+    def test_remove_preserves_pre_existing_empty_foreign_event_key(self):
+        """审查 repro 1：先前就为空的外来事件键绝不被卸载删除（settings 家族）。"""
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps({
+            "hooks": {
+                "SessionStart": [self._managed_group("s")],
+                "Stop": [],
+            },
+        }), encoding="utf-8")
+        self.assertTrue(remove_settings_hooks(path))
+        self.assertTrue(path.is_file())
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed, {"hooks": {"Stop": []}},
+                         "先前就为空的外来事件键必须原样保留")
+
+    def test_merge_preserves_pre_existing_empty_foreign_group(self):
+        """审查 repro 3：先前就为空的外来组在合并后逐字节保留（settings 家族）。"""
+        path = self.tmp / "settings.json"
+        empty_foreign_group = {"matcher": "*", "hooks": []}
+        path.write_text(
+            json.dumps({"hooks": {"SessionStart": [dict(empty_foreign_group)]}}),
+            encoding="utf-8",
+        )
+        self.assertTrue(
+            merge_settings_hooks(path, {"SessionStart": [self._managed_group("s")]})
+        )
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["hooks"]["SessionStart"],
+            [empty_foreign_group, self._managed_group("s")],
+            "先前就为空的外来组不得被合并剪除",
+        )
+
+    def test_scoped_removal_without_managed_items_is_noop(self):
+        path = self.tmp / "settings.json"
+        foreign_session = {"hooks": [_hook_item("echo foreign")]}
+        path.write_text(json.dumps({"hooks": {"SessionStart": [foreign_session]}}),
+                        encoding="utf-8")
+        before = path.read_bytes()
+        self.assertFalse(remove_settings_hooks(path, events=["SessionStart"]))
+        self.assertFalse(remove_settings_hooks(path, events=["Nonexistent"]))
+        self.assertEqual(path.read_bytes(), before)
+
+
+class TestFlatHooksFamily(unittest.TestCase):
+    """Cursor hooks.json 家族（C5(3)）：扁平 items、version: 1 setdefault 维护、
+    模式保留（新建 0o644）、写穿符号链接、非法 JSON fail-safe、空骨架才 unlink、
+    事件域卸载、幂等。
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="td-flat-hooks-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    @staticmethod
+    def _managed_item(tag):
+        return _hook_item(
+            "python3 /hooks/{}.py --managed-by topicdock ; exit 0".format(tag)
+        )
+
+    def test_version_maintained_on_new_file_and_preserved_in_existing(self):
+        fresh = self.tmp / "fresh.json"
+        self.assertTrue(merge_flat_hooks(fresh, {"SessionStart": [self._managed_item("s")]}))
+        parsed = json.loads(fresh.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["version"], 1)
+        existing = self.tmp / "existing.json"
+        existing.write_text(json.dumps({"version": 2, "hooks": {}}), encoding="utf-8")
+        self.assertTrue(merge_flat_hooks(existing, {"SessionStart": [self._managed_item("s")]}))
+        parsed = json.loads(existing.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["version"], 2, "setdefault 绝不改写既有 version")
+
+    def test_written_shape_is_flat_array_without_group_nesting(self):
+        path = self.tmp / "hooks.json"
+        self.assertTrue(merge_flat_hooks(path, {"SessionStart": [self._managed_item("s")]}))
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        self.assertTrue(entries)
+        for element in entries:
+            self.assertIsInstance(element, dict)
+            self.assertIn("command", element)
+            self.assertNotIn("hooks", element, "扁平家族不得引入组嵌套")
+
+    def test_mode_default_0o644_and_existing_mode_preserved(self):
+        fresh = self.tmp / "fresh.json"
+        self.assertTrue(merge_flat_hooks(fresh, {"SessionStart": [self._managed_item("s")]}))
+        self.assertEqual(os.stat(fresh).st_mode & 0o777, 0o644,
+                         "新建扁平 hooks.json 与 atomic_write_text 约定一致")
+        existing = self.tmp / "existing.json"
+        existing.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"PreToolUse": [_hook_item("echo foreign")]},
+        }), encoding="utf-8")
+        os.chmod(existing, 0o600)
+        self.assertTrue(merge_flat_hooks(existing, {"SessionStart": [self._managed_item("s")]}))
+        self.assertEqual(os.stat(existing).st_mode & 0o777, 0o600)
+        self.assertTrue(remove_flat_hooks(existing))
+        self.assertEqual(os.stat(existing).st_mode & 0o777, 0o600)
+
+    def test_symlinked_hooks_target_updated_link_inode_preserved(self):
+        target = self.tmp / "real-hooks.json"
+        target.write_text(json.dumps({"version": 1, "hooks": {}}), encoding="utf-8")
+        link = self.tmp / "hooks.json"
+        os.symlink(target.name, link)
+        inode_before = os.lstat(link).st_ino
+        self.assertTrue(merge_flat_hooks(link, {"SessionStart": [self._managed_item("s")]}))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.lstat(link).st_ino, inode_before)
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(_managed_command_count(parsed["hooks"]["SessionStart"], _TD_MARKER), 1)
+        self.assertTrue(remove_flat_hooks(link))
+        self.assertTrue(link.is_symlink(), "空骨架规则对符号链接绝不移除链接本身")
+        self.assertEqual(os.lstat(link).st_ino, inode_before)
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(parsed, {"version": 1, "hooks": {}})
+
+    def test_invalid_json_failsafe_bytes_untouched(self):
+        path = self.tmp / "hooks.json"
+        raw = "{not json"
+        path.write_text(raw, encoding="utf-8")
+        self.assertFalse(merge_flat_hooks(path, {"SessionStart": [self._managed_item("s")]}))
+        self.assertEqual(path.read_text(encoding="utf-8"), raw)
+        self.assertFalse(remove_flat_hooks(path))
+        self.assertEqual(path.read_text(encoding="utf-8"), raw)
+
+    def test_unlink_only_for_exact_empty_skeleton(self):
+        skeleton = self.tmp / "skeleton.json"
+        skeleton.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"SessionStart": [self._managed_item("s")]},
+        }), encoding="utf-8")
+        self.assertTrue(remove_flat_hooks(skeleton))
+        self.assertFalse(skeleton.exists(), "恰为 {version, hooks} 空骨架时应删除文件")
+
+        extra_key = self.tmp / "extra-key.json"
+        extra_key.write_text(json.dumps({
+            "version": 1,
+            "extra": True,
+            "hooks": {"SessionStart": [self._managed_item("s")]},
+        }), encoding="utf-8")
+        self.assertTrue(remove_flat_hooks(extra_key))
+        self.assertTrue(extra_key.exists(), "有其余顶层键时文件必须保留")
+        parsed = json.loads(extra_key.read_text(encoding="utf-8"))
+        self.assertTrue(parsed["extra"])
+        self.assertEqual(parsed["hooks"], {})
+
+        foreign = self.tmp / "foreign.json"
+        foreign_item = _hook_item("echo foreign")
+        foreign.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"SessionStart": [self._managed_item("s"), foreign_item]},
+        }), encoding="utf-8")
+        self.assertTrue(remove_flat_hooks(foreign))
+        self.assertTrue(foreign.exists(), "有外来项时文件必须保留")
+        parsed = json.loads(foreign.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["hooks"]["SessionStart"], [foreign_item])
+
+    def test_event_scoped_removal_only_touches_named_events(self):
+        path = self.tmp / "hooks.json"
+        foreign_session = _hook_item("echo foreign", matcher="*")
+        foreign_tool = _hook_item("echo tool")
+        managed_session = self._managed_item("session")
+        managed_stop = self._managed_item("stop")
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {
+                "SessionStart": [managed_session, foreign_session],
+                "Stop": [managed_stop],
+                "PreToolUse": [foreign_tool],
+            },
+        }), encoding="utf-8")
+        self.assertTrue(remove_flat_hooks(path, events=["SessionStart"]))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(_managed_command_count(parsed["hooks"]["SessionStart"], _TD_MARKER), 0)
+        self.assertEqual(parsed["hooks"]["SessionStart"], [foreign_session])
+        self.assertEqual(parsed["hooks"]["Stop"], [managed_stop])
+        self.assertEqual(parsed["hooks"]["PreToolUse"], [foreign_tool])
+        self.assertTrue(remove_flat_hooks(path), "缺省（无 events）移除全部受管项")
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["hooks"]["SessionStart"], [foreign_session])
+        self.assertEqual(parsed["hooks"]["PreToolUse"], [foreign_tool])
+        self.assertNotIn("Stop", parsed["hooks"])
+
+    def test_double_merge_is_idempotent_and_keeps_foreign_items(self):
+        path = self.tmp / "hooks.json"
+        foreign_item = _hook_item("echo foreign")
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"SessionStart": [foreign_item]},
+        }), encoding="utf-8")
+        for _ in range(2):
+            self.assertTrue(merge_flat_hooks(path, {"SessionStart": [self._managed_item("s")]}))
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+        self.assertEqual(_managed_command_count(entries, _TD_MARKER), 1)
+        self.assertEqual(entries, [foreign_item, self._managed_item("s")])
+
+    def test_remove_preserves_empty_foreign_event_key_and_never_unlinks(self):
+        """审查 repro 2：外来空事件键保留，且卸载不得 unlink 文件（flat 家族）。"""
+        path = self.tmp / "hooks.json"
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"sessionStart": [self._managed_item("s")], "Stop": []},
+        }), encoding="utf-8")
+        self.assertTrue(remove_flat_hooks(path))
+        self.assertTrue(path.is_file(), "存在外来键时空骨架 unlink 规则不得触发")
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed, {"version": 1, "hooks": {"Stop": []}})
+
+    def test_merge_preserves_pre_existing_empty_foreign_group(self):
+        """先前就为空的外来组在合并后逐字节保留（flat 家族，与 settings 同约定）。"""
+        path = self.tmp / "hooks.json"
+        empty_foreign_group = {"matcher": "*", "hooks": []}
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"SessionStart": [dict(empty_foreign_group)]},
+        }), encoding="utf-8")
+        self.assertTrue(merge_flat_hooks(path, {"SessionStart": [self._managed_item("s")]}))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["hooks"]["SessionStart"],
+            [empty_foreign_group, self._managed_item("s")],
+            "先前就为空的外来组不得被合并剪除",
+        )
+
+    def test_scoped_removal_without_managed_items_is_noop(self):
+        path = self.tmp / "hooks.json"
+        foreign_item = _hook_item("echo foreign")
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"SessionStart": [foreign_item]},
+        }), encoding="utf-8")
+        before = path.read_bytes()
+        self.assertFalse(remove_flat_hooks(path, events=["SessionStart"]))
+        self.assertFalse(remove_flat_hooks(path, events=["Nonexistent"]))
+        self.assertEqual(path.read_bytes(), before)
+
+
+class TestNestedFamilyEventScopedRemoval(unittest.TestCase):
+    """嵌套（TRAE）家族事件域卸载（C5 既有家族扩展）：events 给定只动命名事件，
+    events=None 保持既有全量移除 + 空骨架 unlink 语义。
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="td-nested-events-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    @staticmethod
+    def _managed_group(tag):
+        return _hook_group(
+            "python3 /hooks/{}.py --managed-by topicdock ; exit 0".format(tag)
+        )
+
+    def test_event_scoped_removal_only_touches_named_events(self):
+        path = self.tmp / "hooks.json"
+        foreign_session = {"matcher": "*", "hooks": [_hook_item("echo foreign")]}
+        foreign_tool = _hook_item("echo tool")
+        managed_session = self._managed_group("session")
+        managed_stop = self._managed_group("stop")
+        path.write_text(json.dumps({
+            "version": 1,
+            "extra": True,
+            "hooks": {
+                "SessionStart": [managed_session, foreign_session],
+                "Stop": [managed_stop],
+                "PreToolUse": [foreign_tool],
+            },
+        }), encoding="utf-8")
+        self.assertTrue(remove_managed_hooks(path, events=["SessionStart"]))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(_managed_command_count(parsed["hooks"]["SessionStart"], _TD_MARKER), 0)
+        self.assertEqual(parsed["hooks"]["SessionStart"], [foreign_session])
+        self.assertEqual(parsed["hooks"]["Stop"], [managed_stop])
+        self.assertEqual(parsed["hooks"]["PreToolUse"], [foreign_tool])
+        self.assertTrue(parsed["extra"])
+        self.assertTrue(remove_managed_hooks(path), "events=None 仍移除全部受管项")
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("Stop", parsed["hooks"], "剪空的事件键一并移除")
+        self.assertEqual(parsed["hooks"]["SessionStart"], [foreign_session])
+        self.assertEqual(parsed["hooks"]["PreToolUse"], [foreign_tool])
+
+    def test_events_none_removes_all_and_unlinks_skeleton(self):
+        path = self.tmp / "hooks.json"
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {
+                "SessionStart": [self._managed_group("session")],
+                "Stop": [self._managed_group("stop")],
+            },
+        }), encoding="utf-8")
+        self.assertTrue(remove_managed_hooks(path))
+        self.assertFalse(path.exists(), "恰为 {version, hooks} 空骨架时应删除文件")
+
+    def test_scoped_removal_without_managed_items_is_noop(self):
+        path = self.tmp / "hooks.json"
+        foreign_session = {"hooks": [_hook_item("echo foreign")]}
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {"SessionStart": [foreign_session]},
+        }), encoding="utf-8")
+        before = path.read_bytes()
+        self.assertFalse(remove_managed_hooks(path, events=["SessionStart"]))
+        self.assertFalse(remove_managed_hooks(path, events=["Nonexistent"]))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_nested_family_still_prunes_empty_groups_and_event_keys(self):
+        """嵌套家族既有契约钉（审查要求）：空组与空事件键一律剪除——即使从未
+        含受管项（与 settings/flat 家族的保留语义相反），行为保持不变。"""
+        path = self.tmp / "hooks.json"
+        empty_foreign_group = {"matcher": "*", "hooks": []}
+        foreign_tool = _hook_item("echo tool")
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {
+                "SessionStart": [dict(empty_foreign_group)],
+                "Stop": [],
+                "PreToolUse": [foreign_tool],
+            },
+        }), encoding="utf-8")
+        self.assertTrue(
+            merge_managed_hooks(path, {"SessionStart": [self._managed_group("m")]})
+        )
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["hooks"]["SessionStart"],
+            [self._managed_group("m")],
+            "嵌套家族合并剪除先前就为空的组",
+        )
+        self.assertEqual(parsed["hooks"].get("Stop"), [],
+                         "合并只触及目标事件，空事件键此时原样保留")
+        self.assertTrue(remove_managed_hooks(path))
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["hooks"], {"PreToolUse": [foreign_tool]},
+                         "嵌套家族卸载剪除空事件键（Stop 被剪，其余键保留）")
+        self.assertTrue(path.exists())
+
+
+class TestInstallContextStopGuard(unittest.TestCase):
+    """InstallContext.stop_guard_enabled 尾随关键字字段：默认 True，可覆盖。"""
+
+    @staticmethod
+    def _ctx(**overrides):
+        from adapters.base import InstallContext
+
+        kwargs = dict(
+            dest=None, repo_root="/repo", skill_md="/repo/SKILL.md",
+            references_dir="/repo/references", engine_path="/repo/engine.py",
+            hook_script_source="/repo/hook.py", template_path="/repo/t.md",
+            py_bin="python3", hook_mode="auto", shell="posix",
+            notes=[], registry={},
+        )
+        kwargs.update(overrides)
+        return InstallContext(**kwargs)
+
+    def test_defaults_to_true(self):
+        self.assertTrue(self._ctx().stop_guard_enabled)
+
+    def test_settable_via_trailing_keyword(self):
+        self.assertFalse(self._ctx(stop_guard_enabled=False).stop_guard_enabled)
+        self.assertTrue(self._ctx(stop_guard_enabled=True).stop_guard_enabled)
 
 
 class TestUpgradeAndFlags(InstallLayoutTestCase):
@@ -1886,6 +3369,7 @@ class TestInstallShellDelegation(TopicDockTestCase):
             key: os.environ.get(key)
             for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID",
                         "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR",
+                        "TOPICDOCK_STOP_GUARD_DIR",
                         "GROK_CURSOR_RULES_ENABLED")
         }
         for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
@@ -1893,10 +3377,13 @@ class TestInstallShellDelegation(TopicDockTestCase):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
         self.watermark_home = self.tmp_root / "watermarks"
+        self.stop_guard_home = self.tmp_root / "stop-guards"
         self.state_home.mkdir()
         self.watermark_home.mkdir()
+        self.stop_guard_home.mkdir()
         os.environ["XDG_STATE_HOME"] = str(self.state_home)
         os.environ["TOPICDOCK_WATERMARK_DIR"] = str(self.watermark_home)
+        os.environ["TOPICDOCK_STOP_GUARD_DIR"] = str(self.stop_guard_home)
         self.addCleanup(self._restore_sync_env)
 
     def _restore_sync_env(self) -> None:
@@ -2027,15 +3514,22 @@ function writeConfig(hookScript) {
 }
 
 function makeCtx(session) {
-  let handler = null;
+  const handlers = {};
   mod.setup({
     session: {
-      hook(name, fn) { assert.strictEqual(name, "prompt"); handler = fn; },
+      hook(name, fn) { handlers[name] = fn; },
       get: async () => session,
+      context: async () => [],
+      synthetic: async () => {},
+    },
+    event: {
+      subscribe: () => ({
+        [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }),
+      }),
     },
   });
-  assert.strictEqual(typeof handler, "function", "prompt handler not registered");
-  return handler;
+  assert.strictEqual(typeof handlers.prompt, "function", "prompt handler not registered");
+  return handlers.prompt;
 }
 
 // (i) 非空 stdout：钩子 promise 只能在突变已生效后 settle
@@ -2088,6 +3582,922 @@ console.log("QS2_HOOK_ASYNC_OK");
 """
 
 
+_M3_POINTER = "[TopicDock sync] alpha advanced -> topicdock use alpha"
+_M3_NUDGE = "[TopicDock stop-guard] No topic is mounted in this session yet."
+_M3_TURN_STAMP = 1700000002.5
+
+
+def _write_m3_stub(
+    stage, name, probe_stdout="", stop_stdout="", stop_sleep=0.0, stop_exit=0
+):
+    """写 M3 桩钩子脚本（probe/stop-check 合体）：
+
+    argv 追加记录到 calls.log；stop-check stdin 记录到 stdin.log；probe 与
+    stop-check 分别按参数输出（sleep/exit 用于超时/失败路径）。
+    """
+    calls_log = str(stage / "calls.log")
+    stdin_log = str(stage / "stdin.log")
+    lines = [
+        "import json, sys, time",
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''",
+        "with open(%r, 'a', encoding='utf-8') as fh:" % calls_log,
+        "    fh.write(json.dumps({'cmd': cmd, 'argv': sys.argv[1:]}) + '\\n')",
+        "if cmd == 'probe':",
+        "    sys.stdout.write(%r)" % (probe_stdout,),
+        "else:",
+        "    raw = sys.stdin.read()",
+        "    with open(%r, 'a', encoding='utf-8') as fh:" % stdin_log,
+        "        fh.write(raw.strip() + '\\n')",
+    ]
+    if stop_sleep:
+        lines.append("    time.sleep(%r)" % (stop_sleep,))
+    if stop_exit:
+        lines.append("    sys.exit(%d)" % stop_exit)
+    if stop_stdout:
+        lines.append("    sys.stdout.write(%r)" % (stop_stdout,))
+    (stage / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+_M3_DELIVERY_DRIVER = r"""
+import assert from "node:assert";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import mod, {
+  appendPointer,
+  appendLegacyDelivery,
+  attachDeliveryToMessages,
+  normalizeBlock,
+  parseVersion,
+  supportsMetadataDelivery,
+  stopGuardDisabledByEnv,
+} from "./plugin/index.js";
+
+const pyBin = process.env.TOPICDOCK_TEST_PY;
+assert.ok(pyBin, "TOPICDOCK_TEST_PY missing");
+const stage = process.cwd();
+const callsLog = join(stage, "calls.log");
+const pointer = "[TopicDock sync] alpha advanced -> topicdock use alpha";
+const nudge = "[TopicDock stop-guard] No topic is mounted in this session yet.";
+
+function writeConfig(hookScript) {
+  writeFileSync(
+    join(stage, "plugin", "plugin-config.json"),
+    JSON.stringify({ v: 1, managed_by: "topicdock", python_bin: pyBin, hook_script: hookScript }),
+  );
+}
+function clearCalls() { try { unlinkSync(callsLog); } catch {} }
+function readCalls() {
+  if (!existsSync(callsLog)) return [];
+  return readFileSync(callsLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+function makeCtx(opts = {}) {
+  const handlers = {};
+  const calls = { synthetic: [], subscribe: 0 };
+  const ctx = {
+    app: opts.app,
+    location: opts.location,
+    session: {
+      hook(name, fn) { handlers[name] = fn; },
+      async get() { return opts.session || {}; },
+      async context() { return []; },
+      async synthetic(payload) { calls.synthetic.push(payload); },
+    },
+    event: {
+      subscribe() {
+        calls.subscribe += 1;
+        return { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) };
+      },
+    },
+  };
+  mod.setup(ctx);
+  return { ctx, handlers, calls };
+}
+
+// ---- pure helpers ----
+assert.deepStrictEqual(parseVersion("2.4.4"), [2, 4, 4]);
+assert.deepStrictEqual(parseVersion("v2.3.0"), [2, 3, 0]);
+assert.strictEqual(parseVersion("abc"), null);
+assert.strictEqual(parseVersion("2.x"), null);
+assert.strictEqual(parseVersion(undefined), null);
+assert.strictEqual(supportsMetadataDelivery("2.3.0"), true);
+assert.strictEqual(supportsMetadataDelivery("v2.3.0"), true);
+assert.strictEqual(supportsMetadataDelivery("2.4.4"), true);
+assert.strictEqual(supportsMetadataDelivery("10.0.0"), true);
+assert.strictEqual(supportsMetadataDelivery("2.2.9"), false);
+assert.strictEqual(supportsMetadataDelivery("1.9.9"), false);
+assert.strictEqual(supportsMetadataDelivery(undefined), false);
+assert.strictEqual(supportsMetadataDelivery("abc"), false);
+assert.strictEqual(supportsMetadataDelivery("2.x"), false);
+assert.strictEqual(stopGuardDisabledByEnv({ TOPICDOCK_STOP_GUARD: "0" }), true);
+assert.strictEqual(stopGuardDisabledByEnv({ TOPICDOCK_STOP_GUARD: " FALSE " }), true);
+assert.strictEqual(stopGuardDisabledByEnv({ TOPICDOCK_STOP_GUARD: "off" }), true);
+assert.strictEqual(stopGuardDisabledByEnv({ TOPICDOCK_STOP_GUARD: "no" }), true);
+assert.strictEqual(stopGuardDisabledByEnv({}), false);
+assert.strictEqual(stopGuardDisabledByEnv({ TOPICDOCK_STOP_GUARD: "1" }), false);
+assert.strictEqual(stopGuardDisabledByEnv({ TOPICDOCK_STOP_GUARD: "yes" }), false);
+assert.strictEqual(stopGuardDisabledByEnv({ TOPICDOCK_STOP_GUARD: "enabled" }), false);
+assert.strictEqual(appendLegacyDelivery("p", "ptr", "ndg"), "p\n\nndg\n\nptr");
+assert.strictEqual(appendLegacyDelivery("p", "", "ndg"), "p\n\nndg");
+assert.strictEqual(appendLegacyDelivery("p", "ptr", ""), "p\n\nptr");
+assert.strictEqual(appendLegacyDelivery("p", "x".repeat(601), ""), "p");
+assert.strictEqual(appendLegacyDelivery("p", "", "n".repeat(601)), "p");
+assert.strictEqual(normalizeBlock("  x  "), "x");
+assert.strictEqual(normalizeBlock("x".repeat(600)), "x".repeat(600));
+assert.strictEqual(normalizeBlock("x".repeat(601)), "");
+assert.strictEqual(normalizeBlock("   "), "");
+assert.strictEqual(appendPointer("hello", ""), "hello");
+
+// (a) semver >= 2.3.0 -> metadata-only delivery, prompt.text byte-identical
+writeConfig(join(stage, "stub_hook_both.py"));
+clearCalls();
+let env = makeCtx({ app: { version: "2.4.4" }, location: { directory: "/proj" } });
+let event = { sessionID: "ses-a", prompt: { text: "hello" }, metadata: { keep: 1 } };
+const promptObj = event.prompt;
+await env.handlers.prompt(event);
+assert.strictEqual(event.prompt, promptObj);
+assert.strictEqual(event.prompt.text, "hello");
+assert.strictEqual(event.metadata.keep, 1);
+assert.strictEqual(event.metadata.topicdock_pointer, pointer);
+assert.strictEqual(event.metadata.topicdock_nudge, nudge);
+let calls = readCalls();
+assert.strictEqual(calls.length, 1);
+assert.strictEqual(calls[0].cmd, "probe");
+assert.deepStrictEqual(calls[0].argv, [
+  "probe", "--session-id", "ses-a", "--client", "opencode",
+  "--stamp-turn", "--format", "json",
+]);
+
+// "v2.3.0" (leading v) also metadata path; pointer-only probe omits nudge key
+writeConfig(join(stage, "stub_hook_pointer.py"));
+clearCalls();
+env = makeCtx({ app: { version: "v2.3.0" } });
+event = { sessionID: "ses-b", prompt: { text: "hi" } };
+await env.handlers.prompt(event);
+assert.strictEqual(event.prompt.text, "hi");
+assert.strictEqual(event.metadata.topicdock_pointer, pointer);
+assert.strictEqual("topicdock_nudge" in event.metadata, false);
+assert.deepStrictEqual(readCalls()[0].argv, [
+  "probe", "--session-id", "ses-b", "--client", "opencode",
+  "--stamp-turn", "--format", "json",
+]);
+
+// (b) < 2.3.0 / missing ctx.app / unparseable version -> legacy prompt.text append
+for (const version of ["2.2.7", null, "abc", "2.x"]) {
+  writeConfig(join(stage, "stub_hook_both.py"));
+  clearCalls();
+  const app = version === null ? undefined : { version };
+  const legacyEnv = makeCtx({ app });
+  const legacyEvent = { sessionID: "ses-legacy", prompt: { text: "hello" } };
+  await legacyEnv.handlers.prompt(legacyEvent);
+  assert.strictEqual(
+    legacyEvent.prompt.text,
+    "hello\n\n" + nudge + "\n\n" + pointer,
+    "legacy append for version " + String(version),
+  );
+  assert.strictEqual(
+    legacyEvent.metadata,
+    undefined,
+    "legacy path must not write metadata: " + String(version),
+  );
+  assert.deepStrictEqual(readCalls()[0].argv, [
+    "probe", "--session-id", "ses-legacy", "--client", "opencode",
+    "--stamp-turn", "--format", "json",
+  ]);
+}
+
+// legacy raw (non-JSON) probe stdout tolerance vs metadata-path strict JSON
+writeConfig(join(stage, "stub_hook_raw.py"));
+env = makeCtx({ app: { version: "2.2.7" } });
+event = { sessionID: "ses-raw", prompt: { text: "hello" } };
+await env.handlers.prompt(event);
+assert.strictEqual(event.prompt.text, "hello\n\n" + pointer);
+env = makeCtx({ app: { version: "2.4.4" } });
+event = { sessionID: "ses-raw2", prompt: { text: "hello" } };
+await env.handlers.prompt(event);
+assert.strictEqual(event.prompt.text, "hello");
+assert.strictEqual(event.metadata, undefined);
+
+// empty probe stdout -> event untouched
+writeConfig(join(stage, "stub_hook_empty.py"));
+env = makeCtx({ app: { version: "2.4.4" } });
+event = { sessionID: "ses-empty", prompt: { text: "keep" }, metadata: { a: 1 } };
+await env.handlers.prompt(event);
+assert.strictEqual(event.prompt.text, "keep");
+assert.deepStrictEqual(event.metadata, { a: 1 });
+
+// subagent skip on metadata path (no probe, no metadata, no prompt mutation)
+clearCalls();
+env = makeCtx({ app: { version: "2.4.4" }, session: { parentID: "ses-parent" } });
+event = { sessionID: "ses-sub", prompt: { text: "sub" } };
+await env.handlers.prompt(event);
+assert.strictEqual(readCalls().length, 0);
+assert.strictEqual(event.prompt.text, "sub");
+assert.strictEqual(event.metadata, undefined);
+
+// context hook: shallow copies, all three content forms, exact full-value dedup
+writeConfig(join(stage, "stub_hook_both.py"));
+env = makeCtx({ app: { version: "2.4.4" } });
+clearCalls();
+const srcStringContent = {
+  role: "user",
+  content: "hi",
+  metadata: { topicdock_pointer: pointer, topicdock_nudge: nudge },
+};
+const srcArrayContent = {
+  role: "user",
+  content: [{ type: "text", text: "hi" }],
+  metadata: { topicdock_pointer: pointer },
+};
+const srcArrayParts = {
+  role: "user",
+  parts: [{ type: "text", text: "hi" }],
+  metadata: { topicdock_pointer: pointer },
+};
+const srcDedupFull = {
+  role: "user",
+  content: "hi\n\n" + pointer,
+  metadata: { topicdock_pointer: pointer, topicdock_nudge: nudge },
+};
+const srcPartial = {
+  role: "user",
+  content: "I quoted [TopicDock sync] before",
+  metadata: { topicdock_pointer: pointer },
+};
+const srcOversized = {
+  role: "user",
+  content: "hi",
+  metadata: { topicdock_pointer: "z".repeat(601) },
+};
+const srcAssistant = {
+  role: "assistant",
+  content: "hi",
+  metadata: { topicdock_pointer: pointer },
+};
+const srcArrayDedup = {
+  role: "user",
+  content: [{ type: "text", text: pointer }],
+  metadata: { topicdock_pointer: pointer, topicdock_nudge: nudge },
+};
+const messages = [
+  srcStringContent,
+  srcArrayContent,
+  srcArrayParts,
+  srcDedupFull,
+  srcPartial,
+  srcOversized,
+  srcAssistant,
+  srcArrayDedup,
+];
+const originalArray = messages.slice();
+const contextEvent = { messages };
+await env.handlers.context(contextEvent);
+const out = contextEvent.messages;
+assert.notStrictEqual(out, messages);
+assert.strictEqual(readCalls().length, 0, "context hook must not spawn a subprocess");
+assert.deepStrictEqual(messages, originalArray, "source array must not be mutated");
+assert.strictEqual(srcArrayContent.content.length, 1);
+assert.strictEqual(srcArrayParts.parts.length, 1);
+assert.strictEqual(srcStringContent.content, "hi");
+assert.strictEqual(srcDedupFull.content, "hi\n\n" + pointer);
+assert.strictEqual(srcStringContent.metadata.topicdock_pointer, pointer);
+assert.strictEqual(out[0].content, "hi\n\n" + pointer + "\n\n" + nudge);
+assert.notStrictEqual(out[0], srcStringContent);
+assert.deepStrictEqual(out[1].content, [
+  { type: "text", text: "hi" },
+  { type: "text", text: "\n\n" + pointer },
+]);
+assert.notStrictEqual(out[1].content, srcArrayContent.content);
+assert.deepStrictEqual(out[2].parts, [
+  { type: "text", text: "hi" },
+  { type: "text", text: "\n\n" + pointer },
+]);
+assert.notStrictEqual(out[2].parts, srcArrayParts.parts);
+assert.strictEqual(out[3].content, "hi\n\n" + pointer + "\n\n" + nudge);
+assert.strictEqual(out[4].content, "I quoted [TopicDock sync] before\n\n" + pointer);
+assert.strictEqual(out[5], srcOversized);
+assert.strictEqual(out[6], srcAssistant);
+assert.deepStrictEqual(out[7].content, [
+  { type: "text", text: pointer },
+  { type: "text", text: "\n\n" + nudge },
+]);
+
+// pure helper: unchanged messages return same reference; non-array passthrough
+const unchangedMessages = [
+  { role: "user", content: "x\n\n" + pointer, metadata: { topicdock_pointer: pointer } },
+  { role: "assistant", content: "y" },
+];
+assert.strictEqual(attachDeliveryToMessages(unchangedMessages), unchangedMessages);
+assert.strictEqual(attachDeliveryToMessages("not-array"), "not-array");
+
+// integration: metadata written by prompt hook feeds the context attach
+const integEnv = makeCtx({ app: { version: "2.4.4" } });
+const promptEv = { sessionID: "ses-integ", prompt: { text: "do it" } };
+await integEnv.handlers.prompt(promptEv);
+const userMsg = { role: "user", content: "do it", metadata: { ...promptEv.metadata } };
+const contextEv = { messages: [userMsg] };
+await integEnv.handlers.context(contextEv);
+assert.strictEqual(contextEv.messages[0].content, "do it\n\n" + pointer + "\n\n" + nudge);
+assert.strictEqual(userMsg.content, "do it");
+
+console.log("M3_DELIVERY_OK");
+"""
+
+_M3_STOP_GUARD_DRIVER = r"""
+import assert from "node:assert";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import mod from "./plugin/index.js";
+
+const pyBin = process.env.TOPICDOCK_TEST_PY;
+assert.ok(pyBin, "TOPICDOCK_TEST_PY missing");
+const stage = process.cwd();
+const callsLog = join(stage, "calls.log");
+const stdinLog = join(stage, "stdin.log");
+const pointer = "[TopicDock sync] alpha advanced -> topicdock use alpha";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitFor(predicate, timeoutMs = 3000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return true;
+    await sleep(20);
+  }
+  return predicate();
+}
+
+function writeConfig(hookScript, extra = {}) {
+  writeFileSync(
+    join(stage, "plugin", "plugin-config.json"),
+    JSON.stringify({ v: 1, managed_by: "topicdock", python_bin: pyBin, hook_script: hookScript, ...extra }),
+  );
+}
+function clearLogs() {
+  for (const p of [callsLog, stdinLog]) { try { unlinkSync(p); } catch {} }
+}
+function readLines(path) {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split("\n").filter((line) => line.trim() !== "");
+}
+function readCalls() { return readLines(callsLog).map((line) => JSON.parse(line)); }
+function readStdinPayloads() { return readLines(stdinLog).map((line) => JSON.parse(line)); }
+function stopCalls() { return readCalls().filter((c) => c.cmd === "stop-check"); }
+function probeCalls() { return readCalls().filter((c) => c.cmd === "probe"); }
+
+function makeSubscription() {
+  const queue = [];
+  let pending = null;
+  let closed = false;
+  const iterable = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
+          if (closed) return Promise.resolve({ value: undefined, done: true });
+          return new Promise((resolve) => { pending = resolve; });
+        },
+        return() {
+          closed = true;
+          if (pending) {
+            const r = pending;
+            pending = null;
+            r({ value: undefined, done: true });
+          }
+          return Promise.resolve({ value: undefined, done: true });
+        },
+      };
+    },
+  };
+  return {
+    iterable,
+    push(event) {
+      if (closed) return;
+      if (pending) {
+        const r = pending;
+        pending = null;
+        r({ value: event, done: false });
+      } else {
+        queue.push(event);
+      }
+    },
+  };
+}
+
+function makeCtx(opts = {}) {
+  const handlers = {};
+  const calls = {
+    hookNames: [],
+    synthetic: [],
+    syntheticAt: [],
+    subscribeArgs: [],
+    contextCalls: 0,
+    getCalls: 0,
+  };
+  let sub = null;
+  const session = opts.session || {};
+  const sessionApi = {
+    hook(name, fn) {
+      calls.hookNames.push(name);
+      if (opts.throwOn === name) throw new Error("hook unsupported: " + name);
+      handlers[name] = fn;
+    },
+    async context() {
+      calls.contextCalls += 1;
+      return typeof opts.messages === "function" ? opts.messages() : (opts.messages || []);
+    },
+    async synthetic(payload) {
+      calls.syntheticAt.push(Date.now());
+      if (opts.syntheticThrows) throw new Error("synthetic failed");
+      calls.synthetic.push(payload);
+    },
+  };
+  if (opts.getMode !== "missing") {
+    sessionApi.get = async () => {
+      calls.getCalls += 1;
+      if (opts.getMode === "reject") throw new Error("session lookup failed");
+      if (opts.getMode === "null") return null;
+      if (opts.getMode === "undefined") return undefined;
+      return session;
+    };
+  }
+  const ctx = {
+    app: opts.app === undefined ? { version: "2.4.4" } : opts.app,
+    location: opts.location,
+    session: sessionApi,
+    event: {
+      subscribe(args) {
+        calls.subscribeArgs.push(args);
+        sub = makeSubscription();
+        return sub.iterable;
+      },
+    },
+  };
+  const cleanup = mod.setup(ctx);
+  return {
+    ctx, handlers, calls, cleanup,
+    pushEvent(event) {
+      assert.ok(sub, "event.subscribe was not registered");
+      sub.push(event);
+    },
+  };
+}
+
+// Surface B: Session.Message.Info records (type discriminator, assistant
+// parts in `content`, snapshot.files). Mirrors production session.context().
+function userMsg(id, text, metadata) {
+  return { type: "user", id, content: text, metadata: metadata || {} };
+}
+function syntheticMsg(id, text, metadata) {
+  return {
+    type: "synthetic",
+    id,
+    content: text,
+    metadata: metadata || { topicdock_stop_guard: true },
+  };
+}
+function assistantMsg(id, text, opts = {}) {
+  const content = [];
+  if (text) content.push({ type: "text", text });
+  if (opts.reasoning) content.push({ type: "reasoning", text: opts.reasoning });
+  for (let i = 0; i < (opts.tools || 0); i += 1) content.push({ type: "tool", name: "bash" });
+  return { type: "assistant", id, content, snapshot: { files: opts.files || [] } };
+}
+
+// S1: dual registration + dual fire dedup + synthetic payload + follow-up new key
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+let messages = [
+  userMsg("u1", "do work"),
+  assistantMsg("a1", "done", { reasoning: "thinking", tools: 2, files: ["a.js", "b.js"] }),
+];
+let env = makeCtx({ location: { directory: "/proj" }, messages: () => messages });
+assert.deepStrictEqual(env.calls.hookNames, ["prompt", "context", "experimental.idle"]);
+assert.strictEqual(env.calls.subscribeArgs.length, 1);
+assert.deepStrictEqual(env.calls.subscribeArgs[0].types, ["session.execution.succeeded"]);
+assert.strictEqual(typeof env.calls.subscribeArgs[0].signal.aborted, "boolean");
+assert.strictEqual(env.calls.subscribeArgs[0].signal.aborted, false);
+assert.strictEqual(typeof env.cleanup, "function");
+
+let promptEv = { sessionID: "ses-1", prompt: { text: "do work" } };
+await env.handlers.prompt(promptEv);
+assert.strictEqual(promptEv.prompt.text, "do work");
+assert.strictEqual(promptEv.metadata.topicdock_pointer, pointer);
+clearLogs();
+
+await env.handlers["experimental.idle"]({ sessionID: "ses-1" });
+assert.strictEqual(stopCalls().length, 1);
+assert.strictEqual(env.calls.synthetic.length, 1);
+const syn = env.calls.synthetic[0];
+assert.strictEqual(syn.sessionID, "ses-1");
+assert.strictEqual(syn.resume, true);
+assert.strictEqual(syn.metadata.topicdock_stop_guard, true);
+assert.strictEqual(syn.description, "TopicDock: 检查是否需要保存本轮进展");
+assert.ok(syn.text.includes("[TopicDock stop-guard]"));
+assert.match(syn.id, /^topicdock-stop-guard-[0-9a-f]{24}$/);
+const firstSyntheticId = syn.id;
+assert.deepStrictEqual(stopCalls()[0].argv, [
+  "stop-check", "--session-id", "ses-1", "--client", "opencode", "--stdin",
+]);
+const s1Payload = readStdinPayloads()[0];
+assert.strictEqual(s1Payload.stop_hook_active, false);
+assert.strictEqual(s1Payload.turn_files_changed, 2);
+assert.strictEqual(s1Payload.turn_tool_calls, 2);
+assert.ok(s1Payload.last_assistant_message.includes("done"));
+assert.ok(s1Payload.last_assistant_message.includes("thinking"));
+assert.strictEqual(s1Payload.turn_started_at, 1700000002.5);
+assert.strictEqual(s1Payload.session_id, "ses-1");
+assert.ok(!("background_tasks" in s1Payload));
+
+// idle again, same assistant message -> dedup
+await env.handlers["experimental.idle"]({ sessionID: "ses-1" });
+assert.strictEqual(stopCalls().length, 1);
+assert.strictEqual(env.calls.synthetic.length, 1);
+
+// succeeded same assistant message -> dedup (dual-path -> one stop-check + one synthetic)
+env.pushEvent({ id: "evt_1", sessionID: "ses-1", location: { directory: "/proj" } });
+await sleep(300);
+assert.strictEqual(stopCalls().length, 1);
+assert.strictEqual(env.calls.synthetic.length, 1);
+
+// follow-up turn with NEW lastAssistantMessageID -> stop-check runs AGAIN
+messages = [
+  userMsg("u1", "do work"),
+  assistantMsg("a1", "done", { reasoning: "thinking", tools: 2, files: ["a.js", "b.js"] }),
+  syntheticMsg("u-syn", syn.text),
+  assistantMsg("a2", "saved", { tools: 0, files: [] }),
+];
+clearLogs();
+await env.handlers["experimental.idle"]({ sessionID: "ses-1" });
+assert.strictEqual(stopCalls().length, 1, "follow-up turn must re-run stop-check");
+assert.strictEqual(env.calls.synthetic.length, 2);
+const followPayload = readStdinPayloads()[0];
+assert.strictEqual(followPayload.stop_hook_active, true);
+assert.strictEqual(followPayload.last_assistant_message, "saved");
+assert.strictEqual(followPayload.turn_files_changed, 0);
+assert.strictEqual(followPayload.turn_tool_calls, 0);
+assert.notStrictEqual(env.calls.synthetic[1].id, firstSyntheticId);
+assert.match(env.calls.synthetic[1].id, /^topicdock-stop-guard-[0-9a-f]{24}$/);
+
+// S1b: multi-assistant-record turn aggregation (tools summed, files unioned,
+// last_assistant_message from the FINAL assistant record only)
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+const aggMessages = [
+  userMsg("u1", "refactor"),
+  assistantMsg("m1", "step 1", { tools: 1, files: ["a.js", "b.js"] }),
+  assistantMsg("m2", "step 2", { tools: 2, files: { "b.js": true, "c.js": true } }),
+  assistantMsg("m3", "done", {}),
+];
+env = makeCtx({ messages: () => aggMessages });
+await env.handlers.prompt({ sessionID: "ses-agg", prompt: { text: "refactor" } });
+clearLogs();
+await env.handlers["experimental.idle"]({ sessionID: "ses-agg" });
+assert.strictEqual(stopCalls().length, 1);
+const aggPayload = readStdinPayloads()[0];
+assert.strictEqual(aggPayload.turn_tool_calls, 3, "tool calls must sum across assistant steps");
+assert.strictEqual(aggPayload.turn_files_changed, 3, "snapshot.files must union across assistant steps");
+assert.strictEqual(aggPayload.last_assistant_message, "done");
+assert.strictEqual(aggPayload.stop_hook_active, false);
+
+// S1c: tolerant legacy role/parts fallback when `type`/`content` are absent
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+const legacyRoleMessages = [
+  { role: "user", id: "l-u1", content: "hi", metadata: {} },
+  {
+    role: "assistant",
+    id: "l-a1",
+    parts: [{ type: "tool" }, { type: "text", text: "legacy done" }],
+    snapshot: { files: ["legacy.js"] },
+  },
+];
+env = makeCtx({ messages: () => legacyRoleMessages });
+await env.handlers.prompt({ sessionID: "ses-legacy", prompt: { text: "hi" } });
+clearLogs();
+await env.handlers["experimental.idle"]({ sessionID: "ses-legacy" });
+assert.strictEqual(stopCalls().length, 1);
+const legacyPayload = readStdinPayloads()[0];
+assert.strictEqual(legacyPayload.turn_tool_calls, 1);
+assert.strictEqual(legacyPayload.turn_files_changed, 1);
+assert.strictEqual(legacyPayload.last_assistant_message, "legacy done");
+assert.strictEqual(legacyPayload.stop_hook_active, false);
+clearLogs();
+const legacyMarkerMessages = [
+  { role: "user", id: "l-u2", content: "[TopicDock stop-guard]", metadata: { topicdock_stop_guard: true } },
+  { role: "assistant", id: "l-a2", parts: [{ type: "text", text: "ok" }], snapshot: { files: [] } },
+];
+env = makeCtx({ messages: () => legacyMarkerMessages });
+await env.handlers["experimental.idle"]({ sessionID: "ses-legacy2" });
+assert.strictEqual(readStdinPayloads()[0].stop_hook_active, true);
+
+// synthetic id is deterministic across plugin instances for the same dedup key
+writeConfig(join(stage, "stub_hook_resume.py"));
+const detMessages = [userMsg("u1", "hi"), assistantMsg("a1", "done")];
+const det1 = makeCtx({ messages: () => detMessages });
+await det1.handlers.prompt({ sessionID: "ses-det", prompt: { text: "hi" } });
+await det1.handlers["experimental.idle"]({ sessionID: "ses-det" });
+const det2 = makeCtx({ messages: () => detMessages });
+await det2.handlers.prompt({ sessionID: "ses-det", prompt: { text: "hi" } });
+await det2.handlers["experimental.idle"]({ sessionID: "ses-det" });
+assert.strictEqual(det1.calls.synthetic.length, 1);
+assert.strictEqual(det2.calls.synthetic.length, 1, "state must be per plugin instance");
+assert.strictEqual(det1.calls.synthetic[0].id, det2.calls.synthetic[0].id);
+
+// S2: only-succeeded fallback + ~150ms yield + idle-after-succeeded dedup
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+const s2Messages = [userMsg("u1", "hi"), assistantMsg("b1", "done", { tools: 1, files: ["x.js"] })];
+env = makeCtx({ location: { directory: "/proj" }, messages: () => s2Messages });
+await env.handlers.prompt({ sessionID: "ses-2", prompt: { text: "hi" } });
+clearLogs();
+const t0 = Date.now();
+env.pushEvent({ id: "evt_2", sessionID: "ses-2", location: { directory: "/proj" } });
+assert.ok(await waitFor(() => env.calls.synthetic.length === 1), "succeeded-only fallback must fire");
+assert.strictEqual(stopCalls().length, 1);
+const yieldElapsed = env.calls.syntheticAt[0] - t0;
+assert.ok(yieldElapsed >= 140, "150ms yield must elapse before stop-check (actual " + yieldElapsed + "ms)");
+assert.strictEqual(env.calls.synthetic[0].sessionID, "ses-2");
+await sleep(120);
+assert.strictEqual(stopCalls().length, 1);
+assert.strictEqual(env.calls.synthetic.length, 1);
+await env.handlers["experimental.idle"]({ sessionID: "ses-2" });
+assert.strictEqual(stopCalls().length, 1, "idle after succeeded must dedup");
+assert.strictEqual(env.calls.synthetic.length, 1);
+
+// S3: experimental.idle registration throwing leaves the plugin functional
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+const s3Messages = [userMsg("u1", "hi"), assistantMsg("c1", "done", {})];
+env = makeCtx({ throwOn: "experimental.idle", location: { directory: "/proj" }, messages: () => s3Messages });
+assert.strictEqual(env.handlers["experimental.idle"], undefined);
+assert.strictEqual(typeof env.handlers.prompt, "function");
+assert.strictEqual(typeof env.handlers.context, "function");
+assert.strictEqual(env.calls.subscribeArgs.length, 1);
+const p3 = { sessionID: "ses-3", prompt: { text: "hi" } };
+await env.handlers.prompt(p3);
+assert.strictEqual(p3.metadata.topicdock_pointer, pointer);
+clearLogs();
+env.pushEvent({ id: "evt_3", sessionID: "ses-3", location: { directory: "/proj" } });
+assert.ok(await waitFor(() => env.calls.synthetic.length === 1));
+assert.strictEqual(stopCalls().length, 1);
+
+// S4: cleanup aborts the subscription and leaves both handlers inert
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+env = makeCtx({ location: { directory: "/proj" }, messages: () => s3Messages });
+const signal4 = env.calls.subscribeArgs[0].signal;
+assert.strictEqual(signal4.aborted, false);
+env.cleanup();
+assert.strictEqual(signal4.aborted, true, "cleanup must abort the subscription controller");
+clearLogs();
+env.pushEvent({ id: "evt_4", sessionID: "ses-4", location: { directory: "/proj" } });
+await sleep(350);
+await env.handlers["experimental.idle"]({ sessionID: "ses-4" });
+assert.strictEqual(stopCalls().length, 0, "cleanup must leave both handlers inert");
+assert.strictEqual(env.calls.synthetic.length, 0);
+
+// S5: location mismatch skips; missing location on either side matches
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+env = makeCtx({ location: { directory: "/proj-a" }, messages: () => s3Messages });
+env.pushEvent({ id: "evt_5", sessionID: "ses-5", location: { directory: "/proj-b" } });
+await sleep(300);
+assert.strictEqual(stopCalls().length, 0, "location mismatch must skip stop-check");
+assert.strictEqual(env.calls.synthetic.length, 0);
+env = makeCtx({ location: undefined, messages: () => s3Messages });
+clearLogs();
+env.pushEvent({ id: "evt_5b", sessionID: "ses-5b", location: { directory: "/proj-b" } });
+assert.ok(await waitFor(() => stopCalls().length === 1));
+env = makeCtx({ location: { directory: "/proj-a" }, messages: () => s3Messages });
+clearLogs();
+env.pushEvent({ id: "evt_5c", sessionID: "ses-5c" });
+assert.ok(await waitFor(() => stopCalls().length === 1));
+
+// S6: newer-user-message race after the 150ms yield cancels stop-check
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+let raceMessages = [userMsg("u1", "hi"), assistantMsg("r1", "done", {})];
+env = makeCtx({ location: { directory: "/proj" }, messages: () => raceMessages });
+env.pushEvent({ id: "evt_6", sessionID: "ses-6", location: { directory: "/proj" } });
+await sleep(50);
+raceMessages = [
+  userMsg("u1", "hi"),
+  assistantMsg("r1", "done", {}),
+  userMsg("u2", "newer prompt", {}),
+];
+await sleep(350);
+assert.strictEqual(stopCalls().length, 0, "newer user message must cancel stop-check");
+assert.strictEqual(env.calls.synthetic.length, 0);
+
+// trailing synthetic record after assistant does NOT count as a race
+const synthAfterMessages = [
+  userMsg("u1", "hi"),
+  assistantMsg("r2", "done", {}),
+  syntheticMsg("u-syn", "[TopicDock stop-guard] ..."),
+];
+env = makeCtx({ location: { directory: "/proj" }, messages: () => synthAfterMessages });
+clearLogs();
+env.pushEvent({ id: "evt_6b", sessionID: "ses-6b", location: { directory: "/proj" } });
+assert.ok(await waitFor(() => env.calls.synthetic.length === 1));
+assert.strictEqual(stopCalls().length, 1);
+assert.strictEqual(readStdinPayloads()[0].stop_hook_active, true);
+
+// S7: action none / empty / unparsable / fail / slow -> no synthetic, key marked handled
+for (const [stub, label] of [
+  ["stub_hook_none.py", "none"],
+  ["stub_hook_empty.py", "empty"],
+  ["stub_hook_badjson.py", "badjson"],
+  ["stub_hook_fail.py", "fail"],
+  ["stub_hook_slow.py", "slow"],
+]) {
+  writeConfig(join(stage, stub));
+  clearLogs();
+  const stubMessages = [userMsg("u1", "hi"), assistantMsg("n-" + label, "done", {})];
+  env = makeCtx({ messages: () => stubMessages });
+  const started = Date.now();
+  await env.handlers["experimental.idle"]({ sessionID: "ses-" + label });
+  const elapsed = Date.now() - started;
+  assert.strictEqual(stopCalls().length, 1, label + " must invoke stop-check once");
+  assert.strictEqual(env.calls.synthetic.length, 0, label + " must not emit synthetic");
+  if (label === "slow") {
+    assert.ok(elapsed >= 400 && elapsed < 1800, "slow stop-check must bound near 500ms (actual " + elapsed + "ms)");
+  }
+  await env.handlers["experimental.idle"]({ sessionID: "ses-" + label });
+  assert.strictEqual(stopCalls().length, 1, label + " dedup key must be marked handled");
+}
+
+// S8: synthetic failure never throws out of the handler
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+env = makeCtx({
+  syntheticThrows: true,
+  messages: () => [userMsg("u1", "hi"), assistantMsg("sf1", "done", {})],
+});
+await env.handlers["experimental.idle"]({ sessionID: "ses-sf" });
+assert.strictEqual(stopCalls().length, 1);
+assert.strictEqual(env.calls.syntheticAt.length, 1);
+assert.strictEqual(env.calls.synthetic.length, 0);
+
+// S9: subagent skip on both paths
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+env = makeCtx({
+  session: { parentID: "ses-parent" },
+  messages: () => [userMsg("u1", "hi"), assistantMsg("sa1", "done", {})],
+});
+await env.handlers["experimental.idle"]({ sessionID: "ses-sub" });
+assert.strictEqual(stopCalls().length, 0);
+assert.strictEqual(env.calls.synthetic.length, 0);
+env.pushEvent({ id: "evt_9", sessionID: "ses-sub", location: { directory: "/proj" } });
+await sleep(300);
+assert.strictEqual(stopCalls().length, 0);
+
+// S10: idle payload tolerates event.data.sessionID and passes background/busy flag through
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+env = makeCtx({ messages: () => [userMsg("u1", "hi"), assistantMsg("bg1", "done", {})] });
+await env.handlers["experimental.idle"]({ data: { sessionID: "ses-bg", busy: true } });
+assert.strictEqual(stopCalls().length, 1);
+assert.strictEqual(readStdinPayloads()[0].background_tasks, true);
+
+// S12: unknown parentage (get rejects / resolves null/undefined / absent) fails
+// open on BOTH the prompt and turn-end paths
+for (const mode of ["reject", "null", "undefined", "missing"]) {
+  writeConfig(join(stage, "stub_hook_resume.py"));
+  clearLogs();
+  env = makeCtx({
+    getMode: mode,
+    location: { directory: "/proj" },
+    messages: () => [userMsg("u1", "hi"), assistantMsg("g1", "done", {})],
+  });
+  const promptEv2 = { sessionID: "ses-get-" + mode, prompt: { text: "untouched" } };
+  await env.handlers.prompt(promptEv2);
+  assert.strictEqual(probeCalls().length, 0, mode + ": prompt must skip on unknown parentage");
+  assert.strictEqual(promptEv2.prompt.text, "untouched");
+  assert.strictEqual(promptEv2.metadata, undefined);
+  await env.handlers["experimental.idle"]({ sessionID: "ses-get-" + mode });
+  env.pushEvent({ id: "evt_get_" + mode, sessionID: "ses-get-" + mode, location: { directory: "/proj" } });
+  await sleep(300);
+  assert.strictEqual(stopCalls().length, 0, mode + ": no turn-end stop-check on unknown parentage");
+  assert.strictEqual(env.calls.synthetic.length, 0);
+  assert.strictEqual(env.calls.contextCalls, 0, "no context read before parentage is proven");
+}
+
+// S11: TOPICDOCK_STOP_GUARD=0 -> no --stamp-turn, no turn-end stop-check; sync pointer still delivered
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+const prevKill = process.env.TOPICDOCK_STOP_GUARD;
+process.env.TOPICDOCK_STOP_GUARD = "0";
+env = makeCtx({
+  location: { directory: "/proj" },
+  messages: () => [userMsg("u1", "hi"), assistantMsg("ks1", "done", {})],
+});
+const ksPrompt = { sessionID: "ses-ks", prompt: { text: "hi" } };
+await env.handlers.prompt(ksPrompt);
+assert.strictEqual(ksPrompt.prompt.text, "hi");
+assert.strictEqual(ksPrompt.metadata.topicdock_pointer, pointer);
+assert.strictEqual(ksPrompt.metadata.topicdock_nudge, "[TopicDock stop-guard] No topic is mounted in this session yet.");
+assert.deepStrictEqual(probeCalls()[0].argv, [
+  "probe", "--session-id", "ses-ks", "--client", "opencode", "--format", "json",
+]);
+clearLogs();
+await env.handlers["experimental.idle"]({ sessionID: "ses-ks" });
+env.pushEvent({ id: "evt_ks", sessionID: "ses-ks", location: { directory: "/proj" } });
+await sleep(300);
+assert.strictEqual(stopCalls().length, 0);
+assert.strictEqual(env.calls.synthetic.length, 0);
+if (prevKill === undefined) delete process.env.TOPICDOCK_STOP_GUARD;
+else process.env.TOPICDOCK_STOP_GUARD = prevKill;
+
+console.log("M3_STOP_GUARD_OK");
+"""
+
+_M3_CONFIG_FALSE_DRIVER = r"""
+import assert from "node:assert";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import mod from "./plugin/index.js";
+
+const pyBin = process.env.TOPICDOCK_TEST_PY;
+assert.ok(pyBin, "TOPICDOCK_TEST_PY missing");
+const stage = process.cwd();
+const callsLog = join(stage, "calls.log");
+const pointer = "[TopicDock sync] alpha advanced -> topicdock use alpha";
+const nudge = "[TopicDock stop-guard] No topic is mounted in this session yet.";
+
+function writeConfig(hookScript, extra = {}) {
+  writeFileSync(
+    join(stage, "plugin", "plugin-config.json"),
+    JSON.stringify({ v: 1, managed_by: "topicdock", python_bin: pyBin, hook_script: hookScript, ...extra }),
+  );
+}
+function clearCalls() { try { unlinkSync(callsLog); } catch {} }
+function readCalls() {
+  if (!existsSync(callsLog)) return [];
+  return readFileSync(callsLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+function makeCtx() {
+  const handlers = {};
+  const calls = { hookNames: [], synthetic: [], subscribeArgs: [] };
+  const ctx = {
+    app: { version: "2.4.4" },
+    location: { directory: "/proj" },
+    session: {
+      hook(name, fn) { calls.hookNames.push(name); handlers[name] = fn; },
+      async get() { return {}; },
+      async context() { return []; },
+      async synthetic(payload) { calls.synthetic.push(payload); },
+    },
+    event: {
+      subscribe(args) {
+        calls.subscribeArgs.push(args);
+        return { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) };
+      },
+    },
+  };
+  const cleanup = mod.setup(ctx);
+  return { ctx, handlers, calls, cleanup };
+}
+
+// plugin-config.json stop_guard: false -> no turn-end registration, no --stamp-turn
+writeConfig(join(stage, "stub_hook_both.py"), { stop_guard: false });
+clearCalls();
+let env = makeCtx();
+assert.deepStrictEqual(env.calls.hookNames, ["prompt", "context"]);
+assert.strictEqual(env.calls.subscribeArgs.length, 0, "stop_guard=false must not subscribe");
+assert.strictEqual(typeof env.cleanup, "function");
+env.cleanup();
+let event = { sessionID: "ses-cfg", prompt: { text: "hi" } };
+await env.handlers.prompt(event);
+assert.strictEqual(event.prompt.text, "hi");
+assert.strictEqual(event.metadata.topicdock_pointer, pointer);
+assert.strictEqual(event.metadata.topicdock_nudge, nudge);
+assert.deepStrictEqual(readCalls()[0].argv, [
+  "probe", "--session-id", "ses-cfg", "--client", "opencode", "--format", "json",
+]);
+
+// tolerant read: ONLY literal boolean false disables; string "false" keeps guard on
+writeConfig(join(stage, "stub_hook_both.py"), { stop_guard: "false" });
+clearCalls();
+env = makeCtx();
+assert.ok(env.calls.hookNames.includes("experimental.idle"));
+assert.strictEqual(env.calls.subscribeArgs.length, 1);
+event = { sessionID: "ses-cfg2", prompt: { text: "hi" } };
+await env.handlers.prompt(event);
+assert.deepStrictEqual(readCalls()[0].argv, [
+  "probe", "--session-id", "ses-cfg2", "--client", "opencode", "--stamp-turn", "--format", "json",
+]);
+
+console.log("M3_CONFIG_FALSE_OK");
+"""
+
+
 class TestOpenCodePlugin(InstallLayoutTestCase):
     """M3：OpenCode V2 薄插件（design M8/C3）安装/卸载对称、manifest、--dest、QS2。"""
 
@@ -2103,10 +4513,11 @@ class TestOpenCodePlugin(InstallLayoutTestCase):
     def _plugin_source(self, name: str) -> Path:
         return _REPO_ROOT / "adapters" / "opencode_plugin" / name
 
-    def _stage_node_plugin(self):
+    def _stage_node_plugin(self, config_overrides=None):
         """node 驱动测试共用布景：插件 + 桩 node_modules/@opencode/plugin 拷入临时目录。
 
         桩的 package.json 带 "type": "module"——不依赖 Node ≥22.12 的语法探测。
+        config_overrides 可注入 stop_guard 或替换 python_bin/hook_script。
         返回 (node 可执行文件, 布景目录)；node 缺失时响亮 skipTest。
         """
         node = shutil.which("node")
@@ -2117,16 +4528,16 @@ class TestOpenCodePlugin(InstallLayoutTestCase):
         plugin.mkdir(parents=True)
         for name in ("index.js", "package.json"):
             shutil.copyfile(self._plugin_source(name), plugin / name)
+        plugin_config = {
+            "v": 1,
+            "managed_by": "topicdock",
+            "python_bin": "/usr/bin/true",
+            "hook_script": "/tmp/topicdock_hook.py",
+        }
+        if config_overrides:
+            plugin_config.update(config_overrides)
         (plugin / "plugin-config.json").write_text(
-            json.dumps(
-                {
-                    "v": 1,
-                    "managed_by": "topicdock",
-                    "python_bin": "/usr/bin/true",
-                    "hook_script": "/tmp/topicdock_hook.py",
-                }
-            ),
-            encoding="utf-8",
+            json.dumps(plugin_config), encoding="utf-8", 
         )
         stub_root = stage / "node_modules" / "@opencode" / "plugin"
         stub_root.mkdir(parents=True)
@@ -2256,13 +4667,46 @@ class TestOpenCodePlugin(InstallLayoutTestCase):
             [e for e in remaining["hooks"] if e.get("client") == "opencode"], []
         )
 
-    def test_index_js_registers_only_prompt_hook(self):
+    def _run_node_driver(self, node, stage, name, source):
+        driver = stage / name
+        driver.write_text(source, encoding="utf-8")
+        env = dict(os.environ, TOPICDOCK_TEST_PY=sys.executable)
+        env.pop("TOPICDOCK_STOP_GUARD", None)
+        proc = subprocess.run(
+            [node, str(driver)],
+            cwd=str(stage), capture_output=True, text=True, timeout=60, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc
+
+    def test_index_js_registers_prompt_context_and_turn_end_guard(self):
+        """注册面钉死：prompt + context + try/catch 内 experimental.idle + 事件订阅，无其他钩子。"""
         text = self._plugin_source("index.js").read_text(encoding="utf-8")
+        self.assertEqual(text.splitlines()[0], "// topicdock:plugin-managed")
+        self.assertIn('id: "topicdock-sync"', text)
         self.assertIn('ctx.session.hook("prompt"', text)
+        self.assertIn('ctx.session.hook("context"', text)
+        self.assertIn('ctx.session.hook("experimental.idle"', text)
+        self.assertIn("ctx.event.subscribe(", text)
+        self.assertIn("session.execution.succeeded", text)
+        self.assertRegex(
+            text,
+            r'try\s*\{\s*ctx\.session\.hook\("experimental\.idle"',
+            "experimental.idle 注册必须在 try/catch 内",
+        )
+        self.assertNotRegex(
+            text, r"await\s+ctx\.event\.subscribe",
+            "event.subscribe 不得在 setup 内 await",
+        )
+        remainder = (
+            text.replace('ctx.session.hook("prompt"', "")
+            .replace('ctx.session.hook("context"', "")
+            .replace('ctx.session.hook("experimental.idle"', "")
+        )
         self.assertNotIn(
             ".hook(",
-            text.replace('ctx.session.hook("prompt"', ""),
-            "只允许注册 prompt 钩子",
+            remainder,
+            "只允许注册 prompt/context/experimental.idle 三个钩子",
         )
 
     def test_append_pointer_semantics_via_node(self):
@@ -2301,6 +4745,264 @@ class TestOpenCodePlugin(InstallLayoutTestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("QS2_HOOK_ASYNC_OK", proc.stdout)
+
+    def test_m3_semver_gated_delivery_and_context_attach_via_node(self):
+        """AC7(a)(b)：semver 门控投递 + context 浅拷贝精确去重 + legacy 追加回落。"""
+        node, stage = self._stage_node_plugin()
+        both = json.dumps(
+            {
+                "v": 1,
+                "status": "OK",
+                "changed": True,
+                "items": [],
+                "pointer": _M3_POINTER,
+                "nudge": _M3_NUDGE,
+                "turn_started_at": _M3_TURN_STAMP,
+            }
+        ) + "\n"
+        pointer_only = json.dumps(
+            {
+                "v": 1,
+                "status": "OK",
+                "changed": True,
+                "items": [],
+                "pointer": _M3_POINTER,
+                "nudge": "",
+                "turn_started_at": _M3_TURN_STAMP,
+            }
+        ) + "\n"
+        _write_m3_stub(stage, "stub_hook_both.py", probe_stdout=both)
+        _write_m3_stub(stage, "stub_hook_pointer.py", probe_stdout=pointer_only)
+        _write_m3_stub(stage, "stub_hook_raw.py", probe_stdout=_M3_POINTER + "\n")
+        _write_m3_stub(stage, "stub_hook_empty.py", probe_stdout="")
+        proc = self._run_node_driver(
+            node, stage, "run_m3_delivery.mjs", _M3_DELIVERY_DRIVER
+        )
+        self.assertIn("M3_DELIVERY_OK", proc.stdout)
+
+    def test_m3_stop_guard_dual_path_matrix_via_node(self):
+        """AC7(c)：双路径注册/去重/清理/竞态/恢复/跟随轮/子会话/杀开关矩阵。"""
+        node, stage = self._stage_node_plugin()
+        probe = json.dumps(
+            {
+                "v": 1,
+                "status": "OK",
+                "changed": True,
+                "items": [],
+                "pointer": _M3_POINTER,
+                "nudge": _M3_NUDGE,
+                "turn_started_at": _M3_TURN_STAMP,
+            }
+        ) + "\n"
+        resume = json.dumps(
+            {
+                "action": "resume",
+                "reason": "[TopicDock stop-guard] save now. If no convergence node was reached, reply with a 1-line no-op and do not call topicdock save.",
+                "description": "TopicDock stop-guard rescue",
+            }
+        ) + "\n"
+        none = json.dumps({"action": "none", "reason": "", "description": ""}) + "\n"
+        _write_m3_stub(stage, "stub_hook_resume.py", probe_stdout=probe, stop_stdout=resume)
+        _write_m3_stub(stage, "stub_hook_none.py", probe_stdout=probe, stop_stdout=none)
+        _write_m3_stub(stage, "stub_hook_empty.py", probe_stdout=probe, stop_stdout="")
+        _write_m3_stub(stage, "stub_hook_badjson.py", probe_stdout=probe, stop_stdout="not-json\n")
+        _write_m3_stub(stage, "stub_hook_fail.py", probe_stdout=probe, stop_exit=1)
+        _write_m3_stub(stage, "stub_hook_slow.py", probe_stdout=probe, stop_sleep=2.0)
+        proc = self._run_node_driver(
+            node, stage, "run_m3_stop_guard.mjs", _M3_STOP_GUARD_DRIVER
+        )
+        self.assertIn("M3_STOP_GUARD_OK", proc.stdout)
+
+    def test_m3_stop_guard_config_false_disables_turn_end_guard_via_node(self):
+        """AC7(d)：plugin-config stop_guard:false → 无 --stamp-turn 且无 turn-end 注册；仅布尔 false 生效。"""
+        node, stage = self._stage_node_plugin()
+        both = json.dumps(
+            {
+                "v": 1,
+                "status": "OK",
+                "changed": True,
+                "items": [],
+                "pointer": _M3_POINTER,
+                "nudge": _M3_NUDGE,
+                "turn_started_at": _M3_TURN_STAMP,
+            }
+        ) + "\n"
+        _write_m3_stub(stage, "stub_hook_both.py", probe_stdout=both)
+        proc = self._run_node_driver(
+            node, stage, "run_m3_config_false.mjs", _M3_CONFIG_FALSE_DRIVER
+        )
+        self.assertIn("M3_CONFIG_FALSE_OK", proc.stdout)
+
+
+class TestM7StopGuardPluginKernelBridge(InstallLayoutTestCase):
+    """M_7/AC2(d) OpenCode 腿跨模块桥：真实插件遥测聚合 → 真实 stop-guard 内核。
+
+    plugin-config 指向仓库真实 `scripts/topicdock_hook.py` 与真实解释器；
+    水位/守卫目录经 harness 隔离 env 传入子进程。重编辑全角问号收尾必须经
+    真实链路救援；短低活动问号全程 0 字节（0 synthetic）。"""
+
+    _stage_node_plugin = TestOpenCodePlugin._stage_node_plugin
+    _plugin_source = TestOpenCodePlugin._plugin_source
+
+    _M7_BRIDGE_DRIVER = r"""
+import assert from "node:assert";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import mod from "./plugin/index.js";
+
+const pyBin = process.env.TOPICDOCK_TEST_PY;
+assert.ok(pyBin, "TOPICDOCK_TEST_PY missing");
+const hookScript = process.env.TOPICDOCK_TEST_HOOK;
+assert.ok(hookScript, "TOPICDOCK_TEST_HOOK missing");
+const stage = process.cwd();
+writeFileSync(
+  join(stage, "plugin", "plugin-config.json"),
+  JSON.stringify({ v: 1, managed_by: "topicdock", python_bin: pyBin, hook_script: hookScript }),
+);
+
+function makeCtx(opts = {}) {
+  const handlers = {};
+  const calls = { synthetic: [] };
+  const ctx = {
+    app: { version: "2.4.4" },
+    location: { directory: stage },
+    session: {
+      hook(name, fn) { handlers[name] = fn; },
+      async get() { return {}; },
+      async context() {
+        return typeof opts.messages === "function" ? opts.messages() : (opts.messages || []);
+      },
+      async synthetic(payload) { calls.synthetic.push(payload); },
+    },
+    event: {
+      subscribe() {
+        return { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) };
+      },
+    },
+  };
+  mod.setup(ctx);
+  return { handlers, calls };
+}
+
+function userMsg(id, text) { return { type: "user", id, content: text, metadata: {} }; }
+function assistantMsg(id, text, opts = {}) {
+  const content = [];
+  if (text) content.push({ type: "text", text });
+  for (let i = 0; i < (opts.tools || 0); i += 1) content.push({ type: "tool", name: "bash" });
+  return { type: "assistant", id, content, snapshot: { files: opts.files || [] } };
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitFor(predicate, timeoutMs = 8000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return true;
+    await sleep(20);
+  }
+  return predicate();
+}
+
+// AC2(d) 重编辑 + 全角问号收尾：真实遥测 → 真实内核 → resume → synthetic
+const heavyMessages = [
+  userMsg("u1", "do work"),
+  assistantMsg("a1", "收尾：本轮工作全部完成？", { tools: 1, files: ["a.js"] }),
+];
+const heavyEnv = makeCtx({ messages: () => heavyMessages });
+await heavyEnv.handlers.prompt({ sessionID: "m7-heavy", prompt: { text: "do work" } });
+await heavyEnv.handlers["experimental.idle"]({ sessionID: "m7-heavy" });
+assert.ok(
+  await waitFor(() => heavyEnv.calls.synthetic.length === 1),
+  "heavy-edit fullwidth question wrap-up must rescue through the real kernel",
+);
+const syn = heavyEnv.calls.synthetic[0];
+assert.strictEqual(syn.sessionID, "m7-heavy");
+assert.strictEqual(syn.resume, true);
+assert.ok(syn.text.includes("[TopicDock stop-guard]"));
+assert.match(syn.id, /^topicdock-stop-guard-[0-9a-f]{24}$/);
+
+// 短低活动问号轮：真实内核 0 字节 → 无 synthetic
+const shortMessages = [
+  userMsg("u2", "quick q"),
+  assistantMsg("a2", "really?", {}),
+];
+const shortEnv = makeCtx({ messages: () => shortMessages });
+await shortEnv.handlers.prompt({ sessionID: "m7-short", prompt: { text: "quick q" } });
+await shortEnv.handlers["experimental.idle"]({ sessionID: "m7-short" });
+await sleep(400);
+assert.strictEqual(
+  shortEnv.calls.synthetic.length, 0,
+  "short low-activity question must stay 0-byte through the real kernel",
+);
+
+console.log("M7_BRIDGE_OK");
+"""
+
+    @staticmethod
+    def _sg_digest(session_id: str) -> str:
+        return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+
+    def _mount_opencode_watermark(self, session_id: str) -> None:
+        payload = {
+            "v": 1,
+            "store_root": str(self.tmp_root / "bridge-store"),
+            "updated_at": "2026-12-01T00:00:00Z",
+            "topics": {
+                "alpha": {
+                    "head_hop": "H001",
+                    "base_sha": "a" * 64,
+                    "unverified": False,
+                    "seen_at": "2026-12-01T00:00:00Z",
+                    "active": True,
+                }
+            },
+            "knowledge": {},
+        }
+        path = self.watermark_home / (
+            f"opencode-{self._sg_digest(session_id)}.json")
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def _run_bridge_driver(self, node, stage):
+        driver = stage / "run_m7_bridge.mjs"
+        driver.write_text(self._M7_BRIDGE_DRIVER, encoding="utf-8")
+        env = dict(
+            os.environ,
+            TOPICDOCK_TEST_PY=sys.executable,
+            TOPICDOCK_TEST_HOOK=str(_REPO_ROOT / "scripts" / "topicdock_hook.py"),
+        )
+        env.pop("TOPICDOCK_STOP_GUARD", None)
+        proc = subprocess.run(
+            [node, str(driver)],
+            cwd=str(stage), capture_output=True, text=True, timeout=60, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc
+
+    def test_ac2d_heavy_question_rescues_via_real_plugin_and_kernel(self):
+        node, stage = self._stage_node_plugin()
+        self._mount_opencode_watermark("m7-heavy")
+        self._mount_opencode_watermark("m7-short")
+        proc = self._run_bridge_driver(node, stage)
+        self.assertIn("M7_BRIDGE_OK", proc.stdout)
+        # 内核守卫账目（真实链路落盘）：重编辑轮计 1 编辑 + 救援待评估 + 未 decline
+        guard = json.loads(
+            (self.stop_guard_home
+             / f"opencode-{self._sg_digest('m7-heavy')}.json")
+            .read_text(encoding="utf-8"))
+        self.assertEqual(guard["turn_files_changed"], 1)
+        self.assertEqual(guard["turn_tool_calls"], 1)
+        self.assertEqual(guard["consecutive_declines"], 0)
+        self.assertTrue(guard["pending_rescue_eval"])
+        self.assertEqual(guard["reminded_turn_seq"], 1)
+        # 短低活动轮：0 字节等价 = 无救援评估、无 reminded 落盘
+        short = json.loads(
+            (self.stop_guard_home
+             / f"opencode-{self._sg_digest('m7-short')}.json")
+            .read_text(encoding="utf-8"))
+        self.assertFalse(short.get("pending_rescue_eval", False))
+        self.assertIsNone(short.get("reminded_turn_seq"))
 
 
 class TestRuleDeliveryPort(InstallLayoutTestCase):
@@ -2907,23 +5609,53 @@ class TestGlobalRuleClients(InstallLayoutTestCase):
         self.assertFalse((self.home_dir / ".grok" / "commands").exists(), "grok 无命令模板")
 
     def test_cursor_and_grok_have_no_hooks(self):
+        """M5 pin：cursor 钩子槽位对 topicdock 激活（五事件 flat 包）；grok 仍无钩子；
+        ed 方向（installs_stop_hook=False）零 cursor 钩子、零清单条目。"""
         from adapters import ADAPTER_REGISTRY
 
-        self.assertIs(ADAPTER_REGISTRY["cursor"].supports_hooks, False)
+        self.assertIs(ADAPTER_REGISTRY["cursor"].supports_hooks, True)
         self.assertIs(ADAPTER_REGISTRY["grok"].supports_hooks, False)
-        proc = run_install("--client", "cursor,grok")
+
+        cursor_hooks = self.home_dir / ".cursor" / "hooks.json"
+
+        # ed 方向：experiencedock 对 cursor 零钩子（无 hooks.json、无 ed 清单条目）
+        proc = run_install("--tool", "experiencedock", "--client", "cursor")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for path in (
-            self.home_dir / ".cursor" / "hooks.json",
-            self.home_dir / ".grok" / "hooks.json",
-            self.home_dir / ".grok" / "hooks",
-        ):
-            self.assertFalse(path.exists(), f"不得写入钩子: {path}")
-        if self.manifest_path.is_file():
-            entries = json.loads(self.manifest_path.read_text(encoding="utf-8"))["hooks"]
+        self.assertFalse(cursor_hooks.exists(),
+                         "ed 不得写 cursor hooks.json（installs_stop_hook=False）")
+        ed_manifest = self.state_home / "experiencedock" / (
+            "experiencedock-managed-hooks.json"
+        )
+        if ed_manifest.is_file():
+            entries = json.loads(ed_manifest.read_text(encoding="utf-8"))["hooks"]
             self.assertEqual(
-                [e for e in entries if e.get("client") in ("cursor", "grok")], []
+                [e for e in entries if e.get("client") == "cursor"], []
             )
+
+        # topicdock 方向：cursor 接线五事件 hooks.json
+        proc = run_install("--client", "cursor")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(cursor_hooks.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(
+            set(data["hooks"]),
+            {"sessionStart", "beforeSubmitPrompt", "postToolUse",
+             "afterAgentResponse", "stop"},
+        )
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        entries = [e for e in manifest["hooks"] if e.get("client") == "cursor"]
+        self.assertEqual(len(entries), 1)
+        self.assertIs(entries[0].get("stop_guard"), True)
+
+        # grok 方向：仍无任何钩子落位
+        proc = run_install("--client", "grok")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.home_dir / ".grok" / "hooks.json").exists())
+        self.assertFalse((self.home_dir / ".grok" / "hooks").exists())
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [e for e in manifest["hooks"] if e.get("client") == "grok"], []
+        )
         self.assertNotIn("--with-hooks", proc.stdout)
 
 
@@ -4020,6 +6752,12 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
             self._assert_kd_installed_state(dest, clients, present=False)
             td_snapshot = self._product_dest_snapshot(dest, "topicdock")
             self.assertTrue(any(td_snapshot["markers"].values()))
+            # kd 安装/卸载不得创建或改动 topicdock 命名清单（cursor 受 M5 钩子接线
+            # 影响清单合法存在；字节级 0 干扰断言保持原意）
+            td_manifest = dest / "managed-hooks.json"
+            td_manifest_bytes = (
+                td_manifest.read_bytes() if td_manifest.is_file() else None
+            )
 
             proc = run_install(
                 "--tool", "knowledgedock", "--client", client_arg, "--dest", str(dest)
@@ -4043,7 +6781,14 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
                 else:
                     self.assertIsNotNone(kd_snapshot["rules"]["grok/rules/knowledgedock.md"])
                     self.assertIsNotNone(td_snapshot["rules"]["grok/rules/topicdock.md"])
-            self.assertFalse((dest / "managed-hooks.json").exists())
+            if td_manifest_bytes is None:
+                self.assertFalse(
+                    td_manifest.is_file(), "kd 安装不得创建 topicdock 命名清单")
+            else:
+                self.assertEqual(
+                    td_manifest.read_bytes(), td_manifest_bytes,
+                    "kd 安装不得改动 topicdock 命名清单",
+                )
 
             proc = run_install(
                 "--uninstall", "--tool", "knowledgedock",
@@ -4056,6 +6801,13 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
                 f"卸载 knowledgedock 不得改动 topicdock 产物: {clients}",
             )
             self._assert_kd_installed_state(dest, clients, present=False)
+            if td_manifest_bytes is None:
+                self.assertFalse(td_manifest.is_file())
+            else:
+                self.assertEqual(
+                    td_manifest.read_bytes(), td_manifest_bytes,
+                    "kd 卸载不得改动 topicdock 命名清单",
+                )
             for relpath in (
                 "cursor/rules/knowledgedock.mdc",
                 "grok/rules/knowledgedock.md",
@@ -4259,7 +7011,8 @@ class TestToolFlagClientMatrix(ProductSpecInstallBase):
         )
         hooks = json.loads((dest / "trae" / "hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(
-            set(hooks["hooks"]), {"SessionStart", "UserPromptSubmit"}
+            set(hooks["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"},
         )
 
         proc = run_install(
@@ -5084,8 +7837,21 @@ class TestExperienceDockInstallMatrix(ProductSpecInstallBase):
             if isinstance(item, dict) and isinstance(item.get("command"), str)
         ]
         td_kept = [c for c in td_commands if "--managed-by topicdock" in c]
-        self.assertEqual(len(td_kept), 2, td_kept)
+        self.assertEqual(len(td_kept), 4, td_kept)
         self.assertTrue(all("topicdock_hook.py" in c for c in td_kept), td_kept)
+        # td-only 基线恰为四事件受管包（M5：SessionStart/UserPromptSubmit/
+        # PostToolUse/Stop 各一受管项）
+        self.assertEqual(
+            sorted(
+                c.split("topicdock_hook.py ", 1)[1].split(" --managed-by", 1)[0]
+                for c in td_kept
+            ),
+            ["post-tool-use --client trae --stdin",
+             "prompt-submit --client trae --stdin",
+             "session-start --client trae --stdin",
+             "stop-check --client trae --stdin"],
+            td_kept,
+        )
 
     def test_ed_uninstall_leaves_zero_ed_residue_in_raw_trae_hooks_json(self):
         dest = self.tmp_root / "ed-hook-residue"

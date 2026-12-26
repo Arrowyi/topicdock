@@ -3,7 +3,11 @@
 两者共享 `trae_rules` 守则组（同一个 `<cwd>/.trae/rules/topicdock.md`），
 并各自把 `SessionStart` + `UserPromptSubmit` 幂等合并进
 `~/.trae[-cn]/hooks.json`（`version: 1`、`type: "command"`、`--managed-by topicdock`
-+ `; exit 0`；原子写；既有非法 JSON 原样保留、绝不覆盖）。
++ `; exit 0`；原子写；既有非法 JSON 原样保留、绝不覆盖）。topicdock 产品且
+停止守卫开启时额外接线 `PostToolUse` 与
+`Stop`（组级 `loop_limit: 2`）；停止守卫关闭时主动移除本产品托管的这两事件。
+PostToolUse 的 matcher 字面量为 ``Write|Edit|RunCommand``（正则交替，
+各工具名逐一命中）。
 """
 
 from __future__ import annotations
@@ -48,10 +52,14 @@ class _TraeBase(ClientAdapter):
         return "--managed-by " + spec.managed_by
 
     def _entries(self, ctx, skill_dir) -> dict:
-        """TRAE `hooks.<Event>` = hook 组数组；每组 `{hooks: [{type, command}]}`。"""
+        """TRAE `hooks.<Event>` = hook 组数组；每组 `{hooks: [{type, command}]}`。
+
+        `installs_stop_hook` 产品（topicdock）且 `ctx.stop_guard_enabled` 时额外
+        接线 `PostToolUse` / `Stop` 停止守卫两事件（组形态与基础事件一致）。
+        """
         spec = spec_for(ctx)
         hook_script = str(skill_dir / "scripts" / spec.hook_script_name)
-        return {
+        entries = {
             "SessionStart": [
                 {
                     "hooks": [
@@ -85,6 +93,42 @@ class _TraeBase(ClientAdapter):
                 }
             ],
         }
+        if spec.installs_stop_hook and ctx.stop_guard_enabled:
+            entries["PostToolUse"] = [
+                {
+                    "matcher": "Write|Edit|RunCommand",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": build_hook_command(
+                                ctx.py_bin,
+                                hook_script,
+                                ["post-tool-use", "--client", self.name, "--stdin"],
+                                shell=ctx.shell,
+                                managed_by=spec.managed_by,
+                            ),
+                        }
+                    ],
+                }
+            ]
+            entries["Stop"] = [
+                {
+                    "loop_limit": 2,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": build_hook_command(
+                                ctx.py_bin,
+                                hook_script,
+                                ["stop-check", "--client", self.name, "--stdin"],
+                                shell=ctx.shell,
+                                managed_by=spec.managed_by,
+                            ),
+                        }
+                    ],
+                }
+            ]
+        return entries
 
     def hooks_present(self, ctx) -> bool:
         spec = spec_for(ctx)
@@ -109,6 +153,11 @@ class _TraeBase(ClientAdapter):
                 "修复后重跑安装或加 --with-hooks 即可接线。"
             )
             return False
+        if spec.installs_stop_hook and not ctx.stop_guard_enabled:
+            # 退出停止守卫：主动移除本产品此前托管的 PostToolUse/Stop（外来项原样）。
+            remove_managed_hooks(
+                path, self._marker(spec), events=["PostToolUse", "Stop"]
+            )
         return True
 
     def uninstall_hooks(self, ctx) -> bool:

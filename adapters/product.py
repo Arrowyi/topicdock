@@ -103,6 +103,8 @@ class ProductSpec:
     supports_2b_map: bool = False
     delivers_project_rule_files: bool = True
     delivers_trae_rule_files: bool = True
+    # 停止守卫（stop-guard）钩子仅 topicdock 安装；ed/kd 钩子槽位保持既有两事件形态。
+    installs_stop_hook: bool = False
 
     @property
     def engine_output_rel(self) -> str:
@@ -152,6 +154,7 @@ _TOPICDOCK = ProductSpec(
         "TopicDock cross-client topic memory resident wakeup rules"
     ),
     installs_hooks=True,
+    installs_stop_hook=True,
     state_dir_name="topicdock",
     runs_watermark_gc=True,
     hook_plugin_source_dir=_REPO_ROOT / "adapters" / "opencode_plugin",

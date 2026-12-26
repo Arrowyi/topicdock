@@ -6,6 +6,9 @@ cursor 已退出 agents_md 组：规则经 `CursorDedupRuleDelivery` 写入 `alw
 的全局 `.mdc`（`--dest` 下为 `<dest>/cursor/rules/topicdock.mdc`），并与 grok 去重。
 非 `--dest` 安装/卸载时，`<cwd>/AGENTS.md` 中 Invoke 行指向本客户端引擎的遗留块
 改指向仍安装的 opencode/codex，否则移除；其他客户端拥有的块绝不触碰。
+钩子槽位仅对安装停止守卫的产品（topicdock）激活：`~/.cursor/hooks.json`
+flat 五事件（sessionStart/beforeSubmitPrompt/postToolUse/afterAgentResponse/stop）
+一体接线或一体移除；卸载按本产品托管标记移除、外来项原样。
 """
 
 from __future__ import annotations
@@ -17,13 +20,17 @@ from .base import (
     SHARED_RULE_GROUPS,
     ClientAdapter,
     CursorDedupRuleDelivery,
+    build_hook_command,
     cleanup_legacy_cursor_command,
     cursor_rule_file,
-    cleanup_legacy_cursor_command,
     commands_root_for,
+    has_managed_hooks,
     inject_block,
+    merge_flat_hooks,
+    read_json_object,
     remove_block,
     remove_command_template,
+    remove_flat_hooks,
     rule_file_for_group,
     skills_root_for,
     spec_for,
@@ -36,6 +43,7 @@ class CursorAdapter(ClientAdapter):
     name = "cursor"
     shared_rule_group = None
     installs_command = False
+    supports_hooks = True
     host_marker = ".cursor"
 
     def skills_root(self, ctx) -> Path:
@@ -56,6 +64,103 @@ class CursorAdapter(ClientAdapter):
     def commands_root(self, ctx):
         # 仅为遗留哨兵文件清理/卸载定位；不再安装命令模板。
         return commands_root_for(ctx, self.name, (".cursor", "commands"))
+
+    # ----- 钩子槽位（仅 installs_stop_hook 产品，flat 家族） -----
+
+    @staticmethod
+    def _marker(spec) -> str:
+        return "--managed-by " + spec.managed_by
+
+    def hooks_config_path(self, ctx):
+        spec = spec_for(ctx)
+        if not spec.installs_stop_hook:
+            return None
+        if ctx.dest is not None:
+            return ctx.dest / "cursor" / "hooks.json"
+        return Path.home() / ".cursor" / "hooks.json"
+
+    def hooks_present(self, ctx) -> bool:
+        spec = spec_for(ctx)
+        if not spec.installs_stop_hook:
+            return False
+        return has_managed_hooks(
+            read_json_object(self.hooks_config_path(ctx)), self._marker(spec)
+        )
+
+    def _entries(self, ctx, skill_dir) -> dict:
+        """hooks.json `hooks.<Event>` = 扁平 hook 项数组（flat 家族，无组嵌套）。
+
+        五事件一体为停止守卫包：sessionStart / beforeSubmitPrompt /
+        postToolUse（item 级 matcher ``Write|Shell``）/ afterAgentResponse /
+        stop（item 级 `loop_limit: null`）。命令沿用 `ctx.shell`（无 Git Bash
+        覆盖——那是 claude 独有细节）。
+        """
+        spec = spec_for(ctx)
+        hook_script = str(skill_dir / "scripts" / spec.hook_script_name)
+
+        def command_item(args, **extra) -> dict:
+            item = {
+                "type": "command",
+                "command": build_hook_command(
+                    ctx.py_bin,
+                    hook_script,
+                    args,
+                    shell=ctx.shell,
+                    managed_by=spec.managed_by,
+                ),
+            }
+            item.update(extra)
+            return item
+
+        return {
+            "sessionStart": [command_item(
+                ["session-start", "--client", self.name, "--stdin"],
+            )],
+            "beforeSubmitPrompt": [command_item(
+                ["before-prompt", "--client", self.name, "--stdin"],
+            )],
+            "postToolUse": [command_item(
+                ["post-tool-use", "--client", self.name, "--stdin"],
+                matcher="Write|Shell",
+            )],
+            "afterAgentResponse": [command_item(
+                ["after-response", "--client", self.name, "--stdin"],
+            )],
+            "stop": [command_item(
+                ["stop-check", "--client", self.name, "--stdin"],
+                loop_limit=None,
+            )],
+        }
+
+    def install_hooks(self, ctx, skill_dir) -> bool:
+        spec = spec_for(ctx)
+        if not spec.installs_stop_hook:
+            return False
+        if ctx.hook_mode == "off":
+            return False
+        if ctx.hook_mode == "preserve" and not self.hooks_present(ctx):
+            return False
+        path = self.hooks_config_path(ctx)
+        if ctx.stop_guard_enabled:
+            if not merge_flat_hooks(
+                path, self._entries(ctx, skill_dir), self._marker(spec)
+            ):
+                ctx.notes.append(
+                    f"提示: {path} 不是合法 JSON，已跳过钩子写入并保留原文件；"
+                    "修复后重跑安装或加 --with-hooks 即可接线。"
+                )
+                return False
+            return True
+        # 退出停止守卫：五事件一体移除（events=None = 全部受管项，外来项原样），
+        # 客户端仍算接线（wired），清单条目保留并记 stop_guard: false。
+        remove_flat_hooks(path, self._marker(spec))
+        return True
+
+    def uninstall_hooks(self, ctx) -> bool:
+        spec = spec_for(ctx)
+        if not spec.installs_stop_hook:
+            return False
+        return remove_flat_hooks(self.hooks_config_path(ctx), self._marker(spec))
 
     # ----- 遗留 <cwd>/AGENTS.md 迁移（design C4） -----
 

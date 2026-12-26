@@ -8,7 +8,7 @@
   `--uninstall --tool X`；
 - 解析 `--client`（单值 / 逗号列表 / `auto` / `all`）、构建安装上下文（绑定单一产品 spec）、
   编排安装/升级/卸载、维护产品状态目录的 `managed-hooks.json` 清单（仅接线钩子的产品）、
-  执行白名单水位 GC（仅 `runs_watermark_gc` 的产品）、建立产品软链（`<command>`）与
+  执行白名单水位与 stop-guard GC（仅 `runs_watermark_gc` 的产品）、建立产品软链（`<command>`）与
   `legacy_commands` 遗留链接退役、注册 2B 绑定地图注册表（仅 `supports_2b_map` 的产品）、
   在无 `--dest` 时初始化全局库；
 - 每个产品技能目录写入 `.managed-manifest.json`（路径 + SHA-256），升级按 manifest/SHA 或
@@ -142,14 +142,20 @@ def resolve_watermark_dir() -> Path:
     return resolve_state_dir() / "watermarks"
 
 
-def _gc_watermarks(state_dir=None, watermark_dir=None, now=None) -> dict:
-    """白名单 GC：仅 `^[a-z0-9-]+-[0-9a-f]{16}\\.json$` 及其 `.lock`。
+def resolve_stop_guard_dir() -> Path:
+    """`${TOPICDOCK_STOP_GUARD_DIR:-<state_dir>/stop-guard}`（引擎/独立钩子同口径）。"""
+    override = os.environ.get("TOPICDOCK_STOP_GUARD_DIR") or ""
+    if override:
+        return Path(override).expanduser()
+    return resolve_state_dir() / "stop-guard"
 
-    阈值：>30 天 或 保有多于 200 个（按 mtime 保留最新 200）。绝不触碰
-    `managed-hooks.json` / `recorder-metrics.json` 或其他文件名。
+
+def _gc_whitelist_dir(root, now=None) -> dict:
+    """白名单 GC 主体（水位与 stop-guard 共用）：仅 `^[a-z0-9-]+-[0-9a-f]{16}\\.json$`
+    及其 `.lock`。阈值：>30 天 或 保有多于 200 个（按 mtime 保留最新 200）。
+    绝不触碰 `managed-hooks.json` / `recorder-metrics.json` 或其他文件名。
     """
-    state_root = Path(state_dir) if state_dir is not None else resolve_state_dir()
-    wm_root = Path(watermark_dir) if watermark_dir is not None else resolve_watermark_dir()
+    wm_root = Path(root)
     now_ts = time.time() if now is None else float(now)
     removed = 0
     try:
@@ -199,6 +205,20 @@ def _gc_watermarks(state_dir=None, watermark_dir=None, now=None) -> dict:
         except OSError:
             pass
     return {"removed": removed, "kept": len(kept)}
+
+
+def _gc_watermarks(state_dir=None, watermark_dir=None, now=None) -> dict:
+    """水位目录白名单 GC（`_gc_whitelist_dir` 主体 + 水位目录解析）。"""
+    wm_root = Path(watermark_dir) if watermark_dir is not None else resolve_watermark_dir()
+    return _gc_whitelist_dir(wm_root, now=now)
+
+
+def _gc_stop_guard(state_dir=None, stop_guard_dir=None, now=None) -> dict:
+    """stop-guard 目录白名单 GC（与水位同白名单/阈值，仅 `runs_watermark_gc` 产品）。"""
+    root = (
+        Path(stop_guard_dir) if stop_guard_dir is not None else resolve_stop_guard_dir()
+    )
+    return _gc_whitelist_dir(root, now=now)
 
 
 # ---------- 守则块（保留 install.py 模块属性契约） ----------
@@ -510,7 +530,10 @@ def _save_manifest(path: Path, data: dict) -> None:
     )
 
 
-def _manifest_upsert(ctx: InstallContext, wired: list, notes: list) -> None:
+def _manifest_upsert(
+    ctx: InstallContext, wired: list, notes: list,
+    stop_guard_by_client: dict | None = None,
+) -> None:
     path = _manifest_path(ctx)
     if not wired and not path.is_file():
         return  # 无钩子客户端不创建空清单
@@ -526,19 +549,33 @@ def _manifest_upsert(ctx: InstallContext, wired: list, notes: list) -> None:
         hook_name = ctx.spec.hook_script_name or "topicdock_hook.py"
         for client, skill_dir in wired:
             adapter = ADAPTER_REGISTRY[client]
-            entries.append(
-                {
-                    "client": client,
-                    "config_path": str(adapter.hooks_config_path(ctx)),
-                    "hook_script_path": str(skill_dir / "scripts" / hook_name),
-                    "installed_at": installed_at,
-                }
-            )
+            entry = {
+                "client": client,
+                "config_path": str(adapter.hooks_config_path(ctx)),
+                "hook_script_path": str(skill_dir / "scripts" / hook_name),
+                "installed_at": installed_at,
+            }
+            if stop_guard_by_client is not None and client in stop_guard_by_client:
+                entry["stop_guard"] = bool(stop_guard_by_client[client])
+            entries.append(entry)
         data["v"] = 1
         data["hooks"] = entries
         _save_manifest(path, data)
     except (OSError, ValueError) as exc:
         notes.append(f"提示: 无法写入安装清单 {path}（{exc}）；安装已完成，退出码不变。")
+
+
+def _manifest_stop_guard_values(ctx: InstallContext) -> dict:
+    """读取清单中 per-client 持久化的 `stop_guard` 值（缺失/无键 → None）。
+
+    仅 `installs_stop_hook` 产品调用；损坏/缺失清单按空表处理（fail-open）。
+    """
+    entries = _load_manifest(_manifest_path(ctx))["hooks"]
+    values: dict = {}
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("client"), str):
+            values[entry["client"]] = entry.get("stop_guard")
+    return values
 
 
 def _manifest_remove(ctx: InstallContext, clients, notes: list) -> None:
@@ -562,8 +599,12 @@ def _manifest_remove(ctx: InstallContext, clients, notes: list) -> None:
 
 
 def _run_watermark_gc(ctx: InstallContext, notes: list) -> None:
+    """水位 + stop-guard 白名单 GC（仅 `runs_watermark_gc` 的产品，即 topicdock）。"""
     try:
         _gc_watermarks(state_dir=ctx.state_dir, watermark_dir=ctx.watermark_dir)
+        _gc_stop_guard(
+            state_dir=ctx.state_dir, stop_guard_dir=getattr(ctx, "stop_guard_dir", None)
+        )
     except BaseException as exc:  # noqa: BLE001 - fail-open by contract
         notes.append(f"提示: 水位 GC 跳过（{exc}）；安装已完成，退出码不变。")
 
@@ -750,6 +791,7 @@ def _build_context(args, notes: list, hook_mode: str, spec=None) -> InstallConte
     dest = Path(args.dest).expanduser().resolve() if args.dest else None
     state_dir = dest if dest is not None else resolve_state_dir(spec)
     watermark_dir = (dest / "watermarks") if dest is not None else resolve_watermark_dir()
+    stop_guard_dir = (dest / "stop-guard") if dest is not None else resolve_stop_guard_dir()
     ctx = InstallContext(
         dest=dest,
         repo_root=_REPO_ROOT,
@@ -767,6 +809,8 @@ def _build_context(args, notes: list, hook_mode: str, spec=None) -> InstallConte
     )
     ctx.state_dir = state_dir
     ctx.watermark_dir = watermark_dir
+    # `--dest` 下忽略环境变量 TOPICDOCK_STOP_GUARD_DIR（与 ctx.watermark_dir 同口径）
+    ctx.stop_guard_dir = stop_guard_dir
     return ctx
 
 
@@ -888,6 +932,36 @@ def _warn_legacy_knowledge(args, notes: list) -> None:
 # ---------- 安装 / 卸载 ----------
 
 
+def _resolve_stop_guard(args, client: str, prior: dict) -> bool:
+    """per-client 停止守卫解析（C6）：flag 显式 > 升级持久值 > 新装默认 True。
+
+    - `--no-stop-guard` → False（适配器主动移除已托管停止事件并持久 stop_guard: false）；
+    - `--with-stop-guard` → True；
+    - 两者皆无：非升级（新装/显式安装）→ True；`--upgrade-only` → 清单持久值
+      （条目缺键的旧版条目按 True——与既有默认行为一致）。
+    """
+    if args.no_stop_guard:
+        return False
+    if args.with_stop_guard:
+        return True
+    if not args.upgrade_only:
+        return True
+    value = prior.get(client)
+    return True if value is None else bool(value)
+
+
+def _hook_addable(adapter, ctx) -> bool:
+    """客户端钩子槽位在本产品下是否实际激活（M5 升级提示口径）。
+
+    `supports_hooks` 之外还要求 `hooks_config_path(ctx)` 非 None——claude/cursor
+    的槽位仅对 `installs_stop_hook` 产品（topicdock）激活，ed/kd 升级提示不得
+    把它们列为可接线客户端。
+    """
+    if not adapter.supports_hooks:
+        return False
+    return adapter.hooks_config_path(ctx) is not None
+
+
 def _install_product(args, notes: list, spec, hook_mode: str,
                      upgrade_clients=None) -> None:
     _ensure_engine(spec)
@@ -900,33 +974,76 @@ def _install_product(args, notes: list, spec, hook_mode: str,
     ctx.selected = tuple(selected)
     engine_targets: list = []
     wired: list = []
+    stop_guard_by_client: dict = {}
+    newly_stop_guard: list = []
+    prior_stop_guard = (
+        _manifest_stop_guard_values(ctx) if spec.installs_stop_hook else {}
+    )
     for client in selected:
         adapter = ADAPTER_REGISTRY[client]
         notes.append(f"→ 安装/升级 {client}")
+        stop_guard = _resolve_stop_guard(args, client, prior_stop_guard)
+        ctx.stop_guard_enabled = stop_guard
+        # C6：--with-stop-guard 升级时，已有清单条目的客户端临时 force 接线
+        # （含此前 opt-out 的客户端）；无条目的真未接线安装保持 preserve 跳过。
+        force_override = (
+            args.with_stop_guard and args.upgrade_only and client in prior_stop_guard
+        )
+        saved_hook_mode = ctx.hook_mode
+        if force_override and ctx.hook_mode == "preserve":
+            # 仅保留式升级可被提升为 force；显式 --no-hooks（off）绝不覆盖。
+            ctx.hook_mode = "force"
         try:
             skill_dir, is_wired = adapter.install(ctx, block_factory)
         except OSError as exc:
             raise Unwritable(f"无法安装 {client}: {exc}") from exc
+        finally:
+            if force_override:
+                ctx.hook_mode = saved_hook_mode
         engine_targets.append(skill_dir / "scripts" / spec.engine_script_name)
         if is_wired:
             wired.append((client, skill_dir))
+            stop_guard_by_client[client] = stop_guard
+            if (
+                spec.installs_stop_hook
+                and args.upgrade_only
+                and stop_guard
+                and prior_stop_guard.get(client) is not True
+            ):
+                newly_stop_guard.append(client)
     if spec.installs_hooks:
-        _manifest_upsert(ctx, wired, notes)
+        # stop_guard 仅停止守卫产品（topicdock）持久化；ed/kd 清单保持既有形态。
+        _manifest_upsert(
+            ctx, wired, notes,
+            stop_guard_by_client=(
+                stop_guard_by_client if spec.installs_stop_hook else None
+            ),
+        )
     if spec.runs_watermark_gc:
         _run_watermark_gc(ctx, notes)
     if spec.supports_2b_map:
         _register_maps(ctx, notes)
+    if newly_stop_guard:
+        notes.append(
+            "提示: 已为 "
+            + "、".join(newly_stop_guard)
+            + " 新接入停止守卫钩子；运行期可设 TOPICDOCK_STOP_GUARD=0 临时关闭，"
+            "或重装时加 --no-stop-guard 永久退出。"
+        )
     if ctx.dest is None:
         _ensure_symlink(engine_targets, notes, spec, ctx)
         if engine_targets:
             _init_global_store(engine_targets[0], notes, spec)
     if args.upgrade_only and not args.with_hooks and spec.installs_hooks:
         hook_capable = [
-            client for client in selected if ADAPTER_REGISTRY[client].supports_hooks
+            client for client in selected
+            if _hook_addable(ADAPTER_REGISTRY[client], ctx)
         ]
         if hook_capable and not wired:
             notes.append(
-                "提示: 本次为保留式升级，未改动同步钩子；如需安装/更新钩子请加 --with-hooks。"
+                "提示: 本次为保留式升级，未改动同步钩子（"
+                + "、".join(hook_capable)
+                + " 钩子未接线）；如需安装/更新钩子请加 --with-hooks。"
             )
 
 
@@ -992,18 +1109,21 @@ def _doctor_engine(engine: Path, dest, spec=None):
     base.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f"{spec.tool}-verify-", dir=str(base)))
     try:
-        # 关键：HOME / XDG_STATE_HOME / TOPICDOCK_WATERMARK_DIR 全部重定向进
-        # 一次性目录，并清空会话环境——否则 doctor 的水位 GC 与 sync_hook 咨询项
-        # 会读到真实用户状态（乃至删除真实水位）。
+        # 关键：HOME / XDG_STATE_HOME / TOPICDOCK_WATERMARK_DIR /
+        # TOPICDOCK_STOP_GUARD_DIR 全部重定向进一次性目录，并清空会话环境——
+        # 否则 doctor 的水位/stop-guard GC 与 sync_hook 咨询项会读到真实用户
+        # 状态（乃至删除真实水位与 stop-guard 状态）。
         work_home = tmp / "home"
         work_state = tmp / "state"
         work_watermarks = tmp / "watermarks"
-        for path in (work_home, work_state, work_watermarks):
+        work_stop_guard = tmp / "stop-guard"
+        for path in (work_home, work_state, work_watermarks, work_stop_guard):
             path.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["HOME"] = str(work_home)
         env["XDG_STATE_HOME"] = str(work_state)
         env["TOPICDOCK_WATERMARK_DIR"] = str(work_watermarks)
+        env["TOPICDOCK_STOP_GUARD_DIR"] = str(work_stop_guard)
         for key in (
             "OPENCODE_SESSION_ID",
             "TOPICDOCK_SESSION_ID",
@@ -1107,6 +1227,10 @@ def main(argv: list | None = None) -> int:
                         help="wire sync hooks even when preserving on upgrade")
     parser.add_argument("--no-hooks", dest="no_hooks", action="store_true",
                         help="do not wire sync hooks")
+    parser.add_argument("--no-stop-guard", dest="no_stop_guard", action="store_true",
+                        help="opt out of stop-guard hooks (sticky; removes managed stop events)")
+    parser.add_argument("--with-stop-guard", dest="with_stop_guard", action="store_true",
+                        help="re-enable stop-guard hooks (overrides sticky opt-out on upgrade)")
     parser.add_argument("--upgrade-only", dest="upgrade_only", action="store_true",
                         help="upgrade already-installed clients, preserving hook state")
     parser.add_argument("--list-clients", action="store_true", help="list registry clients")
@@ -1121,6 +1245,9 @@ def main(argv: list | None = None) -> int:
 
     if args.with_hooks and args.no_hooks:
         sys.stderr.write("install: --with-hooks 与 --no-hooks 不能同时使用\n")
+        return EXIT_USAGE
+    if args.no_stop_guard and args.with_stop_guard:
+        sys.stderr.write("install: --no-stop-guard 与 --with-stop-guard 不能同时使用\n")
         return EXIT_USAGE
 
     notes: list = []

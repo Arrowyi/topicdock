@@ -33,8 +33,17 @@ _ENV_KEYS = (
     "OPENCODE_SESSION_ID",
     "TOPICDOCK_SESSION_ID",
     "TOPICDOCK_CLIENT",
+    "TOPICDOCK_STOP_GUARD",
     "XDG_STATE_HOME",
     "TOPICDOCK_WATERMARK_DIR",
+    "TOPICDOCK_STOP_GUARD_DIR",
+    "CURSOR_VERSION",
+    "CURSOR_PROJECT_DIR",
+    "GROK_HOOK_EVENT",
+    "GROK_SESSION_ID",
+    "TRAE_PROJECT_DIR",
+    "TRAE_ENV_FILE",
+    "CLAUDE_ENV_FILE",
 )
 
 
@@ -58,10 +67,13 @@ class SyncTestCase(TopicDockTestCase):
         self.xdg_dir = self.tmp_root / "xdg-state"
         self.state_dir = self.xdg_dir / "topicdock"
         self.watermark_dir = self.tmp_root / "watermarks"
+        self.stop_guard_dir = self.tmp_root / "stop-guard"
         self.xdg_dir.mkdir()
         self.watermark_dir.mkdir()
+        self.stop_guard_dir.mkdir()
         os.environ["XDG_STATE_HOME"] = str(self.xdg_dir)
         os.environ["TOPICDOCK_WATERMARK_DIR"] = str(self.watermark_dir)
+        os.environ["TOPICDOCK_STOP_GUARD_DIR"] = str(self.stop_guard_dir)
         self.addCleanup(self._restore_sync_env)
 
     def _restore_sync_env(self) -> None:
@@ -194,6 +206,7 @@ class SyncTestCase(TopicDockTestCase):
         env["HOME"] = str(self.home_dir)
         env["XDG_STATE_HOME"] = str(self.xdg_dir)
         env["TOPICDOCK_WATERMARK_DIR"] = str(self.watermark_dir)
+        env["TOPICDOCK_STOP_GUARD_DIR"] = str(self.stop_guard_dir)
         if extra:
             env.update(extra)
         return env
@@ -384,10 +397,10 @@ class TestConcurrencyProofs(SyncTestCase):
 class TestWatermarkContract(SyncTestCase):
     def test_golden_watermark_schema_and_path_resolution(self):
         store = make_store()
-        code, data = self._save_topic(store)
-        self.assertEqual(code, 0, data)
         os.environ["TOPICDOCK_SESSION_ID"] = "sess-golden"
         os.environ["TOPICDOCK_CLIENT"] = "trae"
+        code, data = self._save_topic(store)
+        self.assertEqual(code, 0, data)
         code, mounted = run_cli_json(
             ["use", "alpha", "--store-dir", str(store), "--json"]
         )
@@ -405,12 +418,15 @@ class TestWatermarkContract(SyncTestCase):
         entry = watermark["topics"]["alpha"]
         self.assertEqual(
             set(entry),
-            {"head_hop", "base_sha", "unverified", "seen_at", "active"},
+            {"head_hop", "base_sha", "unverified", "seen_at", "active", "last_save_at"},
         )
         self.assertRegex(entry["head_hop"], r"^H\d+$")
         self.assertRegex(entry["base_sha"], r"^[0-9a-f]{64}$")
         self.assertFalse(entry["unverified"])
         self.assertTrue(entry["active"])
+        # 写路径（save → mode create）盖 last_save_at；后续 use（read）原样保留
+        self.assertIsInstance(entry["last_save_at"], float)
+        self.assertGreater(entry["last_save_at"], 0.0)
 
         # 引擎与钩子腿同口径解析
         import topicdock_hook
@@ -522,6 +538,36 @@ class TestWatermarkContract(SyncTestCase):
         self.assertEqual(data["status"], "OK")
         self.assertIn("items", data)
         self.assertEqual(list(self.watermark_dir.iterdir()), [])
+
+    def test_legacy_topic_entry_without_last_save_at_probes_cleanly(self):
+        """遗留水位（缺 last_save_at 的 topic 条目）经钩子 probe 干净消费。"""
+        store = make_store()
+        code, _saved = self._save_topic(store)
+        self.assertEqual(code, 0)
+        row = self._topic_row(store)
+        self._manual_watermark(
+            store,
+            topics={
+                "alpha": {
+                    "head_hop": row["head_hop"],
+                    "base_sha": row["md_sha256"],
+                    "unverified": False,
+                    "seen_at": "2026-12-01T00:00:00Z",
+                    "active": True,
+                }
+            },
+            client="generic",
+            session_id="s-legacy-lsa",
+        )
+        proc = self._run_hook(
+            ["probe", "--session-id", "s-legacy-lsa", "--client", "generic",
+             "--format", "json"]
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload["status"], "OK")
+        self.assertFalse(payload["changed"])
+        self.assertEqual(payload["items"], [])
 
 
 
@@ -733,6 +779,120 @@ class TestRecorderWriteRules(SyncTestCase):
         wm = self._load_wm("generic", "sess-fork")
         self.assertTrue(wm["topics"]["alpha-fork-stale"]["unverified"])
 
+    def test_last_save_at_set_on_write_modes_and_preserved_on_read(self):
+        store = make_store()
+        os.environ["TOPICDOCK_SESSION_ID"] = "sess-lsa"
+        os.environ["TOPICDOCK_CLIENT"] = "generic"
+        code, first = self._save_topic(store, session="ses-01")
+        self.assertEqual(code, 0, first)
+        entry = self._load_wm("generic", "sess-lsa")["topics"]["alpha"]
+        self.assertIsInstance(entry["last_save_at"], float)
+        self.assertGreater(entry["last_save_at"], 0.0)
+        created_at = entry["last_save_at"]
+
+        # use（mode=read）原样保留，不重盖、不引入
+        code, _mounted = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        entry = self._load_wm("generic", "sess-lsa")["topics"]["alpha"]
+        self.assertEqual(entry["last_save_at"], created_at)
+
+        # save --amend（mode=modify）重新盖时间戳
+        code, amended = self._save_topic(
+            store,
+            base_hop=first["head_hop"],
+            base_sha=first["base_sha"],
+            session="ses-01",
+            summary="原地 amend",
+            flags=("--amend",),
+        )
+        self.assertEqual(code, 0, amended)
+        self.assertTrue(amended["amend"])
+        entry = self._load_wm("generic", "sess-lsa")["topics"]["alpha"]
+        self.assertIsInstance(entry["last_save_at"], float)
+        self.assertGreaterEqual(entry["last_save_at"], created_at)
+
+        # --fork-as（写路径）对新条目盖时间戳（用当前权威 sha，fork 不改动源 alpha）
+        row = self._topic_row(store)
+        code, forked = self._save_topic(
+            store,
+            base_hop=row["head_hop"],
+            base_sha=row["md_sha256"],
+            session="ses-01",
+            summary="分叉建档",
+            flags=("--fork-as", "alpha-fork-lsa"),
+        )
+        self.assertEqual(code, 0, forked)
+        fork_entry = self._load_wm("generic", "sess-lsa")["topics"]["alpha-fork-lsa"]
+        self.assertIsInstance(fork_entry["last_save_at"], float)
+        self.assertGreater(fork_entry["last_save_at"], 0.0)
+
+    def test_m7_amend_advances_last_save_at_and_read_preserves(self):
+        """M_1 债务收口：`save --amend`（mode=modify）把 last_save_at 可观察地
+        前推（引擎时钟前拨保证严格递增），随后的 read（use）原样保留该值。"""
+        store = make_store()
+        os.environ["TOPICDOCK_SESSION_ID"] = "sess-m7-amend"
+        os.environ["TOPICDOCK_CLIENT"] = "generic"
+        code, first = self._save_topic(store, session="ses-01")
+        self.assertEqual(code, 0, first)
+        created_at = self._load_wm("generic", "sess-m7-amend")[
+            "topics"]["alpha"]["last_save_at"]
+        # 引擎时钟前拨 10s：amend 盖下的值严格大于首轮 create 的值
+        real_time = time.time
+        with mock.patch.object(
+            topicdock.time, "time", lambda: real_time() + 10.0
+        ):
+            code, amended = self._save_topic(
+                store,
+                base_hop=first["head_hop"],
+                base_sha=first["base_sha"],
+                session="ses-01",
+                summary="前拨 amend",
+                flags=("--amend",),
+            )
+        self.assertEqual(code, 0, amended)
+        self.assertTrue(amended["amend"])
+        entry = self._load_wm("generic", "sess-m7-amend")["topics"]["alpha"]
+        self.assertGreater(entry["last_save_at"], created_at)
+        amended_at = entry["last_save_at"]
+        # read（use）不重盖、不回退：原样保留 amend 值（含相等下界语义）
+        code, _mounted = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        entry = self._load_wm("generic", "sess-m7-amend")["topics"]["alpha"]
+        self.assertEqual(entry["last_save_at"], amended_at)
+
+    def test_merge_sets_last_save_at(self):
+        store = make_store()
+        code, _src = self._save_topic(store, "merge-src")
+        self.assertEqual(code, 0)
+        code, _dst = self._save_topic(store, "merge-dst")
+        self.assertEqual(code, 0)
+        os.environ["TOPICDOCK_SESSION_ID"] = "sess-mergelsa"
+        os.environ["TOPICDOCK_CLIENT"] = "generic"
+        code, merged = run_cli_json(
+            ["merge", "merge-src", "merge-dst", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0, merged)
+        entry = self._load_wm("generic", "sess-mergelsa")["topics"]["merge-dst"]
+        self.assertIsInstance(entry["last_save_at"], float)
+        self.assertGreater(entry["last_save_at"], 0.0)
+
+    def test_read_only_use_never_introduces_last_save_at(self):
+        store = make_store()
+        code, _saved = self._save_topic(store)  # 无会话环境：save 不写水位
+        self.assertEqual(code, 0)
+        os.environ["TOPICDOCK_SESSION_ID"] = "sess-readonly"
+        os.environ["TOPICDOCK_CLIENT"] = "generic"
+        code, _mounted = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        entry = self._load_wm("generic", "sess-readonly")["topics"]["alpha"]
+        self.assertNotIn("last_save_at", entry)
+
 class TestProbeOutcomes(SyncTestCase):
     def _probe(self, session_id="s1", client="generic", *extra):
         args = ["probe", "--session-id", session_id, "--client", client]
@@ -873,6 +1033,136 @@ class TestProbeOutcomes(SyncTestCase):
         self.assertEqual(output["hookEventName"], "UserPromptSubmit")
         self.assertTrue(output["additionalContext"].startswith("[TopicDock sync] "))
         self.assertLessEqual(len(output["additionalContext"]), 600)
+
+
+class TestM7ProbeJsonContract(SyncTestCase):
+    """M_6 债务收口：probe json 输出面与 cli-contract §9.1/§9.3 钉死一致 ——
+    每个 EMITTED json result 携带全部文档字段；恰好 3 条零字节路径；
+    turn_started_at=0.0 表示既未制造也未读到戳；guard 保存失败回退 pending nudge。"""
+
+    _PROBE_KEYS = {"v", "status", "changed", "items", "pointer", "nudge",
+                   "turn_started_at"}
+
+    def _mounted_generic(self, session: str) -> Path:
+        store = make_store()
+        code, _saved = self._save_topic(store)
+        self.assertEqual(code, 0)
+        os.environ["TOPICDOCK_SESSION_ID"] = session
+        os.environ["TOPICDOCK_CLIENT"] = "generic"
+        code, _mounted = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        return store
+
+    def test_documented_fields_on_every_emitted_json_result(self):
+        session = "m7-fields"
+        self._mounted_generic(session)
+        proc = self._run_hook(
+            ["probe", "--session-id", session, "--client", "generic",
+             "--format", "json"]
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(set(data), self._PROBE_KEYS)
+        self.assertEqual(data["status"], "OK")
+        # 0.0 = 本次调用既未制造也未读到 turn 戳
+        self.assertEqual(data["turn_started_at"], 0.0)
+        self.assertEqual(data["nudge"], "")
+
+        stamped = self._run_hook(
+            ["probe", "--session-id", session, "--client", "generic",
+             "--format", "json", "--stamp-turn"]
+        )
+        data = json.loads(stamped.stdout.decode("utf-8"))
+        self.assertEqual(set(data), self._PROBE_KEYS)
+        self.assertIsInstance(data["turn_started_at"], float)
+        self.assertGreater(data["turn_started_at"], 0.0)
+        stamp_value = data["turn_started_at"]
+
+        read_back = self._run_hook(
+            ["probe", "--session-id", session, "--client", "generic",
+             "--format", "json"]
+        )
+        data = json.loads(read_back.stdout.decode("utf-8"))
+        self.assertEqual(set(data), self._PROBE_KEYS)
+        self.assertEqual(data["turn_started_at"], stamp_value,
+                         "非 stamp 调用读取已落盘的戳（不再 0.0）")
+
+        # 水位缺席 + --stamp-turn --format json：UNAVAILABLE_SKIP 同样全字段
+        absent = self._run_hook(
+            ["probe", "--session-id", "m7-fields-absent", "--client", "generic",
+             "--format", "json", "--stamp-turn"]
+        )
+        data = json.loads(absent.stdout.decode("utf-8"))
+        self.assertEqual(set(data), self._PROBE_KEYS)
+        self.assertEqual(data["status"], "UNAVAILABLE_SKIP")
+        self.assertEqual(data["items"], [])
+        self.assertGreater(data["turn_started_at"], 0.0)
+
+    def test_exactly_three_zero_byte_paths(self):
+        # (1) 水位缺席且无 --stamp-turn
+        proc = self._run_hook(
+            ["probe", "--session-id", "m7-zb-absent", "--client", "generic",
+             "--format", "json"]
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"")
+        # (2) 宿主判别旁路（--client claude 读到 cursor 泄漏标记）
+        proc = self._run_hook(
+            ["probe", "--client", "claude", "--stdin", "--format", "json"],
+            stdin=json.dumps(
+                {"session_id": "m7-zb-leak", "cursor_version": "1"}
+            ).encode("utf-8"),
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"")
+        # (3) 缺 session（无旗标 / 无 stdin / 无环境变量）
+        proc = self._run_hook(["probe", "--format", "json"])
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"")
+        # 对照：水位在场的普通 json probe 必有输出（非零字节路径）
+        self._mounted_generic("m7-zb-loaded")
+        proc = self._run_hook(
+            ["probe", "--session-id", "m7-zb-loaded", "--client", "generic",
+             "--format", "json"]
+        )
+        self.assertNotEqual(proc.stdout, b"")
+
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0,
+        "read-only dir test needs POSIX non-root",
+    )
+    def test_failed_guard_save_reverts_pending_nudge(self):
+        import topicdock_hook
+
+        session = "m7-nudge-revert"
+        guard_path = self.stop_guard_dir / topicdock_hook.watermark_file_name(
+            "generic", session
+        )
+        guard_path.parent.mkdir(parents=True, exist_ok=True)
+        guard_path.write_text(
+            json.dumps({"v": 1, "pending_nudge": "keep-n", "turn_seq": 0}),
+            encoding="utf-8",
+        )
+        guard_path.with_name(guard_path.name + ".lock").write_text(
+            "", encoding="utf-8"
+        )
+        original_mode = stat.S_IMODE(self.stop_guard_dir.stat().st_mode)
+        os.chmod(self.stop_guard_dir, 0o500)
+        self.addCleanup(os.chmod, self.stop_guard_dir, original_mode)
+        proc = self._run_hook(
+            ["probe", "--session-id", session, "--client", "generic",
+             "--format", "json", "--stamp-turn"]
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(
+            data["nudge"], "", "guard 状态保存失败必须回退 pending nudge"
+        )
+        guard = json.loads(guard_path.read_text(encoding="utf-8"))
+        self.assertEqual(guard["pending_nudge"], "keep-n")
+        self.assertEqual(guard["turn_seq"], 0, "保存失败不得落任何账目")
 
 
 class TestHookSafety(SyncTestCase):
@@ -1337,6 +1627,100 @@ class TestDoctorAndGc(SyncTestCase):
         self.assertLessEqual(len(remaining), 200)
 
 
+class TestStopGuardGc(SyncTestCase):
+    """engine 腿 stop-guard 白名单 GC：白名单 + 30d/200 阈值 + env 覆盖 + fail-open。"""
+
+    def _build_stop_guard_fixture(self, root: Path, now: float) -> Path:
+        sg = root / "stop-guard"
+        sg.mkdir(parents=True, exist_ok=True)
+        (sg / "notes.txt").write_text("x", encoding="utf-8")
+        (sg / "not-a-watermark.json").write_text("{}", encoding="utf-8")
+        for index in range(205):
+            path = sg / f"generic-{index:016x}.json"
+            path.write_text("{}", encoding="utf-8")
+            os.utime(path, (now, now))
+        old = sg / ("generic-" + "f" * 16 + ".json")
+        old.write_text("{}", encoding="utf-8")
+        old_lock = old.with_name(old.name + ".lock")
+        old_lock.write_text("", encoding="utf-8")
+        ancient = now - 31 * 24 * 60 * 60
+        os.utime(old, (ancient, ancient))
+        os.utime(old_lock, (ancient, ancient))
+        # 无伴生 json 的孤儿锁：30 天内保留、超 30 天删除
+        fresh_orphan = sg / ("generic-" + "e" * 16 + ".json.lock")
+        fresh_orphan.write_text("", encoding="utf-8")
+        stale_orphan = sg / ("generic-" + "d" * 16 + ".json.lock")
+        stale_orphan.write_text("", encoding="utf-8")
+        os.utime(stale_orphan, (ancient, ancient))
+        return sg
+
+    def test_gc_stop_guard_whitelist_age_and_count_thresholds(self):
+        now = time.time()
+        sg = self._build_stop_guard_fixture(self.tmp_root, now)
+        result = topicdock._gc_stop_guard(stop_guard_dir=sg, now=now)
+        # 206 个水位（旧 1 个超期 + 205 新）→ 旧及其锁 + 溢出 5 个 + 超期孤儿锁
+        self.assertEqual(result["removed"], 8)
+        self.assertEqual(result["kept"], 200)
+        self.assertFalse((sg / ("generic-" + "f" * 16 + ".json")).exists())
+        self.assertFalse((sg / ("generic-" + "f" * 16 + ".json.lock")).exists())
+        self.assertFalse((sg / ("generic-" + "d" * 16 + ".json.lock")).exists())
+        # 30 天内的孤儿锁与外来文件永远保留
+        self.assertTrue((sg / ("generic-" + "e" * 16 + ".json.lock")).exists())
+        self.assertTrue((sg / "notes.txt").exists())
+        self.assertTrue((sg / "not-a-watermark.json").exists())
+        remaining = [
+            path.name for path in sg.iterdir()
+            if topicdock._WATERMARK_FILE_RE.fullmatch(path.name) is not None
+        ]
+        self.assertEqual(len(remaining), 200)
+
+    def test_gc_stop_guard_env_override_and_default_resolution(self):
+        now = time.time()
+        sg = self._build_stop_guard_fixture(self.tmp_root, now)
+        os.environ["TOPICDOCK_STOP_GUARD_DIR"] = str(sg)
+        result = topicdock._gc_stop_guard(now=now)
+        self.assertEqual(result["removed"], 8)
+        self.assertEqual(result["kept"], 200)
+
+        # env 覆盖清除后回落 `<state_dir>/stop-guard`；显式 state_dir 参数同径
+        os.environ.pop("TOPICDOCK_STOP_GUARD_DIR")
+        self.assertEqual(
+            topicdock._resolve_stop_guard_dir(),
+            self.xdg_dir / "topicdock" / "stop-guard",
+        )
+        self.assertEqual(
+            topicdock._resolve_stop_guard_dir(self.tmp_root / "other-state"),
+            self.tmp_root / "other-state" / "stop-guard",
+        )
+
+    def test_gc_stop_guard_missing_dir_is_fail_open(self):
+        result = topicdock._gc_stop_guard(
+            stop_guard_dir=self.tmp_root / "no-such-dir",
+            now=time.time(),
+        )
+        self.assertEqual(result, {"removed": 0, "kept": 0})
+
+    def test_doctor_cleans_stop_guard_and_stays_fail_open(self):
+        store = make_store()
+        code, _saved = self._save_topic(store)
+        self.assertEqual(code, 0)
+        sg = self.stop_guard_dir
+        stale = sg / ("generic-" + "a" * 16 + ".json")
+        stale.write_text("{}", encoding="utf-8")
+        ancient = time.time() - 31 * 24 * 60 * 60
+        os.utime(stale, (ancient, ancient))
+        (sg / "notes.txt").write_text("x", encoding="utf-8")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "managed-hooks.json").write_text("{}", encoding="utf-8")
+        (self.state_dir / "recorder-metrics.json").write_text("{}", encoding="utf-8")
+        code, report = run_cli_json(["doctor", "--store-dir", str(store), "--json"])
+        self.assertEqual(code, 0, report)
+        self.assertFalse(stale.exists())
+        self.assertTrue((sg / "notes.txt").exists())
+        self.assertTrue((self.state_dir / "managed-hooks.json").exists())
+        self.assertTrue((self.state_dir / "recorder-metrics.json").exists())
+
+
 class TestViewHop(SyncTestCase):
     def test_view_hop_fullmatch_rejection(self):
         store = make_store()
@@ -1768,9 +2152,8 @@ class TestRound2Fixes(SyncTestCase):
 
 class TestHookFlagSurface(SyncTestCase):
     """cli-contract §9.1 记录的参数面必须与 `topicdock_hook._build_parser()`
-    逐字面一致：session-start / prompt-submit 只定义 `--stdin`（无
-    `--json`）。文档多写的旗标会被 argparse 拒绝，而 BaseException 兜底
-    会把拒绝变成静默 exit 0。"""
+    逐字面一致：7 个子命令 + probe `--stamp-turn`。文档多写的旗标会被
+    argparse 拒绝，而 BaseException 兜底会把拒绝变成静默 exit 0。"""
 
     def test_documented_flag_surface_matches_parser(self):
         import argparse
@@ -1782,13 +2165,18 @@ class TestHookFlagSurface(SyncTestCase):
             if isinstance(action, argparse._SubParsersAction)
         )
         choices = sub_action.choices
+        guard_flags = {"-h", "--help", "--session-id", "--client", "--stdin"}
         expected = {
             "session-start": {"-h", "--help", "--session-id", "--client",
                               "--env-file", "--shell", "--stdin"},
             "prompt-submit": {"-h", "--help", "--session-id", "--client",
                               "--stdin"},
             "probe": {"-h", "--help", "--session-id", "--client", "--stdin",
-                      "--json", "--format"},
+                      "--json", "--format", "--stamp-turn"},
+            "before-prompt": set(guard_flags),
+            "post-tool-use": set(guard_flags),
+            "after-response": set(guard_flags),
+            "stop-check": set(guard_flags),
         }
         self.assertEqual(set(choices), set(expected))
         for name, expected_flags in expected.items():
@@ -1797,3 +2185,1823 @@ class TestHookFlagSurface(SyncTestCase):
                 flag for action in sub._actions for flag in action.option_strings
             }
             self.assertEqual(flags, expected_flags, f"{name} 参数面漂移")
+
+
+# ============================================================================
+# M_2 stop-guard kernel + multi-host hook CLI
+# ============================================================================
+
+
+class StopGuardTestCase(SyncTestCase):
+    """stop-guard 内核测试夹具：每个用例把 guard/wm 目录隔离到 tmp。"""
+
+    def _guard_path(self, client, session_id):
+        import topicdock_hook
+        return self.stop_guard_dir / topicdock_hook.watermark_file_name(
+            client, session_id
+        )
+
+    def _write_guard(self, client, session_id, **overrides):
+        payload = {"v": 1}
+        payload.update(overrides)
+        path = self._guard_path(client, session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def _read_guard(self, client, session_id):
+        path = self._guard_path(client, session_id)
+        if not path.is_file():
+            return {}
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _topic_entry(self, *, active=True, head_hop="H001",
+                     base_sha="a" * 64, last_save_at=None, unverified=False):
+        entry = {
+            "head_hop": head_hop,
+            "base_sha": base_sha,
+            "unverified": unverified,
+            "seen_at": "2026-12-01T00:00:00Z",
+            "active": active,
+        }
+        if last_save_at is not None:
+            entry["last_save_at"] = last_save_at
+        return entry
+
+    def _write_sg_watermark(self, client, session_id, topics,
+                            store_root=None):
+        payload = {
+            "v": 1,
+            "store_root": str(store_root or (self.tmp_root / "store")),
+            "updated_at": "2026-12-01T00:00:00Z",
+            "topics": topics,
+            "knowledge": {},
+        }
+        self._write_raw_wm(client, session_id, payload)
+        return payload
+
+    def _mounted(self, client, session_id, *, save_at=None, topic="alpha"):
+        return self._write_sg_watermark(
+            client,
+            session_id,
+            {topic: self._topic_entry(active=True, last_save_at=save_at)},
+        )
+
+    def _update_wm_save_at(self, client, session_id, save_at, topic="alpha"):
+        path = self._wm_path(client, session_id)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["topics"][topic]["last_save_at"] = save_at
+        self._write_raw_wm(client, session_id, payload)
+        return path
+
+    def _hook_ok(self, args, stdin_obj=None, extra_env=None):
+        stdin = None if stdin_obj is None else json.dumps(stdin_obj).encode("utf-8")
+        proc = self._run_hook(args, extra_env=extra_env, stdin=stdin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc
+
+    def _seed_turn(self, client, session_id, *, T=None, turn_seq=1, files=1,
+                   tools=1, last_counted=None, **extra):
+        T = time.time() - 50.0 if T is None else T
+        payload = {
+            "turn_started_at": T,
+            "turn_seq": turn_seq,
+            "last_counted_turn_seq": turn_seq if last_counted is None else last_counted,
+            "turn_files_changed": files,
+            "turn_tool_calls": tools,
+        }
+        payload.update(extra)
+        self._write_guard(client, session_id, **payload)
+        return T
+
+    def _stop_claude(self, session, text="work", *, extra=None, extra_env=None):
+        payload = {
+            "hook_event_name": "Stop",
+            "transcript_path": "/tmp/transcript.jsonl",
+            "session_id": session,
+            "last_assistant_message": text,
+            "stop_hook_active": False,
+        }
+        if extra:
+            payload.update(extra)
+        return self._hook_ok(
+            ["stop-check", "--client", "claude", "--stdin"],
+            payload,
+            extra_env=extra_env,
+        )
+
+    def _stop_trae(self, session, text="work", *, loop_count=0, extra=None):
+        payload = {
+            "session_id": session,
+            "last_assistant_message": text,
+            "loop_count": loop_count,
+        }
+        if extra:
+            payload.update(extra)
+        return self._hook_ok(
+            ["stop-check", "--client", "trae", "--stdin"], payload
+        )
+
+    def _stop_cursor(self, conv, text="work", *, loop_count=0,
+                     status="completed", extra=None, extra_env=None,
+                     arg_session=False):
+        payload = {
+            "conversation_id": conv,
+            "status": status,
+            "loop_count": loop_count,
+            "text": text,
+        }
+        if extra:
+            payload.update(extra)
+        args = ["stop-check", "--client", "cursor", "--stdin"]
+        if arg_session:
+            args += ["--session-id", conv]
+        return self._hook_ok(args, payload, extra_env=extra_env)
+
+    def _stop_opencode(self, session, text="work", *, files=0, tools=0):
+        payload = {
+            "session_id": session,
+            "last_assistant_message": text,
+            "turn_files_changed": files,
+            "turn_tool_calls": tools,
+        }
+        return self._hook_ok(
+            ["stop-check", "--client", "opencode", "--stdin"], payload
+        )
+
+    def _rescue_body(self, proc):
+        return proc.stdout.decode("utf-8")
+
+    def _assert_no_sg_change(self, before, after):
+        self.assertEqual(after, before)
+
+
+class TestStopGuardKernel(StopGuardTestCase):
+    # ---------- AC2 (a) ----------
+
+    def test_ac2a_mounted_unsaved_rescue_all_hosts(self):
+        # claude / trae
+        for client, runner in (
+            ("claude", self._stop_claude),
+            ("trae", self._stop_trae),
+        ):
+            session = f"a-{client}"
+            self._mounted(client, session)
+            T = self._seed_turn(client, session, files=1, tools=1,
+                                session_started=True)
+            proc = runner(session)
+            payload = json.loads(proc.stdout.decode("utf-8"))
+            self.assertEqual(payload["decision"], "block", payload)
+            self.assertIn("1-line no-op", payload["reason"])
+            self.assertTrue(payload["reason"].startswith("[TopicDock stop-guard]"))
+            guard = self._read_guard(client, session)
+            self.assertEqual(guard["reminded_turn_started_at"], T)
+            self.assertEqual(guard["reminded_turn_seq"], 1)
+            self.assertTrue(guard["pending_rescue_eval"])
+
+        # cursor
+        session = "a-cursor"
+        self._mounted("cursor", session)
+        T = self._seed_turn("cursor", session, files=1, tools=1,
+                            session_started=True)
+        proc = self._stop_cursor(session)
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertIn("followup_message", payload)
+        msg = payload["followup_message"]
+        self.assertTrue(msg.startswith("[TopicDock stop-guard] "))
+        self.assertIn("1-line no-op", msg)
+        guard = self._read_guard("cursor", session)
+        self.assertEqual(guard["reminded_turn_started_at"], T)
+        self.assertEqual(guard["reminded_turn_seq"], 1)
+        self.assertTrue(guard["pending_rescue_eval"])
+
+        # opencode (turn edits reported on stop-check stdin)
+        session = "a-opencode"
+        self._mounted("opencode", session)
+        T = self._seed_turn("opencode", session, files=0, tools=1,
+                            last_counted=0, session_started=True)
+        proc = self._stop_opencode(session, files=1)
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload["action"], "resume", payload)
+        self.assertIn("1-line no-op", payload["reason"])
+        self.assertTrue(payload["description"])
+        guard = self._read_guard("opencode", session)
+        self.assertEqual(guard["reminded_turn_started_at"], T)
+        self.assertEqual(guard["reminded_turn_seq"], 1)
+        self.assertTrue(guard["pending_rescue_eval"])
+
+    # ---------- AC2 (b) ----------
+
+    def test_ac2b_saved_in_turn_and_max_across_topics(self):
+        T = time.time() - 100.0
+        # single topic saved this turn, no anchor line
+        self._mounted("claude", "b1", save_at=T + 5.0)
+        self._seed_turn("claude", "b1", T=T, files=1, tools=1)
+        proc = self._stop_claude("b1")
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", "b1")
+        self.assertAlmostEqual(guard["last_observed_save_at"], T + 5.0)
+        self.assertEqual(guard["consecutive_declines"], 0)
+        self.assertIsNone(guard.get("reminded_turn_started_at"))
+
+        # save topic A then use topic B in the same turn -> max across ALL topics
+        topics = {
+            "alpha": self._topic_entry(active=False, last_save_at=T + 5.0),
+            "beta": self._topic_entry(
+                active=True, head_hop="H002", base_sha="b" * 64
+            ),
+        }
+        self._write_sg_watermark("claude", "b2", topics)
+        self._seed_turn("claude", "b2", T=T, files=1, tools=1)
+        proc = self._stop_claude("b2")
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", "b2")
+        self.assertAlmostEqual(guard["last_observed_save_at"], T + 5.0)
+
+        # cursor observed save tuple also participates in effective_save_at
+        self._mounted("cursor", "b3")
+        self._seed_turn("cursor", "b3", T=T, files=1, tools=1,
+                        cursor_last_save_at=T + 2.0)
+        proc = self._stop_cursor("b3")
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("cursor", "b3")
+        self.assertAlmostEqual(guard["last_observed_save_at"], T + 2.0)
+
+    # ---------- AC2 (c) ----------
+
+    def test_ac2c_stale_anchor_does_not_bypass_when_propagation_proven(self):
+        anchor_text = "Done.\n⚓ TopicDock: alpha (H001@abcdef123456)"
+        # proven propagation (session_started=true) -> anchor does NOT bypass
+        self._mounted("claude", "c1")
+        self._seed_turn("claude", "c1", files=1, tools=1,
+                        session_started=True)
+        proc = self._stop_claude("c1", text=anchor_text)
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload["decision"], "block")
+
+        # unproven propagation -> legacy anchor fallback still bypasses
+        self._mounted("claude", "c2")
+        self._seed_turn("claude", "c2", files=1, tools=1,
+                        session_started=False)
+        proc = self._stop_claude("c2", text=anchor_text)
+        self.assertEqual(proc.stdout, b"")
+
+    # ---------- AC2 (d) ----------
+
+    def test_ac2d_heavy_edit_question_rescues_all_hosts_short_bypasses(self):
+        # heavy edit + fullwidth question mark -> rescues on ALL four hosts
+        # claude
+        self._mounted("claude", "d-claude")
+        self._hook_ok(["prompt-submit", "--client", "claude", "--stdin"],
+                      {"session_id": "d-claude"})
+        self._hook_ok(["post-tool-use", "--client", "claude", "--stdin"],
+                      {"session_id": "d-claude", "tool_name": "Edit"})
+        proc = self._stop_claude("d-claude", text="done？")
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        # trae
+        self._mounted("trae", "d-trae")
+        self._hook_ok(["prompt-submit", "--client", "trae", "--stdin"],
+                      {"session_id": "d-trae"})
+        self._hook_ok(["post-tool-use", "--client", "trae", "--stdin"],
+                      {"session_id": "d-trae", "tool_name": "ApplyPatch"})
+        proc = self._stop_trae("d-trae", text="done？")
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        # cursor
+        self._mounted("cursor", "d-cursor")
+        self._hook_ok(["before-prompt", "--client", "cursor", "--stdin"],
+                      {"conversation_id": "d-cursor", "prompt": "fix"})
+        self._hook_ok(["post-tool-use", "--client", "cursor", "--stdin"],
+                      {"conversation_id": "d-cursor", "tool_name": "MultiEdit",
+                       "tool_input": {}, "tool_output": {"exitCode": 0, "stdout": ""}})
+        proc = self._stop_cursor("d-cursor", text="done？")
+        self.assertIn("followup_message",
+                      json.loads(proc.stdout.decode("utf-8")))
+        # opencode via stop-check stdin turn_files_changed
+        self._mounted("opencode", "d-opencode")
+        self._hook_ok(["probe", "--client", "opencode", "--session-id",
+                       "d-opencode", "--format", "json", "--stamp-turn"])
+        proc = self._stop_opencode("d-opencode", text="done？", files=1)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["action"], "resume"
+        )
+
+        # short low-activity question turn -> 0 bytes on ALL four hosts
+        # (seed subs_since_save>=3 so only Phase B(6) suppresses the rescue)
+        for client, runner in (
+            ("claude", self._stop_claude),
+            ("trae", self._stop_trae),
+            ("cursor", self._stop_cursor),
+            ("opencode", self._stop_opencode),
+        ):
+            session = f"d-low-{client}"
+            self._mounted(client, session)
+            self._seed_turn(client, session, files=0, tools=1,
+                            substantive_turns_since_save=5)
+            proc = runner(session, text="really?")
+            self.assertEqual(proc.stdout, b"", (client, proc.stdout))
+            # control: same state with a non-question long text is not low-activity
+            session2 = f"d-ctl-{client}"
+            self._mounted(client, session2)
+            self._seed_turn(client, session2, files=0, tools=1,
+                            substantive_turns_since_save=5)
+            proc2 = runner(session2, text="Summary: " + "x" * 700)
+            self.assertNotEqual(proc2.stdout, b"", client)
+
+    # ---------- AC2 (e) ----------
+
+    def test_ac2e_stop_followups_bypass_but_phase_a_still_runs(self):
+        # claude stop_hook_active=true -> pending rescue decline evaluated, 0 bytes
+        self._mounted("claude", "e-claude")
+        self._seed_turn("claude", "e-claude", files=1, tools=1,
+                        pending_rescue_eval=True, consecutive_declines=0)
+        proc = self._stop_claude("e-claude", extra={"stop_hook_active": True})
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", "e-claude")
+        self.assertFalse(guard["pending_rescue_eval"])
+        self.assertEqual(guard["consecutive_declines"], 1)
+        self.assertEqual(guard["substantive_turns_since_rescue"], 0)
+
+        # trae loop_count=1 -> real save reset still applied in Phase A
+        T = time.time() - 100.0
+        self._mounted("trae", "e-trae", save_at=T + 5.0)
+        self._seed_turn("trae", "e-trae", T=T, files=1, tools=1,
+                        pending_rescue_eval=True)
+        proc = self._stop_trae("e-trae", loop_count=1)
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("trae", "e-trae")
+        self.assertAlmostEqual(guard["last_observed_save_at"], T + 5.0)
+        self.assertEqual(guard["consecutive_declines"], 0)
+        self.assertFalse(guard["pending_rescue_eval"])
+
+        # already reminded same turn_started_at -> Phase A decline evaluated, B2 0 bytes
+        self._mounted("claude", "e-same")
+        T2 = self._seed_turn("claude", "e-same", files=1, tools=1,
+                             pending_rescue_eval=True,
+                             reminded_turn_started_at=None)
+        self._write_guard(
+            "claude", "e-same",
+            turn_started_at=T2, turn_seq=1, last_counted_turn_seq=1,
+            turn_files_changed=1, turn_tool_calls=1,
+            pending_rescue_eval=True, reminded_turn_started_at=T2,
+            reminded_turn_seq=1,
+        )
+        proc = self._stop_claude("e-same")
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", "e-same")
+        self.assertEqual(guard["consecutive_declines"], 1)
+        self.assertFalse(guard["pending_rescue_eval"])
+
+        # cursor [TopicDock stop-guard] followup via before-prompt does NOT restamp
+        self._mounted("cursor", "e-cursor")
+        T3 = self._seed_turn("cursor", "e-cursor", files=2, tools=4,
+                             pending_rescue_eval=True)
+        proc = self._hook_ok(
+            ["before-prompt", "--client", "cursor", "--stdin"],
+            {"conversation_id": "e-cursor",
+             "prompt": "[TopicDock stop-guard] save now"},
+        )
+        self.assertEqual(json.loads(proc.stdout.decode("utf-8")), {"continue": True})
+        guard = self._read_guard("cursor", "e-cursor")
+        self.assertEqual(guard["turn_started_at"], T3)
+        self.assertEqual(guard["turn_seq"], 1)
+        self.assertEqual(guard["turn_files_changed"], 2)
+        self.assertEqual(guard["turn_tool_calls"], 4)
+        self.assertTrue(guard["is_stop_followup"])
+
+        proc = self._stop_cursor("e-cursor", text="no-op line", loop_count=0)
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("cursor", "e-cursor")
+        self.assertEqual(guard["consecutive_declines"], 1)
+        self.assertFalse(guard["pending_rescue_eval"])
+
+        # a normal next prompt restamps and clears the followup flag
+        time.sleep(0.01)
+        self._hook_ok(
+            ["before-prompt", "--client", "cursor", "--stdin"],
+            {"conversation_id": "e-cursor", "prompt": "next task"},
+        )
+        guard = self._read_guard("cursor", "e-cursor")
+        self.assertGreater(guard["turn_started_at"], T3)
+        self.assertEqual(guard["turn_seq"], 2)
+        self.assertEqual(guard["turn_files_changed"], 0)
+        self.assertEqual(guard["turn_tool_calls"], 0)
+        self.assertFalse(guard["is_stop_followup"])
+
+    # ---------- AC2 (f) ----------
+
+    def test_ac2f_missing_turn_started_at(self):
+        # old save (effective_save_at != 0) + null stamps -> bypass, not current-turn
+        T_old = time.time() - 1000.0
+        self._mounted("claude", "f-old", save_at=T_old)
+        self._write_guard(
+            "claude", "f-old", turn_started_at=None, turn_seq=1,
+            last_counted_turn_seq=1, turn_files_changed=1, turn_tool_calls=1,
+            last_observed_save_at=T_old, session_started=True,
+        )
+        payload = {
+            "hook_event_name": "Stop",
+            "transcript_path": "/tmp/t.jsonl",
+            "session_id": "f-old",
+            "last_assistant_message": "work",
+            "stop_hook_active": False,
+        }
+        proc = self._hook_ok(["stop-check", "--client", "claude", "--stdin"],
+                             payload)
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", "f-old")
+        self.assertIsNone(guard.get("reminded_turn_started_at"))
+        self.assertIsNone(guard.get("reminded_turn_seq"))
+
+        # no save + null stamps -> missing-stamp exception lets rescue fire
+        self._mounted("claude", "f-null")
+        self._write_guard(
+            "claude", "f-null", turn_started_at=None, turn_seq=1,
+            last_counted_turn_seq=1, turn_files_changed=1, turn_tool_calls=1,
+            last_observed_save_at=0.0, session_started=True,
+        )
+        payload["session_id"] = "f-null"
+        proc = self._hook_ok(["stop-check", "--client", "claude", "--stdin"],
+                             payload)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        guard = self._read_guard("claude", "f-null")
+        self.assertIsNone(guard["reminded_turn_started_at"])
+        self.assertEqual(guard["reminded_turn_seq"], 1)
+        self.assertTrue(guard["pending_rescue_eval"])
+
+        # null-equality guard: reminded_turn_seq == turn_seq == 0 -> skipped
+        self._mounted("claude", "f-eq")
+        self._write_guard(
+            "claude", "f-eq", turn_started_at=None, turn_seq=0,
+            last_counted_turn_seq=0, turn_files_changed=1, turn_tool_calls=1,
+            last_observed_save_at=0.0, session_started=True,
+            reminded_turn_seq=0,
+        )
+        payload["session_id"] = "f-eq"
+        proc = self._hook_ok(["stop-check", "--client", "claude", "--stdin"],
+                             payload)
+        self.assertEqual(proc.stdout, b"")
+
+    # ---------- AC2 (g) ----------
+
+    def test_ac2g_subagent_outcome_and_background_skips(self):
+        def setup(client, session):
+            self._mounted(client, session)
+            self._seed_turn(client, session, files=1, tools=1,
+                            session_started=True)
+            return self._read_guard(client, session)
+
+        # claude agent_id / agent_type markers
+        for session, extra in (
+            ("g-aid", {"agent_id": "agent-1"}),
+            ("g-atype", {"agent_type": "subagent"}),
+        ):
+            before = setup("claude", session)
+            proc = self._stop_claude(session, extra=extra)
+            self.assertEqual(proc.stdout, b"")
+            self._assert_no_sg_change(before,
+                                      self._read_guard("claude", session))
+
+        # opencode explicit parent marker
+        before = setup("opencode", "g-parent2")
+        proc = self._hook_ok(
+            ["stop-check", "--client", "opencode", "--stdin"],
+            {"session_id": "g-parent2", "last_assistant_message": "work",
+             "turn_files_changed": 1, "parentID": "ses-parent"},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self._assert_no_sg_change(before,
+                                  self._read_guard("opencode", "g-parent2"))
+
+        # cursor non-succeeded status -> 0 bytes; completed -> rescue control
+        for status in ("aborted", "error"):
+            before = setup("cursor", f"g-cur-{status}")
+            proc = self._stop_cursor(f"g-cur-{status}", status=status)
+            self.assertEqual(proc.stdout, b"")
+            self._assert_no_sg_change(before,
+                                      self._read_guard("cursor", f"g-cur-{status}"))
+        setup("cursor", "g-cur-ok")
+        proc = self._stop_cursor("g-cur-ok", status="completed")
+        self.assertIn("followup_message",
+                      json.loads(proc.stdout.decode("utf-8")))
+
+        # claude running background_tasks -> 0 bytes
+        before = setup("claude", "g-bg")
+        proc = self._stop_claude(
+            "g-bg", extra={"background_tasks": [{"id": "bg1", "status": "running"}]}
+        )
+        self.assertEqual(proc.stdout, b"")
+        self._assert_no_sg_change(before, self._read_guard("claude", "g-bg"))
+
+    # ---------- AC2 (h) ----------
+
+    def test_ac2h_kill_switch(self):
+        # stop-check: all falsy values, case-insensitive
+        self._mounted("claude", "h-stop")
+        self._seed_turn("claude", "h-stop", files=1, tools=1,
+                        session_started=True)
+        before = self._read_guard("claude", "h-stop")
+        for value in ("0", "false", "OFF", "No"):
+            proc = self._stop_claude("h-stop", extra_env={"TOPICDOCK_STOP_GUARD": value})
+            self.assertEqual(proc.stdout, b"", value)
+            self._assert_no_sg_change(before,
+                                      self._read_guard("claude", "h-stop"))
+
+        # before-prompt would emit {"continue": true}; kill -> 0 bytes, no stamp
+        self._write_guard("cursor", "h-bp", turn_seq=0)
+        before = self._read_guard("cursor", "h-bp")
+        proc = self._hook_ok(
+            ["before-prompt", "--client", "cursor", "--stdin"],
+            {"conversation_id": "h-bp", "prompt": "hi"},
+            extra_env={"TOPICDOCK_STOP_GUARD": "0"},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self._assert_no_sg_change(before, self._read_guard("cursor", "h-bp"))
+
+        # post-tool-use kill -> no counter increment, nudge remains pending
+        self._write_guard("cursor", "h-pt", pending_nudge="pending-n",
+                          turn_tool_calls=2)
+        before = self._read_guard("cursor", "h-pt")
+        proc = self._hook_ok(
+            ["post-tool-use", "--client", "cursor", "--stdin"],
+            {"conversation_id": "h-pt", "tool_name": "Read",
+             "tool_input": {}, "tool_output": {"exitCode": 0, "stdout": ""}},
+            extra_env={"TOPICDOCK_STOP_GUARD": "false"},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self._assert_no_sg_change(before, self._read_guard("cursor", "h-pt"))
+
+        # after-response kill -> no cache write
+        self._write_guard("cursor", "h-ar", cursor_last_response="old")
+        before = self._read_guard("cursor", "h-ar")
+        proc = self._hook_ok(
+            ["after-response", "--client", "cursor", "--stdin"],
+            {"conversation_id": "h-ar", "text": "new text"},
+            extra_env={"TOPICDOCK_STOP_GUARD": "off"},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self._assert_no_sg_change(before, self._read_guard("cursor", "h-ar"))
+
+        # sync probe / prompt-submit unaffected; probe --stamp-turn skips stamp
+        store = make_store()
+        code, _saved = self._save_topic(store)
+        self.assertEqual(code, 0)
+        row = self._topic_row(store)
+        self._write_sg_watermark(
+            "generic", "h-sync",
+            {"alpha": {"head_hop": "H000", "base_sha": row["md_sha256"],
+                       "unverified": False, "active": True}},
+            store_root=store,
+        )
+        probe = self._hook_ok(
+            ["probe", "--session-id", "h-sync", "--client", "generic",
+             "--format", "pointer"],
+            extra_env={"TOPICDOCK_STOP_GUARD": "0"},
+        )
+        self.assertIn("[TopicDock sync]", probe.stdout.decode("utf-8"))
+        prompt = self._hook_ok(
+            ["prompt-submit", "--client", "generic", "--stdin"],
+            {"session_id": "h-sync"},
+            extra_env={"TOPICDOCK_STOP_GUARD": "0"},
+        )
+        self.assertIn("hookSpecificOutput",
+                      json.loads(prompt.stdout.decode("utf-8")))
+        # prompt-submit stamped guard despite kill switch
+        guard = self._read_guard("generic", "h-sync")
+        self.assertEqual(guard["turn_seq"], 1)
+
+        # probe --stamp-turn skips stamp / nudge consumption under kill switch
+        self._write_guard("generic", "h-stamp", turn_seq=2, pending_nudge="keep-n")
+        proc = self._hook_ok(
+            ["probe", "--session-id", "h-stamp", "--client", "generic",
+             "--format", "json", "--stamp-turn"],
+            extra_env={"TOPICDOCK_STOP_GUARD": "0"},
+        )
+        data = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(data.get("nudge"), "")
+        guard = self._read_guard("generic", "h-stamp")
+        self.assertEqual(guard["turn_seq"], 2)
+        self.assertEqual(guard["pending_nudge"], "keep-n")
+
+    # ---------- AC2 (i) ----------
+
+    @unittest.skipUnless(
+        os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0,
+        "read-only dir test needs POSIX non-root",
+    )
+    def test_ac2i_readonly_stop_guard_dir_fails_open_no_block(self):
+        self._mounted("claude", "i-ro")
+        self._seed_turn("claude", "i-ro", files=1, tools=1,
+                        session_started=True)
+        guard_path = self._guard_path("claude", "i-ro")
+        lock_path = guard_path.with_name(guard_path.name + ".lock")
+        lock_path.write_text("", encoding="utf-8")
+        before = guard_path.read_text(encoding="utf-8")
+        os.chmod(self.stop_guard_dir, 0o500)
+        self.addCleanup(os.chmod, self.stop_guard_dir, 0o700)
+        proc = self._stop_claude("i-ro")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
+        self.assertEqual(guard_path.read_text(encoding="utf-8"), before)
+
+
+class TestStopGuardBackoff(StopGuardTestCase):
+    def _claude_coding_turn(self, session, *, text="work", edits=1,
+                            tools_extra=0):
+        self._hook_ok(
+            ["prompt-submit", "--client", "claude", "--stdin"],
+            {"session_id": session},
+        )
+        for _ in range(edits):
+            self._hook_ok(
+                ["post-tool-use", "--client", "claude", "--stdin"],
+                {"session_id": session, "tool_name": "Edit"},
+            )
+        for _ in range(tools_extra):
+            self._hook_ok(
+                ["post-tool-use", "--client", "claude", "--stdin"],
+                {"session_id": session, "tool_name": "Read"},
+            )
+        return self._stop_claude(session, text=text)
+
+    def _claude_decline(self, session):
+        return self._stop_claude(
+            session, text="no-op", extra={"stop_hook_active": True}
+        )
+
+    def test_ac3a_decline_backoff_quiet_hatch_and_save_reset(self):
+        session = "sg-backoff"
+        self._mounted("claude", session)
+
+        # initial substantive turn -> rescue
+        proc = self._claude_coding_turn(session, edits=1)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        proc = self._claude_decline(session)
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["consecutive_declines"], 1)
+        self.assertEqual(guard["substantive_turns_since_rescue"], 0)
+        # repeated stop without a new rescue does not double-increment
+        proc = self._claude_decline(session)
+        self.assertEqual(proc.stdout, b"")
+        self.assertEqual(
+            self._read_guard("claude", session)["consecutive_declines"], 1
+        )
+
+        # gate turns 1-5 after decline 1
+        for index in range(1, 6):
+            proc = self._claude_coding_turn(session, edits=1)
+            self.assertEqual(proc.stdout, b"", f"turn {index} after decline 1")
+            self.assertEqual(
+                self._read_guard("claude", session)["consecutive_declines"], 1
+            )
+        # turn 6 fires
+        proc = self._claude_coding_turn(session, edits=1)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        # decline 2
+        self.assertEqual(self._claude_decline(session).stdout, b"")
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["consecutive_declines"], 2)
+        self.assertEqual(guard["substantive_turns_since_rescue"], 0)
+
+        # gate turns 1-11 after decline 2
+        for index in range(1, 12):
+            proc = self._claude_coding_turn(session, edits=1)
+            self.assertEqual(proc.stdout, b"", f"turn {index} after decline 2")
+        # turn 12 fires
+        proc = self._claude_coding_turn(session, edits=1)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        # decline 3 -> enters quiet
+        self.assertEqual(self._claude_decline(session).stdout, b"")
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["consecutive_declines"], 3)
+        self.assertEqual(guard["quiet_topic_sig"], "alpha@H001@aaaaaaaaaaaa")
+        self.assertFalse(guard["quiet_wrapup_used"])
+        self.assertEqual(guard["substantive_turns_since_rescue"], 0)
+
+        # ordinary coding turn without wrap-up text: suppressed, hatch untouched
+        proc = self._claude_coding_turn(session, edits=1, text="just coding")
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["consecutive_declines"], 3)
+        self.assertFalse(guard["quiet_wrapup_used"])
+
+        # heavy wrap-up escape hatch (files>=3 + len>=800 + summary signal) fires
+        heavy = "总结：本轮工作完成收尾。\n" + ("x" * 850)
+        self.assertGreaterEqual(len(heavy), 800)
+        proc = self._claude_coding_turn(session, edits=3, text=heavy)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        guard = self._read_guard("claude", session)
+        self.assertTrue(guard["quiet_wrapup_used"])
+        self.assertTrue(guard["pending_rescue_eval"])
+        # decline the hatch -> stays quiet, quiet_wrapup_used never reset by declines
+        self.assertEqual(self._claude_decline(session).stdout, b"")
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["consecutive_declines"], 4)
+        self.assertTrue(guard["quiet_wrapup_used"])
+        self.assertEqual(guard["quiet_topic_sig"], "alpha@H001@aaaaaaaaaaaa")
+
+        # further heavy wrap-ups -> 0 bytes (escape hatch consumed)
+        proc = self._claude_coding_turn(session, edits=3, text=heavy)
+        self.assertEqual(proc.stdout, b"")
+        self.assertTrue(self._read_guard("claude", session)["quiet_wrapup_used"])
+
+        # a real save resets declines + quiet flags immediately (on bypass)
+        save_ts = time.time()
+        self._update_wm_save_at("claude", session, save_ts)
+        proc = self._claude_decline(session)
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["consecutive_declines"], 0)
+        self.assertEqual(guard["substantive_turns_since_save"], 0)
+        self.assertEqual(guard["substantive_turns_since_rescue"], 0)
+        self.assertEqual(guard["quiet_topic_sig"], "")
+        self.assertFalse(guard["quiet_wrapup_used"])
+        self.assertFalse(guard["pending_rescue_eval"])
+        self.assertAlmostEqual(guard["last_observed_save_at"], save_ts)
+
+        # immediately responsive again
+        proc = self._claude_coding_turn(session, edits=1)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+
+    def test_m7_quiet_hatch_substantive_arm_fires_and_declines_never_double(self):
+        """AC3(a) 补全：quiet 逃逸舱的 substantive 臂（subs_rescue>=12 且
+        files<3）同样触发；quiet 态 decline 恰好一次、永不双计。"""
+        session = "m7-quiet-subs"
+        self._mounted("claude", session)
+        self._seed_turn(
+            "claude", session,
+            consecutive_declines=3,
+            quiet_topic_sig="alpha@H001@aaaaaaaaaaaa",
+            quiet_wrapup_used=False,
+            substantive_turns_since_rescue=0,
+            session_started=True,
+        )
+        ordinary = "just coding"
+        heavy = "总结：本轮全部完成收尾。\n" + ("x" * 850)
+        self.assertGreaterEqual(len(heavy), 800)
+        # 12 个普通实质轮（无 wrap-up 文本）：逐轮静默，hatch 不被消耗
+        for index in range(1, 13):
+            self._hook_ok(
+                ["prompt-submit", "--client", "claude", "--stdin"],
+                {"session_id": session},
+            )
+            self._hook_ok(
+                ["post-tool-use", "--client", "claude", "--stdin"],
+                {"session_id": session, "tool_name": "Edit"},
+            )
+            proc = self._stop_claude(session, text=ordinary)
+            self.assertEqual(proc.stdout, b"", f"ordinary turn {index}")
+            guard = self._read_guard("claude", session)
+            self.assertFalse(guard["quiet_wrapup_used"], f"turn {index}")
+            self.assertEqual(guard["consecutive_declines"], 3, f"turn {index}")
+            self.assertEqual(
+                guard["substantive_turns_since_rescue"], index, f"turn {index}"
+            )
+        # heavy wrap-up（files=1 < 3）：仅靠 subs_rescue>=12 臂触发，且不计 decline
+        self._hook_ok(
+            ["prompt-submit", "--client", "claude", "--stdin"],
+            {"session_id": session},
+        )
+        self._hook_ok(
+            ["post-tool-use", "--client", "claude", "--stdin"],
+            {"session_id": session, "tool_name": "Edit"},
+        )
+        proc = self._stop_claude(session, text=heavy)
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload["decision"], "block", payload)
+        guard = self._read_guard("claude", session)
+        self.assertTrue(guard["quiet_wrapup_used"])
+        self.assertTrue(guard["pending_rescue_eval"])
+        self.assertEqual(guard["consecutive_declines"], 3, "hatch 触发不计 decline")
+        # 拒绝一次 → declines 4；此后 quiet 态 heavy 轮再静默且永不双计
+        self.assertEqual(self._claude_decline(session).stdout, b"")
+        self.assertEqual(self._read_guard("claude", session)["consecutive_declines"], 4)
+        for _ in range(2):
+            proc = self._stop_claude(session, text=heavy)
+            self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["consecutive_declines"], 4)
+        self.assertTrue(guard["quiet_wrapup_used"])
+
+    def test_active_topic_switch_resets_quiet_state(self):
+        T = time.time() - 50.0
+        self._write_sg_watermark(
+            "claude", "sg-switch",
+            {"beta": self._topic_entry(active=True, head_hop="H002",
+                                       base_sha="b" * 64)},
+        )
+        self._write_guard(
+            "claude", "sg-switch",
+            turn_started_at=T, turn_seq=1, last_counted_turn_seq=1,
+            turn_files_changed=1, turn_tool_calls=1,
+            consecutive_declines=3, quiet_topic_sig="alpha@H001@aaaaaaaaaaaa",
+            quiet_wrapup_used=True,
+        )
+        proc = self._stop_claude("sg-switch", text="work")
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        guard = self._read_guard("claude", "sg-switch")
+        self.assertEqual(guard["consecutive_declines"], 0)
+        self.assertEqual(guard["quiet_topic_sig"], "")
+        self.assertFalse(guard["quiet_wrapup_used"])
+        self.assertEqual(guard["reminded_turn_seq"], 1)
+
+    def test_ac3b_cursor_loop_count_rescues_without_env(self):
+        conv = "cursor-conv-loop"
+        self._mounted("cursor", conv)
+        for loop in range(4):
+            if loop > 0:
+                self._update_wm_save_at("cursor", conv, time.time())
+            self._hook_ok(
+                ["before-prompt", "--client", "cursor", "--stdin"],
+                {"conversation_id": conv, "prompt": "work"},
+            )
+            self._hook_ok(
+                ["post-tool-use", "--client", "cursor", "--stdin"],
+                {"conversation_id": conv, "tool_name": "Edit",
+                 "tool_input": {}, "tool_output": {"exitCode": 0, "stdout": ""}},
+            )
+            proc = self._stop_cursor(conv, text="work", loop_count=loop)
+            payload = json.loads(proc.stdout.decode("utf-8"))
+            self.assertIn("followup_message", payload, f"loop {loop}")
+            guard = self._read_guard("cursor", conv)
+            self.assertEqual(guard["reminded_turn_seq"], loop + 1)
+        self.assertTrue(self._guard_path("cursor", conv).is_file())
+
+
+class TestStopGuardPassiveNudge(StopGuardTestCase):
+    def test_ac4a_passive_nudge_once_all_hosts(self):
+        # ---- claude: 4 substantive text/tool-call turns, 0 watermark files ----
+        session = "pn-claude"
+        env_file = self.tmp_root / "claude-env.sh"
+        proc = self._hook_ok(
+            ["session-start", "--client", "claude", "--stdin"],
+            {"hook_event_name": "SessionStart", "transcript_path": "/tmp/t.jsonl",
+             "session_id": session},
+            extra_env={"CLAUDE_ENV_FILE": str(env_file)},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self.assertTrue(self._read_guard("claude", session)["session_started"])
+        for turn in range(1, 5):
+            self._hook_ok(
+                ["prompt-submit", "--client", "claude", "--stdin"],
+                {"session_id": session},
+            )
+            for _ in range(3):
+                proc_pt = self._hook_ok(
+                    ["post-tool-use", "--client", "claude", "--stdin"],
+                    {"session_id": session, "tool_name": "Read"},
+                )
+                self.assertEqual(proc_pt.stdout, b"")
+            proc = self._stop_claude(session, text="ordinary turn")
+            self.assertEqual(proc.stdout, b"", f"turn {turn}")
+            guard = self._read_guard("claude", session)
+            if turn < 4:
+                self.assertFalse(guard.get("passive_nudged", False))
+                self.assertEqual(guard.get("pending_nudge", ""), "")
+            else:
+                self.assertTrue(guard["passive_nudged"])
+                self.assertTrue(guard["pending_nudge"])
+                self.assertEqual(guard["pending_nudge"],
+                                 self._read_guard("claude", session)["pending_nudge"])
+        self.assertFalse(self._wm_path("claude", session).exists())
+
+        nudge_text = self._read_guard("claude", session)["pending_nudge"]
+        prompt = self._hook_ok(
+            ["prompt-submit", "--client", "claude", "--stdin"],
+            {"session_id": session},
+        )
+        payload = json.loads(prompt.stdout.decode("utf-8"))
+        out = payload["hookSpecificOutput"]
+        self.assertEqual(out["hookEventName"], "UserPromptSubmit")
+        self.assertIn(nudge_text, out["additionalContext"])
+        self.assertEqual(self._read_guard("claude", session)["pending_nudge"], "")
+        # delivered exactly once
+        again = self._hook_ok(
+            ["prompt-submit", "--client", "claude", "--stdin"],
+            {"session_id": session},
+        )
+        self.assertEqual(again.stdout, b"")
+
+        # ---- cursor: 4 turns, delivered on next postToolUse additional_context ----
+        conv = "pn-cursor"
+        for turn in range(1, 5):
+            self._hook_ok(
+                ["before-prompt", "--client", "cursor", "--stdin"],
+                {"conversation_id": conv, "prompt": "work"},
+            )
+            for _ in range(3):
+                self._hook_ok(
+                    ["post-tool-use", "--client", "cursor", "--stdin"],
+                    {"conversation_id": conv, "tool_name": "Read",
+                     "tool_input": {}, "tool_output": {"exitCode": 0, "stdout": ""}},
+                )
+            proc = self._stop_cursor(conv, text="ordinary")
+            self.assertEqual(proc.stdout, b"", f"cursor turn {turn}")
+        guard = self._read_guard("cursor", conv)
+        self.assertTrue(guard["passive_nudged"])
+        self.assertTrue(guard["pending_nudge"])
+        nudge_text = guard["pending_nudge"]
+        delivered = self._hook_ok(
+            ["post-tool-use", "--client", "cursor", "--stdin"],
+            {"conversation_id": conv, "tool_name": "Read",
+             "tool_input": {}, "tool_output": {"exitCode": 0, "stdout": ""}},
+        )
+        data = json.loads(delivered.stdout.decode("utf-8"))
+        self.assertEqual(data, {"additional_context": nudge_text})
+        self.assertEqual(self._read_guard("cursor", conv)["pending_nudge"], "")
+        again = self._hook_ok(
+            ["post-tool-use", "--client", "cursor", "--stdin"],
+            {"conversation_id": conv, "tool_name": "Read",
+             "tool_input": {}, "tool_output": {"exitCode": 0, "stdout": ""}},
+        )
+        self.assertEqual(again.stdout, b"")
+        self.assertFalse(self._wm_path("cursor", conv).exists())
+
+        # ---- opencode: 2-edit cumulative path via stop-check stdin ----
+        session = "pn-opencode"
+        stamp = self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        data = json.loads(stamp.stdout.decode("utf-8"))
+        for key in ("v", "status", "changed", "items", "pointer", "nudge",
+                    "turn_started_at"):
+            self.assertIn(key, data)
+        self.assertIsInstance(data["turn_started_at"], float)
+        stop = self._stop_opencode(session, text="two edits", files=2)
+        data = json.loads(stop.stdout.decode("utf-8"))
+        self.assertEqual(data["action"], "none")
+        guard = self._read_guard("opencode", session)
+        self.assertTrue(guard["passive_nudged"])
+        self.assertTrue(guard["pending_nudge"])
+        nudge_text = guard["pending_nudge"]
+        consumed = self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        data = json.loads(consumed.stdout.decode("utf-8"))
+        self.assertEqual(data["nudge"], nudge_text)
+        self.assertEqual(self._read_guard("opencode", session)["pending_nudge"], "")
+        again = self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        self.assertEqual(json.loads(again.stdout.decode("utf-8"))["nudge"], "")
+
+    def test_m7_trae_passive_nudge_via_prompt_submit_zero_watermark(self):
+        """AC4(a) TRAE 腿：0 水位文件下 4 个普通实质轮 → 恰好一次被动提醒，
+        经 UserPromptSubmit 投递且不重复。"""
+        session = "m7-trae-pn"
+        env_file = self.tmp_root / "trae-env-m7.sh"
+        proc = self._hook_ok(
+            ["session-start", "--client", "trae", "--stdin"],
+            {"session_id": session},
+            extra_env={"TRAE_ENV_FILE": str(env_file)},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self.assertTrue(self._read_guard("trae", session)["session_started"])
+        self.assertFalse(self._wm_path("trae", session).exists())
+        for turn in range(1, 5):
+            self._hook_ok(
+                ["prompt-submit", "--client", "trae", "--stdin"],
+                {"session_id": session},
+            )
+            for _ in range(3):
+                proc_pt = self._hook_ok(
+                    ["post-tool-use", "--client", "trae", "--stdin"],
+                    {"session_id": session, "tool_name": "Read"},
+                )
+                self.assertEqual(proc_pt.stdout, b"")
+            proc = self._stop_trae(session, text="ordinary turn")
+            self.assertEqual(proc.stdout, b"", f"trae turn {turn}")
+            guard = self._read_guard("trae", session)
+            if turn < 4:
+                self.assertFalse(guard.get("passive_nudged", False))
+                self.assertEqual(guard.get("pending_nudge", ""), "")
+            else:
+                self.assertTrue(guard["passive_nudged"])
+                self.assertTrue(guard["pending_nudge"])
+        nudge_text = self._read_guard("trae", session)["pending_nudge"]
+        prompt = self._hook_ok(
+            ["prompt-submit", "--client", "trae", "--stdin"],
+            {"session_id": session},
+        )
+        payload = json.loads(prompt.stdout.decode("utf-8"))
+        out = payload["hookSpecificOutput"]
+        self.assertEqual(out["hookEventName"], "UserPromptSubmit")
+        self.assertIn(nudge_text, out["additionalContext"])
+        self.assertEqual(self._read_guard("trae", session)["pending_nudge"], "")
+        # 恰好一次：再次 prompt-submit 0 字节
+        again = self._hook_ok(
+            ["prompt-submit", "--client", "trae", "--stdin"],
+            {"session_id": session},
+        )
+        self.assertEqual(again.stdout, b"")
+
+    def test_m7_opencode_cumulative_files_accumulate_across_turns(self):
+        """AC4(a) OpenCode 2-edit 累计腿：跨轮 turn 各 1 次编辑 →
+        cumulative_files_changed 累计到 2 才落被动提醒，投递恰好一次。"""
+        session = "m7-oc-cum"
+        self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        # 第 1 轮 1 次编辑：累计 1 → 未到阈值，action none
+        proc = self._stop_opencode(session, text="edit one", files=1)
+        data = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(data["action"], "none")
+        guard = self._read_guard("opencode", session)
+        self.assertEqual(guard["cumulative_files_changed"], 1)
+        self.assertFalse(guard.get("passive_nudged", False))
+        # 第 2 轮再 1 次编辑：累计 2 → 被动提醒落盘（action 仍 none，不在此投递）
+        self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        proc = self._stop_opencode(session, text="edit two", files=1)
+        data = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(data["action"], "none")
+        guard = self._read_guard("opencode", session)
+        self.assertEqual(guard["cumulative_files_changed"], 2)
+        self.assertTrue(guard["passive_nudged"])
+        nudge_text = guard["pending_nudge"]
+        self.assertTrue(nudge_text)
+        # 下一轮 stamp 消费 nudge；再一轮为空 → 恰好一次投递，0 重复
+        consumed = self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        self.assertEqual(
+            json.loads(consumed.stdout.decode("utf-8"))["nudge"], nudge_text
+        )
+        again = self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        self.assertEqual(json.loads(again.stdout.decode("utf-8"))["nudge"], "")
+
+    def test_ac4b_extreme_after_passive_nudge_still_fires(self):
+        # claude
+        session = "ex-claude"
+        T = time.time() - 50.0
+        self._write_guard(
+            "claude", session, turn_started_at=T, turn_seq=2,
+            last_counted_turn_seq=1, turn_files_changed=0, turn_tool_calls=0,
+            cumulative_files_changed=1, total_substantive_turns=4,
+            session_started=True, passive_nudged=True, pending_nudge="",
+        )
+        for _ in range(3):
+            self._hook_ok(
+                ["post-tool-use", "--client", "claude", "--stdin"],
+                {"session_id": session, "tool_name": "Edit"},
+            )
+        proc = self._stop_claude(session, text="done")
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        guard = self._read_guard("claude", session)
+        self.assertTrue(guard["extreme_rescued"])
+        self.assertTrue(guard["passive_nudged"])
+        self.assertFalse(guard["pending_rescue_eval"])
+        self.assertEqual(guard["reminded_turn_seq"], 2)
+        self.assertEqual(guard["pending_nudge"], "")
+
+        # opencode extreme via stop-check stdin turn_files_changed>=3
+        session = "ex-opencode"
+        self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        proc = self._stop_opencode(session, text="autonomous", files=3)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["action"], "resume"
+        )
+        guard = self._read_guard("opencode", session)
+        self.assertTrue(guard["extreme_rescued"])
+        self.assertTrue(guard["passive_nudged"])
+        self.assertEqual(guard["pending_nudge"], "")
+
+    def test_ac4c_extreme_wins_when_both_thresholds_hit_same_turn(self):
+        session = "both-flags"
+        env_file = self.tmp_root / "both-env.sh"
+        self._hook_ok(
+            ["session-start", "--client", "claude", "--stdin"],
+            {"hook_event_name": "SessionStart", "transcript_path": "/tmp/t.jsonl",
+             "session_id": session},
+            extra_env={"CLAUDE_ENV_FILE": str(env_file)},
+        )
+        self._hook_ok(
+            ["prompt-submit", "--client", "claude", "--stdin"],
+            {"session_id": session},
+        )
+        for _ in range(3):
+            self._hook_ok(
+                ["post-tool-use", "--client", "claude", "--stdin"],
+                {"session_id": session, "tool_name": "Edit"},
+            )
+        proc = self._stop_claude(session, text="done")
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+        guard = self._read_guard("claude", session)
+        self.assertTrue(guard["extreme_rescued"])
+        self.assertTrue(guard["passive_nudged"])
+        self.assertEqual(guard["pending_nudge"], "")
+        self.assertFalse(guard["pending_rescue_eval"])
+
+    def test_ac4d_unproven_propagation_claude_trae_zero_bytes(self):
+        for client, runner in (
+            ("claude", self._stop_claude),
+            ("trae", self._stop_trae),
+        ):
+            session = f"unproven-{client}"
+            T = time.time() - 50.0
+            self._write_guard(
+                client, session, turn_started_at=T, turn_seq=1,
+                last_counted_turn_seq=1, turn_files_changed=3,
+                turn_tool_calls=0, cumulative_files_changed=3,
+                total_substantive_turns=4, session_started=False,
+            )
+            proc = runner(session)
+            self.assertEqual(proc.stdout, b"", client)
+            guard = self._read_guard(client, session)
+            self.assertFalse(guard.get("passive_nudged", False))
+            self.assertFalse(guard.get("extreme_rescued", False))
+            self.assertEqual(guard.get("pending_nudge", ""), "")
+            self.assertIsNone(guard.get("reminded_turn_started_at"))
+
+    def test_ac4e_cursor_post_tool_use_strict_parsing(self):
+        def shell(conv, command, *, exit_code=0, stdout_text="",
+                  tool_name="Shell"):
+            return self._hook_ok(
+                ["post-tool-use", "--client", "cursor", "--stdin"],
+                {"conversation_id": conv, "tool_name": tool_name,
+                 "tool_input": {"command": command},
+                 "tool_output": {"exitCode": exit_code, "stdout": stdout_text}},
+            )
+
+        def assert_empty(conv):
+            guard = self._read_guard("cursor", conv)
+            self.assertEqual(guard.get("cursor_mounted_topic", ""), "", conv)
+            self.assertEqual(guard.get("cursor_head_hop", ""), "", conv)
+            self.assertEqual(guard.get("cursor_base_sha", ""), "", conv)
+            self.assertEqual(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+        valid = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "alpha",
+            "head_hop": "H002", "base_sha": "c" * 64,
+        })
+
+        shell("conv-grep", 'grep "topicdock save" out.json', exit_code=0,
+              stdout_text=valid)
+        assert_empty("conv-grep")
+
+        shell("conv-help", "topicdock save --help", exit_code=0,
+              stdout_text=valid)
+        assert_empty("conv-help")
+        shell("conv-help2", "topicdock save -h", exit_code=0,
+              stdout_text=valid)
+        assert_empty("conv-help2")
+
+        shell("conv-exit4", "topicdock save --json-file p.json", exit_code=4,
+              stdout_text=json.dumps({"v": 1, "status": "STALE_BASE"}))
+        assert_empty("conv-exit4")
+        shell("conv-exit7", "topicdock save --json-file p.json", exit_code=7,
+              stdout_text=valid)
+        assert_empty("conv-exit7")
+
+        shell("conv-nonshell", "topicdock save --json-file p.json",
+              exit_code=0, stdout_text=valid, tool_name="Read")
+        assert_empty("conv-nonshell")
+
+        # real JSON save -> tuple + last_save_at
+        shell("conv-save", "topicdock save --json-file p.json",
+              exit_code=0, stdout_text=valid)
+        guard = self._read_guard("cursor", "conv-save")
+        self.assertEqual(guard["cursor_mounted_topic"], "alpha")
+        self.assertEqual(guard["cursor_head_hop"], "H002")
+        self.assertEqual(guard["cursor_base_sha"], "c" * 64)
+        self.assertGreater(float(guard["cursor_last_save_at"]), 0.0)
+
+        # real JSON use (td form) -> tuple only, no last_save_at
+        valid_use = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "alpha",
+            "head_hop": "H003", "base_sha": "d" * 64,
+        })
+        shell("conv-use", "td use alpha", exit_code=0, stdout_text=valid_use)
+        guard = self._read_guard("cursor", "conv-use")
+        self.assertEqual(guard["cursor_mounted_topic"], "alpha")
+        self.assertEqual(guard["cursor_head_hop"], "H003")
+        self.assertEqual(guard["cursor_base_sha"], "d" * 64)
+        self.assertEqual(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+        # python .../topicdock.py save form
+        valid_py = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "py-topic",
+            "head_hop": "H004", "base_sha": "e" * 64,
+        })
+        shell("conv-py",
+              "python3 /tmp/tools/scripts/topicdock.py save --json-file p.json",
+              exit_code=0, stdout_text=valid_py)
+        guard = self._read_guard("cursor", "conv-py")
+        self.assertEqual(guard["cursor_mounted_topic"], "py-topic")
+        self.assertEqual(guard["cursor_head_hop"], "H004")
+        self.assertGreater(float(guard["cursor_last_save_at"]), 0.0)
+
+        # merge form records last_save_at too
+        valid_merge = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "dst",
+            "head_hop": "H005", "base_sha": "f" * 64,
+        })
+        shell("conv-merge", "topicdock merge src dst", exit_code=0,
+              stdout_text=valid_merge)
+        guard = self._read_guard("cursor", "conv-merge")
+        self.assertEqual(guard["cursor_mounted_topic"], "dst")
+        self.assertEqual(guard["cursor_head_hop"], "H005")
+        self.assertGreater(float(guard["cursor_last_save_at"]), 0.0)
+
+        # human anchor line (use) -> tuple only
+        shell("conv-anchor-use", "topicdock use beta", exit_code=0,
+              stdout_text="output\n⚓ TopicDock: beta (H006@abcdef123456 | +1[C])\n")
+        guard = self._read_guard("cursor", "conv-anchor-use")
+        self.assertEqual(guard["cursor_mounted_topic"], "beta")
+        self.assertEqual(guard["cursor_head_hop"], "H006")
+        self.assertTrue(guard["cursor_base_sha"].startswith("abcdef123456"))
+        self.assertEqual(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+        # human anchor line (save) -> tuple + last_save_at
+        shell("conv-anchor-save", "topicdock save --json-file p.json",
+              exit_code=0,
+              stdout_text="⚓ TopicDock: gamma (H007@123456abcdef | +1[C])\n")
+        guard = self._read_guard("cursor", "conv-anchor-save")
+        self.assertEqual(guard["cursor_mounted_topic"], "gamma")
+        self.assertEqual(guard["cursor_head_hop"], "H007")
+        self.assertTrue(guard["cursor_base_sha"].startswith("123456abcdef"))
+        self.assertGreater(float(guard["cursor_last_save_at"]), 0.0)
+
+        # human status: OK + topic_id: + head_hop: (save)
+        shell(
+            "conv-status-save", "topicdock save --json-file p.json",
+            exit_code=0,
+            stdout_text=("status: OK\ntopic_id: delta\nhead_hop: H008\n"
+                         f"base_sha: {'1' * 64}\n"),
+        )
+        guard = self._read_guard("cursor", "conv-status-save")
+        self.assertEqual(guard["cursor_mounted_topic"], "delta")
+        self.assertEqual(guard["cursor_head_hop"], "H008")
+        self.assertEqual(guard["cursor_base_sha"], "1" * 64)
+        self.assertGreater(float(guard["cursor_last_save_at"]), 0.0)
+
+    def test_ac4e_cursor_multiline_shell_save_observed(self):
+        def shell(conv, command, *, exit_code=0, stdout_text=""):
+            return self._hook_ok(
+                ["post-tool-use", "--client", "cursor", "--stdin"],
+                {"conversation_id": conv, "tool_name": "Shell",
+                 "tool_input": {"command": command},
+                 "tool_output": {"exitCode": exit_code,
+                                 "stdout": stdout_text}},
+            )
+
+        # line 1 is a cd; the save on the next line must still be observed
+        valid_py = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "multi-py",
+            "head_hop": "H101", "base_sha": "a" * 64,
+        })
+        shell("conv-multi-py",
+              "cd /tmp/repo\n"
+              "python3 /tmp/tools/scripts/topicdock.py save --json-file p.json",
+              exit_code=0, stdout_text=valid_py)
+        guard = self._read_guard("cursor", "conv-multi-py")
+        self.assertEqual(guard.get("cursor_mounted_topic"), "multi-py")
+        self.assertEqual(guard.get("cursor_head_hop"), "H101")
+        self.assertEqual(guard.get("cursor_base_sha"), "a" * 64)
+        self.assertGreater(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+        # td save form on a later line, with CRLF line ending
+        valid_td = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "multi-td",
+            "head_hop": "H102", "base_sha": "b" * 64,
+        })
+        shell("conv-multi-td",
+              "cd /tmp/repo\r\ntd save --summary done",
+              exit_code=0, stdout_text=valid_td)
+        guard = self._read_guard("cursor", "conv-multi-td")
+        self.assertEqual(guard.get("cursor_mounted_topic"), "multi-td")
+        self.assertEqual(guard.get("cursor_head_hop"), "H102")
+        self.assertEqual(guard.get("cursor_base_sha"), "b" * 64)
+        self.assertGreater(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+        # a later line after a semicolon-joined first line is still observed
+        valid_mid = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "multi-mid",
+            "head_hop": "H103", "base_sha": "c" * 64,
+        })
+        shell("conv-multi-mid",
+              "cd /tmp/repo && ls\n  topicdock save --json-file p.json",
+              exit_code=0, stdout_text=valid_mid)
+        guard = self._read_guard("cursor", "conv-multi-mid")
+        self.assertEqual(guard.get("cursor_mounted_topic"), "multi-mid")
+        self.assertGreater(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+    def test_ac4e_cursor_quoted_newline_does_not_split(self):
+        def shell(conv, command, *, exit_code=0, stdout_text=""):
+            return self._hook_ok(
+                ["post-tool-use", "--client", "cursor", "--stdin"],
+                {"conversation_id": conv, "tool_name": "Shell",
+                 "tool_input": {"command": command},
+                 "tool_output": {"exitCode": exit_code,
+                                 "stdout": stdout_text}},
+            )
+
+        def assert_empty(conv):
+            guard = self._read_guard("cursor", conv)
+            self.assertEqual(guard.get("cursor_mounted_topic", ""), "", conv)
+            self.assertEqual(guard.get("cursor_head_hop", ""), "", conv)
+            self.assertEqual(guard.get("cursor_base_sha", ""), "", conv)
+            self.assertEqual(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+        valid = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "quoted",
+            "head_hop": "H201", "base_sha": "d" * 64,
+        })
+
+        # topicdock save inside a double-quoted argument of grep: the quoted
+        # newline must NOT start a new segment
+        shell("conv-quoted-dq",
+              'grep "foo\ntopicdock save" out.txt',
+              exit_code=0, stdout_text=valid)
+        assert_empty("conv-quoted-dq")
+
+        # same with single quotes
+        shell("conv-quoted-sq",
+              "grep 'foo\ntd save --json-file p.json' out.txt",
+              exit_code=0, stdout_text=valid)
+        assert_empty("conv-quoted-sq")
+
+        # a real single command whose quoted argument spans lines is observed
+        valid_arg = json.dumps({
+            "v": 1, "status": "OK", "topic_id": "quoted-arg",
+            "head_hop": "H202", "base_sha": "e" * 64,
+        })
+        shell("conv-quoted-arg",
+              'topicdock save --summary "line one\nline two" '
+              "--json-file p.json",
+              exit_code=0, stdout_text=valid_arg)
+        guard = self._read_guard("cursor", "conv-quoted-arg")
+        self.assertEqual(guard.get("cursor_mounted_topic"), "quoted-arg")
+        self.assertEqual(guard.get("cursor_head_hop"), "H202")
+        self.assertEqual(guard.get("cursor_base_sha"), "e" * 64)
+        self.assertGreater(float(guard.get("cursor_last_save_at") or 0.0), 0.0)
+
+
+class TestStopGuardDiscriminator(StopGuardTestCase):
+    def _prepare_watermark(self, client, session):
+        self._mounted(client, session)
+
+    def test_ac5a_claude_under_imported_payloads_all_subcommands(self):
+        commands = [
+            ("session-start", ["session-start", "--client", "claude", "--stdin"],
+             {"session_id": "SID"}),
+            ("prompt-submit", ["prompt-submit", "--client", "claude", "--stdin"],
+             {"session_id": "SID"}),
+            ("probe", ["probe", "--client", "claude", "--stdin", "--format", "json"],
+             {"session_id": "SID"}),
+            ("before-prompt", ["before-prompt", "--client", "claude", "--stdin"],
+             {"session_id": "SID", "prompt": "hi"}),
+            ("post-tool-use", ["post-tool-use", "--client", "claude", "--stdin"],
+             {"session_id": "SID", "tool_name": "Edit"}),
+            ("after-response", ["after-response", "--client", "claude", "--stdin"],
+             {"session_id": "SID", "text": "hi"}),
+            ("stop-check", ["stop-check", "--client", "claude", "--stdin"],
+             {"session_id": "SID",
+              "last_assistant_message": "Summary: " + "x" * 700,
+              "stop_hook_active": False}),
+        ]
+        long_stop = "Summary: " + "x" * 700
+        for mode in ("trae", "cursor", "grok"):
+            for name, args, stdin_template in commands:
+                session = f"claude-leak-{mode}-{name}"
+                self._prepare_watermark("claude", session)
+                if name == "stop-check":
+                    # seed so an accepted payload would emit an active rescue
+                    T = time.time() - 50.0
+                    self._seed_turn("claude", session, T=T, files=1, tools=1,
+                                    session_started=True)
+                before_guard = (
+                    self._read_guard("claude", session)
+                    if name == "stop-check" else None
+                )
+                trae_trap = self.tmp_root / f"trap-trae-{mode}-{name}.sh"
+                claude_trap = self.tmp_root / f"trap-claude-{mode}-{name}.sh"
+                env = {}
+                stdin_obj = dict(stdin_template)
+                stdin_obj["session_id"] = session
+                if mode == "trae":
+                    env.update({"TRAE_PROJECT_DIR": str(self.tmp_root / "trae"),
+                                "TRAE_ENV_FILE": str(trae_trap)})
+                elif mode == "cursor":
+                    env.update({"CURSOR_VERSION": "1",
+                                "CURSOR_PROJECT_DIR": str(self.tmp_root / "cur"),
+                                "CLAUDE_ENV_FILE": str(claude_trap)})
+                    stdin_obj["cursor_version"] = "1"
+                else:  # grok
+                    env.update({"GROK_HOOK_EVENT": "Stop",
+                                "GROK_SESSION_ID": "g",
+                                "CLAUDE_ENV_FILE": str(claude_trap)})
+                if name == "stop-check":
+                    stdin_obj["last_assistant_message"] = long_stop
+                proc = self._hook_ok(args, stdin_obj, extra_env=env)
+                self.assertEqual(
+                    proc.stdout, b"", (mode, name, proc.stdout)
+                )
+                self.assertFalse(trae_trap.exists(), (mode, name))
+                self.assertFalse(claude_trap.exists(), (mode, name))
+                if name == "stop-check":
+                    self.assertEqual(
+                        self._read_guard("claude", session), before_guard,
+                        (mode, name),
+                    )
+                else:
+                    self.assertFalse(
+                        self._guard_path("claude", session).exists(),
+                        (mode, name),
+                    )
+
+    def test_ac5b_native_claude_stdin_accepted_with_leaked_env(self):
+        leaked = {"CURSOR_VERSION": "1", "TRAE_PROJECT_DIR": "/tmp/trae"}
+        # prompt-submit
+        session = "native-prompt"
+        proc = self._hook_ok(
+            ["prompt-submit", "--client", "claude", "--stdin"],
+            {"hook_event_name": "UserPromptSubmit",
+             "transcript_path": "/tmp/t.jsonl", "session_id": session},
+            extra_env=leaked,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(self._read_guard("claude", session)["turn_seq"], 1)
+
+        # post-tool-use
+        session = "native-post"
+        self._hook_ok(
+            ["post-tool-use", "--client", "claude", "--stdin"],
+            {"hook_event_name": "PostToolUse",
+             "transcript_path": "/tmp/t.jsonl", "session_id": session,
+             "tool_name": "Edit"},
+            extra_env=leaked,
+        )
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["turn_files_changed"], 1)
+        self.assertEqual(guard["turn_tool_calls"], 1)
+
+        # stop-check
+        session = "native-stop"
+        self._mounted("claude", session)
+        self._seed_turn("claude", session, files=1, tools=1,
+                        session_started=True)
+        proc = self._hook_ok(
+            ["stop-check", "--client", "claude", "--stdin"],
+            {"hook_event_name": "Stop", "transcript_path": "/tmp/t.jsonl",
+             "session_id": session, "last_assistant_message": "work",
+             "stop_hook_active": False},
+            extra_env=leaked,
+        )
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+        )
+
+        # session-start (CLAUDE_ENV_FILE present, no TRAE_ENV_FILE/GROK leak)
+        session = "native-start"
+        env_file = self.tmp_root / "native-claude-env.sh"
+        env = dict(leaked)
+        env["CLAUDE_ENV_FILE"] = str(env_file)
+        proc = self._hook_ok(
+            ["session-start", "--client", "claude", "--stdin"],
+            {"hook_event_name": "SessionStart",
+             "transcript_path": "/tmp/t.jsonl", "session_id": session},
+            extra_env=env,
+        )
+        self.assertEqual(proc.stdout, b"")
+        self.assertIn(f'TOPICDOCK_SESSION_ID="{session}"',
+                      env_file.read_text(encoding="utf-8"))
+        self.assertTrue(self._read_guard("claude", session)["session_started"])
+
+    def test_ac5c_cursor_under_grok_all_subcommands(self):
+        long_text = "Summary: " + "x" * 700
+        for name in ("session-start", "prompt-submit", "probe", "before-prompt",
+                     "post-tool-use", "after-response", "stop-check"):
+            session = f"cur-grok-{name}"
+            self._mounted("cursor", session)
+            args = [name, "--client", "cursor", "--stdin"]
+            if name == "probe":
+                args += ["--format", "json"]
+            base_stdin = {
+                "conversation_id": session,
+                "session_id": session,
+                "prompt": "hi",
+                "status": "completed",
+                "last_assistant_message": long_text,
+                "text": long_text,
+                "tool_name": "Edit",
+            }
+            if name == "stop-check":
+                T = time.time() - 50.0
+                self._seed_turn("cursor", session, T=T, files=1, tools=1,
+                                session_started=True)
+            # (A) camelCase hookEventName in stdin -> reject
+            stdin_a = dict(base_stdin, hookEventName="beforeSubmitPrompt")
+            proc = self._hook_ok(args, stdin_a)
+            self.assertEqual(proc.stdout, b"", f"{name} hookEventName")
+            # (B) GROK_HOOK_EVENT set, no cursor_version in stdin -> reject
+            proc = self._hook_ok(args, base_stdin,
+                                 extra_env={"GROK_HOOK_EVENT": "Stop"})
+            self.assertEqual(proc.stdout, b"", f"{name} GROK env")
+            if name != "stop-check":
+                self.assertFalse(self._guard_path("cursor", session).exists(),
+                                 f"{name} guard must not be created")
+
+        # control: GROK_HOOK_EVENT set but stdin carries cursor_version -> accepted
+        conv = "cur-grok-control"
+        self._hook_ok(
+            ["before-prompt", "--client", "cursor", "--stdin"],
+            {"conversation_id": conv, "prompt": "hi", "cursor_version": "1"},
+            extra_env={"GROK_HOOK_EVENT": "Stop"},
+        )
+        proc = self._hook_ok(
+            ["before-prompt", "--client", "cursor", "--stdin"],
+            {"conversation_id": conv, "prompt": "hi", "cursor_version": "1",
+             "hookEventName": "beforeSubmitPrompt"},
+            extra_env={"GROK_HOOK_EVENT": "Stop"},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self._hook_ok(
+            ["before-prompt", "--client", "cursor", "--stdin"],
+            {"conversation_id": conv, "prompt": "hi", "cursor_version": "1"},
+            extra_env={"GROK_HOOK_EVENT": "Stop"},
+        )
+        start_conv = "cur-grok-start"
+        proc = self._hook_ok(
+            ["session-start", "--client", "cursor", "--stdin"],
+            {"conversation_id": start_conv, "cursor_version": "1"},
+            extra_env={"GROK_HOOK_EVENT": "Stop"},
+        )
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload, {"env": {
+            "TOPICDOCK_SESSION_ID": start_conv,
+            "TOPICDOCK_CLIENT": "cursor",
+        }})
+
+    def test_ac5d_session_start_routing_and_both_dir_gc(self):
+        for client, stdin_obj, body_check in (
+            ("trae", {"session_id": "r-trae"}, "trae-env.sh"),
+            ("trae-cn", {"session_id": "r-trae-cn"}, "trae-env.sh"),
+            ("claude", {"session_id": "r-claude"}, "claude-env.sh"),
+        ):
+            trae_file = self.tmp_root / f"route-{client}-trae.sh"
+            claude_file = self.tmp_root / f"route-{client}-claude.sh"
+            proc = self._hook_ok(
+                ["session-start", "--client", client, "--stdin"],
+                stdin_obj,
+                extra_env={"TRAE_ENV_FILE": str(trae_file),
+                           "CLAUDE_ENV_FILE": str(claude_file)},
+            )
+            self.assertEqual(proc.stdout, b"", client)
+            expected_file = trae_file if body_check == "trae-env.sh" else claude_file
+            other_file = claude_file if body_check == "trae-env.sh" else trae_file
+            self.assertTrue(expected_file.is_file(), client)
+            self.assertFalse(other_file.exists(), client)
+            self.assertIn(stdin_obj["session_id"],
+                          expected_file.read_text(encoding="utf-8"))
+            self.assertTrue(
+                self._read_guard(client, stdin_obj["session_id"])["session_started"]
+            )
+
+        # cursor -> JSON env on stdout, no env file writes
+        trae_file = self.tmp_root / "route-cursor-trae.sh"
+        claude_file = self.tmp_root / "route-cursor-claude.sh"
+        proc = self._hook_ok(
+            ["session-start", "--client", "cursor", "--stdin"],
+            {"conversation_id": "r-cursor"},
+            extra_env={"TRAE_ENV_FILE": str(trae_file),
+                       "CLAUDE_ENV_FILE": str(claude_file)},
+        )
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload, {"env": {
+            "TOPICDOCK_SESSION_ID": "r-cursor",
+            "TOPICDOCK_CLIENT": "cursor",
+        }})
+        self.assertFalse(trae_file.exists())
+        self.assertFalse(claude_file.exists())
+        self.assertTrue(self._read_guard("cursor", "r-cursor")["session_started"])
+
+        # session-start runs whitelisted GC for BOTH watermarks/ and stop-guard/
+        now = time.time()
+        ancient = now - 31 * 24 * 60 * 60
+        stale_wm = self.watermark_dir / ("generic-" + "f" * 16 + ".json")
+        stale_sg = self.stop_guard_dir / ("generic-" + "e" * 16 + ".json")
+        keep_wm = self.watermark_dir / "notes.txt"
+        keep_sg = self.stop_guard_dir / "notes.txt"
+        for path, mtime in ((stale_wm, ancient), (stale_sg, ancient)):
+            path.write_text("{}", encoding="utf-8")
+            os.utime(path, (mtime, mtime))
+        keep_wm.write_text("keep", encoding="utf-8")
+        keep_sg.write_text("keep", encoding="utf-8")
+        self._hook_ok(
+            ["session-start", "--client", "cursor", "--stdin"],
+            {"conversation_id": "r-gc"},
+        )
+        self.assertFalse(stale_wm.exists())
+        self.assertFalse(stale_sg.exists())
+        self.assertTrue(keep_wm.exists())
+        self.assertTrue(keep_sg.exists())
+
+
+class TestStopGuardOpenCodeToolTelemetry(StopGuardTestCase):
+    """C4: OpenCode stop-check stdin carries turn_tool_calls alongside files."""
+
+    def test_mounted_tool_only_turn_rescues_instead_of_low_activity_bypass(self):
+        session = "oc-tools-mounted"
+        self._mounted("opencode", session)
+        self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        proc = self._stop_opencode(session, text="done", tools=3)
+        self.assertTrue(
+            proc.stdout,
+            "mounted OpenCode >=3-tool turn must not take the low-activity bypass",
+        )
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload.get("action"), "resume", payload)
+        guard = self._read_guard("opencode", session)
+        self.assertEqual(guard["turn_tool_calls"], 3)
+        self.assertEqual(guard["total_substantive_turns"], 1)
+        self.assertTrue(guard["pending_rescue_eval"])
+
+    def test_unmounted_extreme_uses_stdin_tool_calls(self):
+        session = "oc-tools-extreme"
+        self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        long_text = "x" * 650
+        proc = self._stop_opencode(session, text=long_text, tools=10)
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(payload.get("action"), "resume", payload)
+        guard = self._read_guard("opencode", session)
+        self.assertEqual(guard["turn_tool_calls"], 10)
+        self.assertTrue(guard["extreme_rescued"])
+        self.assertTrue(guard["passive_nudged"])
+        self.assertEqual(guard["pending_nudge"], "")
+
+    def test_duplicate_stop_check_delivery_accounts_same_turn_once(self):
+        session = "oc-tools-dup"
+        stamp = self._hook_ok(
+            ["probe", "--client", "opencode", "--session-id", session,
+             "--format", "json", "--stamp-turn"],
+        )
+        self.assertIsInstance(
+            json.loads(stamp.stdout.decode("utf-8"))["turn_started_at"], float
+        )
+        payload = {
+            "session_id": session,
+            "last_assistant_message": "short",
+            "turn_files_changed": 1,
+            "turn_tool_calls": 2,
+        }
+        first = self._hook_ok(
+            ["stop-check", "--client", "opencode", "--stdin"], payload
+        )
+        self.assertEqual(
+            json.loads(first.stdout.decode("utf-8"))["action"], "none"
+        )
+        guard_once = self._read_guard("opencode", session)
+        self.assertEqual(guard_once["turn_files_changed"], 1)
+        self.assertEqual(guard_once["turn_tool_calls"], 2)
+        self.assertEqual(guard_once["cumulative_files_changed"], 1)
+        self.assertEqual(guard_once["total_substantive_turns"], 1)
+        self.assertEqual(guard_once["substantive_turns_since_save"], 1)
+        self.assertEqual(guard_once["last_counted_turn_seq"], 1)
+        self.assertFalse(guard_once.get("pending_rescue_eval", False))
+        self.assertEqual(guard_once.get("pending_nudge", ""), "")
+
+        second = self._hook_ok(
+            ["stop-check", "--client", "opencode", "--stdin"], payload
+        )
+        self.assertEqual(
+            json.loads(second.stdout.decode("utf-8"))["action"], "none"
+        )
+        guard_twice = self._read_guard("opencode", session)
+        self.assertEqual(guard_twice["turn_files_changed"], 1)
+        self.assertEqual(guard_twice["turn_tool_calls"], 2)
+        self.assertEqual(guard_twice["cumulative_files_changed"], 1)
+        self.assertEqual(guard_twice["total_substantive_turns"], 1)
+        self.assertEqual(guard_twice["substantive_turns_since_save"], 1)
+        self.assertEqual(guard_twice.get("pending_nudge", ""), "")
+        self.assertFalse(guard_twice.get("passive_nudged", False))
+        self.assertEqual(
+            guard_twice["last_counted_turn_seq"], guard_once["last_counted_turn_seq"]
+        )
+
+
+class TestStopGuardAfterResponse(StopGuardTestCase):
+    def test_after_response_caches_and_truncates_cursor_text(self):
+        conv = "cursor-after-positive"
+        long_text = "A" * 4500
+        proc = self._hook_ok(
+            ["after-response", "--client", "cursor", "--stdin"],
+            {"conversation_id": conv, "text": long_text},
+        )
+        self.assertEqual(proc.stdout, b"")
+        guard = self._read_guard("cursor", conv)
+        self.assertEqual(guard["cursor_last_response"], long_text[:4000])
+        self.assertEqual(len(guard["cursor_last_response"]), 4000)
+        # short text is cached verbatim
+        proc = self._hook_ok(
+            ["after-response", "--client", "cursor", "--stdin"],
+            {"conversation_id": conv, "text": "short response"},
+        )
+        self.assertEqual(proc.stdout, b"")
+        self.assertEqual(
+            self._read_guard("cursor", conv)["cursor_last_response"],
+            "short response",
+        )
+
+
+class TestStopCheckLatency(StopGuardTestCase):
+    def test_stop_check_healthy_latency_and_lock_contention_fail_open(self):
+        samples = []
+        for index in range(5):
+            session = f"lat-{index}"
+            self._mounted("claude", session)
+            self._seed_turn("claude", session, files=1, tools=1,
+                            session_started=True)
+            started = time.monotonic()
+            proc = self._stop_claude(session)
+            elapsed = (time.monotonic() - started) * 1000.0
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                json.loads(proc.stdout.decode("utf-8"))["decision"], "block"
+            )
+            samples.append(elapsed)
+        samples.sort()
+        p95 = samples[-1]
+        sys.stderr.write(
+            f"\n[M2 stop-check] healthy p95={p95:.1f}ms target<=80ms "
+            f"(hard-fail beyond 500ms), samples={[round(s, 1) for s in samples]}\n"
+        )
+        self.assertLess(p95, 500.0)
+
+        if fcntl is None:
+            self.skipTest("flock needs POSIX")
+        session = "lat-contend"
+        self._mounted("claude", session)
+        self._seed_turn("claude", session, files=1, tools=1,
+                        session_started=True)
+        guard_path = self._guard_path("claude", session)
+        lock_path = guard_path.with_name(guard_path.name + ".lock")
+        lock_file = open(lock_path, "a+")
+        self.addCleanup(lock_file.close)
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time.monotonic()
+        try:
+            proc = self._run_hook(
+                ["stop-check", "--client", "claude", "--stdin"],
+                stdin=json.dumps({
+                    "hook_event_name": "Stop",
+                    "transcript_path": "/tmp/t.jsonl",
+                    "session_id": session,
+                    "last_assistant_message": "work",
+                    "stop_hook_active": False,
+                }).encode("utf-8"),
+            )
+            elapsed = (time.monotonic() - started) * 1000.0
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
+        self.assertLess(elapsed, 500.0)
+        sys.stderr.write(
+            f"[M2 stop-check] lock contention fail-open elapsed={elapsed:.1f}ms "
+            "(<=100ms lock budget + process startup, QS2 hard ceiling 500ms)\n"
+        )

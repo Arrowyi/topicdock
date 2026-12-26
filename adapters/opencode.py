@@ -83,16 +83,16 @@ class OpenCodeAdapter(ClientAdapter):
 
     def _plugin_config_text(self, ctx, skill_dir: Path) -> str:
         spec = spec_for(ctx)
-        return json.dumps(
-            {
-                "v": 1,
-                "managed_by": spec.managed_by,
-                "python_bin": ctx.py_bin,
-                "hook_script": str(skill_dir / "scripts" / spec.hook_script_name),
-            },
-            ensure_ascii=False,
-            indent=2,
-        ) + "\n"
+        config = {
+            "v": 1,
+            "managed_by": spec.managed_by,
+            "python_bin": ctx.py_bin,
+            "hook_script": str(skill_dir / "scripts" / spec.hook_script_name),
+        }
+        if spec.installs_stop_hook:
+            # 仅 topicdock 写停止守卫开关；ed/kd 配置内容保持既有字节形态。
+            config["stop_guard"] = bool(ctx.stop_guard_enabled)
+        return json.dumps(config, ensure_ascii=False, indent=2) + "\n"
 
     def install_hooks(self, ctx, skill_dir) -> bool:
         spec = spec_for(ctx)

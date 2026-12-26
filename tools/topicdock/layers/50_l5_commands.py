@@ -2521,6 +2521,10 @@ def cmd_doctor(args) -> tuple[dict, int]:
         _gc_watermarks()
     except BaseException:
         pass
+    try:
+        _gc_stop_guard()
+    except BaseException:
+        pass
     return result, EXIT_OK
 
 
