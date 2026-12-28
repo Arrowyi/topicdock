@@ -4,7 +4,7 @@
 Python ≥ 3.9，仅标准库，零第三方依赖。
 层级: knowledgedock Prolog（异常/常量）→ L1 store 布局与寻址 → L2 YAML 子集与
 Markdown 编解码 → L6 CLI 骨架。共享原语（原子写 / SHA-256 / FileLock）
-来自 shared/05_io_lock，拼接后按模块级名直接可用；本目录不重复定义。
+来自 shared/io_lock，拼接后按模块级名直接可用；本目录不重复定义。
 """
 
 import argparse

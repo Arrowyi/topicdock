@@ -1,6 +1,6 @@
 # `experiencedock` CLI Contract (schema_version: 1)
 
-Ground truth = the engine (`tools/experiencedock/layers/`; run `scripts/experiencedock.py <cmd> --help` for the live flag list). Every `--json` output is a single JSON object carrying `"schema_version": 1`; keys are sorted and Unicode is emitted raw (`ensure_ascii=False`). Human (non-`--json`) output is the same payload in a compact layout. `argparse` usage errors exit **2** natively. All mutating commands emit one `--json` payload per invocation.
+Ground truth = the engine (`tools/experiencedock/engine/`; run `scripts/experiencedock.py <cmd> --help` for the live flag list). Every `--json` output is a single JSON object carrying `"schema_version": 1`; keys are sorted and Unicode is emitted raw (`ensure_ascii=False`). Human (non-`--json`) output is the same payload in a compact layout. `argparse` usage errors exit **2** natively. All mutating commands emit one `--json` payload per invocation.
 
 **Store layout:** `<store_root>/` holds the Markdown SSOT (`entities/*.md`, `lessons/*.md`) and discardable derived state in `.ed/` (`store.json` marker, `experiencedock.db`, `undo/`, `observations.json`, `stats.json`, `maps.lock`). Every read payload carries the authority banner: `epistemic_role: "advisory_experience"`, `authority_order: "user_turn > live_code_and_tests > repo_AGENTS_md > experiencedock"`, and the 对外草稿禁带入 `draft_warning` — experiencedock outputs are advisory experience, never ground truth; live code and tests always win.
 

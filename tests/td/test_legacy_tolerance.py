@@ -30,6 +30,8 @@ from tests.td.util import (
 
 _ENV_KEYS = (
     "OPENCODE_SESSION_ID",
+    "CURSOR_AGENT",
+    "CURSOR_CONVERSATION_ID",
     "TOPICDOCK_SESSION_ID",
     "TOPICDOCK_CLIENT",
     "XDG_STATE_HOME",

@@ -7,7 +7,7 @@
 - `prompt-submit`：读取 stdin JSON（宽容 `prompt`/`user_prompt`/`message`、
   `cwd`/`working_directory`），剥离 `[TopicDock sync]` 与 `[ExperienceDock]`
   指针块，纯 `mode=ro` 查询 `.ed/experiencedock.db` 的 `triggers` 表并按
-  当日 UTC 过滤（与 `50_query._ed_trigger_row_eligible` 同语义），核对磁盘
+  当日 UTC 过滤（与 `query._ed_trigger_row_eligible` 同语义），核对磁盘
   `(mtime_ns, size)` 无漂移后输出 ≤400 字符的纯 ID+标题指针块。
 
 安全包络：不创建 DB、不锁（`mode=ro` + `query_only=ON`）、不写任何文件（除
@@ -49,6 +49,13 @@ _ED_STRAY_LINE_RE = re.compile(
     r"^[^\S\r\n]*\[/?ExperienceDock\].*$", re.MULTILINE
 )
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+# 客户端输出信封映射（client → 信封格式；未列出的客户端 → 裸指针文本）。
+_CLIENT_OUTPUT_FORMATS = {
+    "trae": "hookSpecificOutput",
+    "trae-cn": "hookSpecificOutput",
+}
+_DEFAULT_OUTPUT_FORMAT = "pointer"
 
 
 class _HookTimeout(TimeoutError):
@@ -330,7 +337,7 @@ def canonical_repo_identity(cwd) -> str:
     return _normalize_repo_url(origin, top_resolved.name) or None
 
 
-# ---------- 触发器资格谓词（与 `50_query._ed_trigger_row_eligible` 同语义） ----------
+# ---------- 触发器资格谓词（与 `query._ed_trigger_row_eligible` 同语义） ----------
 
 
 def _review_due(updated_at, review_days, today: str) -> bool:
@@ -682,7 +689,10 @@ def _cmd_prompt_submit(args, started) -> None:
         record["hit_count"] = hit_count
         if pointer:
             client = str(getattr(args, "client", None) or "").strip().lower()
-            if client in ("trae", "trae-cn"):
+            output_format = _CLIENT_OUTPUT_FORMATS.get(
+                client, _DEFAULT_OUTPUT_FORMAT
+            )
+            if output_format == "hookSpecificOutput":
                 payload = {
                     "hookSpecificOutput": {
                         "hookEventName": "UserPromptSubmit",

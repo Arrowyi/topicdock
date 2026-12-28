@@ -133,6 +133,8 @@ class InstallLayoutTestCase(TopicDockTestCase):
             key: os.environ.get(key)
             for key in (
                 "OPENCODE_SESSION_ID",
+                "CURSOR_AGENT",
+                "CURSOR_CONVERSATION_ID",
                 "TOPICDOCK_SESSION_ID",
                 "TOPICDOCK_CLIENT",
                 "XDG_STATE_HOME",
@@ -141,7 +143,8 @@ class InstallLayoutTestCase(TopicDockTestCase):
                 "GROK_CURSOR_RULES_ENABLED",
             )
         }
-        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+        for key in ("OPENCODE_SESSION_ID", "CURSOR_AGENT", "CURSOR_CONVERSATION_ID",
+                    "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
                     "GROK_CURSOR_RULES_ENABLED"):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
@@ -530,6 +533,75 @@ class TestAutoBuild(InstallLayoutTestCase):
                     check=True, capture_output=True,
                 )
 
+    def test_fresh_clone_check_fails_and_install_rebuilds_both_artifacts(self):
+        """AC4：fresh clone（缺少 gitignored 钩子产物）→ build --check exit 1；
+        install 自动重建双产物（引擎 + 钩子）并 exit 0。"""
+        engine = _REPO_ROOT / "scripts" / "topicdock.py"
+        hook = _REPO_ROOT / "scripts" / "topicdock_hook.py"
+        build_script = _REPO_ROOT / "scripts" / "build.py"
+        if not hook.is_file():
+            subprocess.run(
+                [sys.executable, str(build_script), "--tool", "topicdock"],
+                check=True, capture_output=True,
+            )
+        backup = hook.read_bytes()
+
+        def _restore():
+            if not hook.is_file():
+                hook.write_bytes(backup)
+            if not engine.is_file():
+                subprocess.run(
+                    [sys.executable, str(build_script), "--tool", "topicdock"],
+                    check=True, capture_output=True,
+                )
+
+        self.addCleanup(_restore)
+
+        hook.unlink()
+        self.assertFalse(hook.is_file())
+        check = subprocess.run(
+            [sys.executable, str(build_script), "--tool", "all", "--check"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+
+        dest = self.tmp_root / "ac4-dual-build"
+        proc = run_install(
+            "--tool", "topicdock", "--client", "cursor", "--dest", str(dest)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(engine.is_file(), "install 应重建引擎产物")
+        self.assertTrue(hook.is_file(), "install 应重建独立钩子产物")
+        self.assertGreater(hook.stat().st_size, 0)
+        self.assertTrue(
+            (dest / "topicdock" / "scripts" / "topicdock_hook.py").is_file()
+        )
+
+    def test_missing_non_built_ed_hook_names_hook_file(self):
+        """非构建管理的钩子（experiencedock 受管源码）缺失时，错误直接点名
+        钩子文件，绝不误报为引擎构建失败。"""
+        import dataclasses
+        import importlib.util
+
+        from adapters.product import PRODUCT_SPECS
+
+        spec = importlib.util.spec_from_file_location(
+            f"topicdock_install_ac4_{id(self)}", _INSTALL
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        missing_hook = self.tmp_root / "scripts" / "experiencedock_hook.py"
+        broken = dataclasses.replace(
+            PRODUCT_SPECS["experiencedock"],
+            engine_path=_REPO_ROOT / "scripts" / "experiencedock.py",
+            hook_script_source=missing_hook,
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            mod._ensure_engine(broken)
+        message = str(ctx.exception)
+        self.assertIn(str(missing_hook), message)
+        self.assertNotIn("生成失败", message)
+
 
 class TestCommandTemplate(InstallLayoutTestCase):
     """/topicdock 命令模板：两客户端（claude/opencode）落位、幂等、卸载对称、接管升级、
@@ -895,12 +967,14 @@ class TestInstallShell(TopicDockTestCase):
         super().setUp()
         self._sync_env_backup = {
             key: os.environ.get(key)
-            for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID",
+            for key in ("OPENCODE_SESSION_ID", "CURSOR_AGENT",
+                        "CURSOR_CONVERSATION_ID", "TOPICDOCK_SESSION_ID",
                         "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR",
                         "TOPICDOCK_STOP_GUARD_DIR",
                         "GROK_CURSOR_RULES_ENABLED")
         }
-        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+        for key in ("OPENCODE_SESSION_ID", "CURSOR_AGENT", "CURSOR_CONVERSATION_ID",
+                    "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
                     "GROK_CURSOR_RULES_ENABLED"):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"
@@ -1136,6 +1210,80 @@ class TestAdapterRegistry(unittest.TestCase):
         for attr in ("_wakeup_rules", "_SKILL_MD", "_TEMPLATE", "main"):
             self.assertTrue(hasattr(mod, attr), attr)
 
+    def test_standalone_import_with_dummy_tools_package_shadowed(self):
+        """AC10：dummy `tools` 包在 sys.path 更靠前时 standalone import 仍成功
+        （协议切片按精确文件路径加载，绝不 bare import `tools`）。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dummy_root = Path(tmp.name) / "dummy-shadow"
+        tools_dir = dummy_root / "tools"
+        tools_dir.mkdir(parents=True)
+        (tools_dir / "__init__.py").write_text(
+            "raise RuntimeError('dummy tools package must not be imported')\n",
+            encoding="utf-8",
+        )
+        spec = importlib.util.spec_from_file_location(
+            f"topicdock_install_ac10_{id(self)}", _INSTALL
+        )
+        mod = importlib.util.module_from_spec(spec)
+        saved_path = list(sys.path)
+        if str(_REPO_ROOT) not in sys.path:
+            sys.path.append(str(_REPO_ROOT))
+        sys.path.insert(0, str(dummy_root))
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.path[:] = saved_path
+            sys.modules.pop("tools", None)
+        self.assertEqual(list(mod.ADAPTER_REGISTRY), list(ALL_CLIENTS))
+        self.assertEqual(
+            tuple(mod._SESSION_ENV_SCRUB_KEYS),
+            (
+                "OPENCODE_SESSION_ID", "CURSOR_AGENT", "CURSOR_CONVERSATION_ID",
+                "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+            ),
+        )
+
+    def test_doctor_engine_env_scrub_clears_all_seven_keys(self):
+        """AC10/C7：_doctor_engine 的隔离 env 清空全部 7 个会话/产品目录键。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        spec = importlib.util.spec_from_file_location(
+            f"topicdock_install_scrub_{id(self)}", _INSTALL
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        scrub_keys = (
+            "OPENCODE_SESSION_ID",
+            "CURSOR_AGENT",
+            "CURSOR_CONVERSATION_ID",
+            "TOPICDOCK_SESSION_ID",
+            "TOPICDOCK_CLIENT",
+            "KNOWLEDGEDOCK_DIR",
+            "EXPERIENCEDOCK_DIR",
+        )
+        seeded = {key: f"seed-{key.lower()}" for key in scrub_keys}
+        captured_envs = []
+
+        def fake_run(argv, **kwargs):
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+        with mock.patch.dict(os.environ, seeded, clear=False):
+            with mock.patch("subprocess.run", side_effect=fake_run) as patched:
+                result = mod._doctor_engine(
+                    Path(tmp.name) / "fake-engine.py", Path(tmp.name) / "dest"
+                )
+        self.assertEqual(result.returncode, 0)
+        self.assertGreaterEqual(patched.call_count, 2)
+        self.assertEqual(len(captured_envs), 2)
+        for env in captured_envs:
+            for key in scrub_keys:
+                self.assertNotIn(key, env, f"{key} 必须从隔离 env 清除")
+
     def test_hook_command_quoting_matches_probe_builder(self):
         from adapters.base import build_hook_command
         import topicdock_hook
@@ -1148,7 +1296,8 @@ class TestAdapterRegistry(unittest.TestCase):
         self.assertIn("'/Applications/Python 3.13/bin/python3'", cmd)
         self.assertIn("'/Users/a b/skill scripts/topicdock_hook.py'", cmd)
         self.assertIn("--managed-by topicdock", cmd)
-        self.assertTrue(cmd.endswith("; exit 0"))
+        self.assertTrue(cmd.startswith("{ "))
+        self.assertTrue(cmd.endswith(" || true ; }"))
 
         ps = build_hook_command(
             r"C:\Program Files\Python\python.exe",
@@ -1369,7 +1518,7 @@ class TestTraeHooksJson(InstallLayoutTestCase):
                       "已装 SessionStart 命令必须自带 session-id 来源 --stdin")
         self.assertIn(str(self._skill_root("trae") / "scripts" / "topicdock_hook.py"),
                       managed[0])
-        self.assertTrue(managed[0].endswith("; exit 0"))
+        self.assertTrue(managed[0].endswith(" || true ; }"))
 
         prompt = data["hooks"]["UserPromptSubmit"]
         self._assert_group_schema(prompt)
@@ -1449,7 +1598,7 @@ class TestTraeHooksJson(InstallLayoutTestCase):
                 self.assertIn(subcommand, command)
                 self.assertIn(f"--client {client}", command)
                 self.assertIn("--stdin", command, f"{client}/{event}")
-                self.assertTrue(command.endswith("; exit 0"))
+                self.assertTrue(command.endswith(" || true ; }"))
 
     def test_rerun_rewrites_preexisting_managed_command_to_current_template(self):
         """幂等合并钉：重跑安装会把组内既有托管项替换为当前命令模板（旧模板缺
@@ -1492,7 +1641,7 @@ class TestTraeHooksJson(InstallLayoutTestCase):
         self.assertIn("--stdin", managed[0])
         self.assertIn(str(self._skill_root("trae") / "scripts" / "topicdock_hook.py"),
                       managed[0])
-        self.assertTrue(managed[0].endswith("; exit 0"))
+        self.assertTrue(managed[0].endswith(" || true ; }"))
         prompt = merged["hooks"]["UserPromptSubmit"]
         self._assert_group_schema(prompt)
         prompt_managed = self._managed_commands(prompt)
@@ -1649,7 +1798,7 @@ class TestClaudeHooksSettings(InstallLayoutTestCase):
         self.assertIn("post-tool-use", post_cmd)
         self.assertIn("--client claude", post_cmd)
         self.assertIn("--stdin", post_cmd)
-        self.assertTrue(post_cmd.endswith("; exit 0"))
+        self.assertTrue(post_cmd.endswith(" || true ; }"))
         stop_cmd = data["hooks"]["Stop"][0]["hooks"][0]["command"]
         self.assertIn("stop-check", stop_cmd)
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -1718,7 +1867,7 @@ class TestClaudeHooksSettings(InstallLayoutTestCase):
         self.assertIn(
             "'/Applications/Python 3.13/bin/python3' "
             f"{skill_dir / 'scripts' / 'topicdock_hook.py'} "
-            "session-start --client claude --stdin --managed-by topicdock ; exit 0",
+            "session-start --client claude --stdin --managed-by topicdock || true ; }",
             command,
         )
         self.assertNotIn("& '", command)
@@ -1756,7 +1905,7 @@ class TestCursorHooksFlat(InstallLayoutTestCase):
             self.assertNotIn("hooks", item, "flat 家族不得引入组嵌套")
             self.assertEqual(item["type"], "command")
         post = data["hooks"]["postToolUse"][0]
-        self.assertEqual(post["matcher"], "Write|Shell")
+        self.assertEqual(post["matcher"], "Write|StrReplace|EditNotebook|Shell")
         self.assertIn("post-tool-use", post["command"])
         self.assertIn("--client cursor", post["command"])
         self.assertIn("--stdin", post["command"])
@@ -1857,7 +2006,7 @@ class TestHookMatcherRegexes(TopicDockTestCase):
         for client, tool_names in (
             ("claude", ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")),
             ("trae", ("Write", "Edit", "RunCommand")),
-            ("cursor", ("Write", "Shell")),
+            ("cursor", ("Write", "StrReplace", "EditNotebook", "Shell")),
         ):
             matcher = matchers[client]
             self.assertFalse(
@@ -3084,7 +3233,7 @@ class TestDestRedirection(InstallLayoutTestCase):
         self.assertIsInstance(group.get("hooks"), list)
         command = group["hooks"][0]["command"]
         self.assertIn(str(hook), command)
-        self.assertIn("; exit 0", command)
+        self.assertIn(" || true ; }", command)
         manifest = json.loads((dest / "managed-hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["v"], 1)
         entry = manifest["hooks"][0]
@@ -3367,12 +3516,14 @@ class TestInstallShellDelegation(TopicDockTestCase):
         super().setUp()
         self._sync_env_backup = {
             key: os.environ.get(key)
-            for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID",
+            for key in ("OPENCODE_SESSION_ID", "CURSOR_AGENT",
+                        "CURSOR_CONVERSATION_ID", "TOPICDOCK_SESSION_ID",
                         "TOPICDOCK_CLIENT", "XDG_STATE_HOME", "TOPICDOCK_WATERMARK_DIR",
                         "TOPICDOCK_STOP_GUARD_DIR",
                         "GROK_CURSOR_RULES_ENABLED")
         }
-        for key in ("OPENCODE_SESSION_ID", "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+        for key in ("OPENCODE_SESSION_ID", "CURSOR_AGENT", "CURSOR_CONVERSATION_ID",
+                    "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
                     "GROK_CURSOR_RULES_ENABLED"):
             os.environ.pop(key, None)
         self.state_home = self.tmp_root / "xdg-state"

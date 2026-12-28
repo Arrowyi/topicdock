@@ -6,7 +6,7 @@
 # 读前漂移追赶：按 (mtime_ns, size) 对比 docs 缓存；有漂移 → 升级排他锁同步并调用
 # 2B 地图刷新 seam；锁忙 → fail-soft 在内存解析所有漂移文件作为 overlay 覆盖缓存视图。
 
-import sqlite3  # 标准库；shared 00_prolog 已在产物顶部引入 from __future__
+import sqlite3  # 标准库；shared prolog 已在产物顶部引入 from __future__
 
 ED_INDEX_SCHEMA_VERSION = 1
 ED_INDEX_META_KIND = "experiencedock-index"
@@ -16,7 +16,7 @@ ED_INDEX_TABLE_NAMES = ("meta", "docs", "triggers", ED_INDEX_FTS_TABLE)
 # 绝不在未初始化目录创建锁文件伪造标记）。目录常量仅为文档可读性保留。
 ED_LOCK_TARGET_NAME = ED_MARKER_NAME
 
-# 2B 地图刷新 seam：默认接线到 55 分片延迟解析的真实同步器；测试可注入替换。
+# 2B 地图刷新 seam：默认接线到 map_sync 分片延迟解析的真实同步器；测试可注入替换。
 def _ed_default_map_refresh_hook(store: EdStore, reason: str):
     syncer = globals().get("ed_refresh_bound_maps")
     if syncer is None:

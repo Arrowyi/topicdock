@@ -114,10 +114,12 @@ python3 scripts/install.py --client claude|opencode|cursor|codex|trae|trae-cn|gr
 
 `install.py` 会依次完成：
 
+`scripts/topicdock.py` 与 `scripts/topicdock_hook.py` 均为构建生成产物（由 `scripts/build.py` 生成，已 gitignore）；从全新源码克隆安装时会自动重建。
+
 1. 把 `tools/topicdock/SKILL.md`、`tools/topicdock/references/` 和引擎（`scripts/topicdock.py` + 同步钩子探针 `scripts/topicdock_hook.py`）复制到对应客户端的技能目录。
 2. 向 `<cwd>/CLAUDE.md`（`claude`）或 `<cwd>/AGENTS.md`（`opencode` / `codex`；`trae` / `trae-cn` 为 `<cwd>/.trae/rules/topicdock.md`，两个 TRAE 构建共享）幂等注入常驻唤醒守则块；`cursor` / `grok` 则写入用户级全局守则文件：`~/.cursor/rules/topicdock.mdc`（`alwaysApply: true`）/ `~/.grok/rules/topicdock.md`（与 cursor 守则去重）。
 3. 为 `claude` 与 `opencode` 安装 `/topicdock` 命令文件（见下表）。`--dest <dir>` 表示装到默认客户端位置之外的目录，同时把命令文件根重定向到 `<dest>/<client>/commands/`、共享守则重定向到 `<dest>/rules/`、全局守则重定向到 `<dest>/<client>/rules/`，并跳过全局库的创建。
-4. 为支持钩子的客户端接线同步钩子（OpenCode 插件目录并记录解释器/脚本绝对路径；TRAE `~/.trae[-cn]/hooks.json` 的 `SessionStart` + `UserPromptSubmit` 条目，幂等 JSON 合并）——除非给定 `--no-hooks`；每条钩子命令都以 `; exit 0` 结尾，脚本被删或解释器缺失时绝不会阻塞 prompt。对四个守卫宿主还会接线轮末保存守卫（Claude Code `~/.claude/settings.json` 与 Cursor `~/.cursor/hooks.json` 的 stop 事件；TRAE `PostToolUse` + `Stop` 条目；OpenCode 插件的轮末钩子），`--no-stop-guard` 跳过并持久退出该客户端。
+4. 为支持钩子的客户端接线同步钩子（OpenCode 插件目录并记录解释器/脚本绝对路径；TRAE `~/.trae[-cn]/hooks.json` 的 `SessionStart` + `UserPromptSubmit` 条目，幂等 JSON 合并）——除非给定 `--no-hooks`；POSIX 钩子命令是 `{ ... || true ; }` 花括号组（PowerShell 保持 `& ... ; exit 0`），脚本被删或解释器缺失时绝不会阻塞 prompt。对四个守卫宿主还会接线轮末保存守卫（Claude Code `~/.claude/settings.json` 与 Cursor `~/.cursor/hooks.json` 的 stop 事件；TRAE `PostToolUse` + `Stop` 条目；OpenCode 插件的轮末钩子），`--no-stop-guard` 跳过并持久退出该客户端。
 5. 在 `~/.local/bin/topicdock` 建立指向已安装引擎的符号链接（该目录需在 `PATH` 中；不可写时会打印 `alias` 提示）。
 6. 未指定 `--dest` 时，末尾自动建立/确认全局库 `~/.topicdock/`（幂等）。
 

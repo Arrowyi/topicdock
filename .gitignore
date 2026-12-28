@@ -3,4 +3,5 @@ __pycache__/
 scripts/topicdock.py
 scripts/knowledgedock.py
 scripts/experiencedock.py
+scripts/topicdock_hook.py
 /AGENTS.md

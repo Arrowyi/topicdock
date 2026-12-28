@@ -35,6 +35,7 @@ from .base import (
     skills_root_for,
     spec_for,
 )
+from .protocol_loader import load_host_protocols
 
 _INVOKE_PREFIX = "- **Invoke**:"
 
@@ -91,9 +92,10 @@ class CursorAdapter(ClientAdapter):
         """hooks.json `hooks.<Event>` = 扁平 hook 项数组（flat 家族，无组嵌套）。
 
         五事件一体为停止守卫包：sessionStart / beforeSubmitPrompt /
-        postToolUse（item 级 matcher ``Write|Shell``）/ afterAgentResponse /
-        stop（item 级 `loop_limit: null`）。命令沿用 `ctx.shell`（无 Git Bash
-        覆盖——那是 claude 独有细节）。
+        postToolUse（item 级 matcher 由协议数据
+        `post_tool_matcher("cursor")` 派生：``Write|StrReplace|EditNotebook|Shell``）
+        / afterAgentResponse / stop（item 级 `loop_limit: null`）。命令沿用
+        `ctx.shell`（无 Git Bash 覆盖——那是 claude 独有细节）。
         """
         spec = spec_for(ctx)
         hook_script = str(skill_dir / "scripts" / spec.hook_script_name)
@@ -121,7 +123,7 @@ class CursorAdapter(ClientAdapter):
             )],
             "postToolUse": [command_item(
                 ["post-tool-use", "--client", self.name, "--stdin"],
-                matcher="Write|Shell",
+                matcher=load_host_protocols().post_tool_matcher(self.name),
             )],
             "afterAgentResponse": [command_item(
                 ["after-response", "--client", self.name, "--stdin"],

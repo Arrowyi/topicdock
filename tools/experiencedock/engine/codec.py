@@ -406,7 +406,7 @@ def validate_lesson(lesson) -> EdLesson:
     )
 
 
-# ---- stdlib YAML 子集（flat 标量 + flat 字符串列表；mirror knowledgedock 20_codec 约定） ----
+# ---- stdlib YAML 子集（flat 标量 + flat 字符串列表；mirror knowledgedock codec 约定） ----
 
 _ED_DQ_ESCAPE_MAP = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
 _ED_KEY_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$")

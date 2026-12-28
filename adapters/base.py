@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import uuid
@@ -24,6 +23,14 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from .product import PRODUCT_SPECS, ProductSpec
+
+# 产品中立启动命令行的单一事实源（re-export，既有
+# `from adapters.base import build_hook_command` 调用点不变）：
+# POSIX 命令以 `{ ... || true ; }` 花括号组收尾——宿主 heredoc/管道 stdin
+# 绑定到 python 调用，失败被吸收；PowerShell 保持 `& ... ; exit 0`。
+# `_managed_marker_forms` 匹配 `--managed-by <product>` 标记子串（与命令
+# 形态无关），升级/卸载兼容新旧两种收尾。
+from .launcher import build_hook_command, _ps_quote
 
 try:
     import tomllib as _tomllib
@@ -360,21 +367,6 @@ def claude_rule_path(ctx) -> Path:
 
 
 # ---------- 钩子命令行 ----------
-
-
-def _ps_quote(value: str) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def build_hook_command(python_bin, hook_script, extra_args=(), *,
-                       shell: str = "posix", managed_by: str = MANAGED_BY) -> str:
-    """安装用启动命令行：argv-only 引号 + 尾部 `; exit 0`（缺脚本/解释器也不阻塞）。"""
-    tail = [str(arg) for arg in extra_args] + ["--managed-by", str(managed_by)]
-    if shell == "powershell":
-        parts = [_ps_quote(item) for item in [python_bin, hook_script, *tail]]
-        return "& " + " ".join(parts) + " ; exit 0"
-    parts = [shlex.quote(item) for item in [python_bin, hook_script, *tail]]
-    return " ".join(parts) + " ; exit 0"
 
 
 def _managed_marker_forms(marker: str) -> tuple:

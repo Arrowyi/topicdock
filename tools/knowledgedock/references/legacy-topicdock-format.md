@@ -1,6 +1,6 @@
 # Legacy TopicDock Knowledge Format (read-only migration input contract)
 
-This document is the **read-only input contract** for `knowledgedock migrate-topicdock` (formerly produced by the retired TopicDock `topicdock k` knowledge dimension). It records the legacy on-disk Markdown syntax exactly as emitted/parsed by the pre-split TopicDock `20_l2_codec.py` KnowledgeCodec: frontmatter keys, ledger-indent section bodies, `典型例证` blocks, relation/origin lines, revision shards, and the tombstone/wrapper artifacts that migration reads but does not reproduce. `knowledgedock migrate-topicdock` never writes to the legacy source directory.
+This document is the **read-only input contract** for `knowledgedock migrate-topicdock` (formerly produced by the retired TopicDock `topicdock k` knowledge dimension). It records the legacy on-disk Markdown syntax exactly as emitted/parsed by the pre-split TopicDock `20_l2_codec.py` (pre-rename slice name; now `tools/topicdock/engine/codec.py`) KnowledgeCodec: frontmatter keys, ledger-indent section bodies, `典型例证` blocks, relation/origin lines, revision shards, and the tombstone/wrapper artifacts that migration reads but does not reproduce. `knowledgedock migrate-topicdock` never writes to the legacy source directory.
 
 ---
 

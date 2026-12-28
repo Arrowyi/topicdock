@@ -1,6 +1,6 @@
 # ===================== knowledgedock L3: 派生 SQLite FTS5 索引与读同步策略（D3/D5/C2） =====================
 
-import sqlite3  # 标准库；共享 00_prolog 已在产物顶部引入 from __future__
+import sqlite3  # 标准库；共享 prolog 已在产物顶部引入 from __future__
 
 # `.kd/.dirty` 语义钉死：
 # - 存在 = 派生状态（本站点的 SQLite 索引，以及后续 HTML site）可能已过期；

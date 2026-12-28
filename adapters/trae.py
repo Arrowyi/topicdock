@@ -3,11 +3,12 @@
 两者共享 `trae_rules` 守则组（同一个 `<cwd>/.trae/rules/topicdock.md`），
 并各自把 `SessionStart` + `UserPromptSubmit` 幂等合并进
 `~/.trae[-cn]/hooks.json`（`version: 1`、`type: "command"`、`--managed-by topicdock`
-+ `; exit 0`；原子写；既有非法 JSON 原样保留、绝不覆盖）。topicdock 产品且
++ POSIX `{ ... || true ; }` 花括号组收尾（PowerShell 保持 `; exit 0`）；原子写；
+既有非法 JSON 原样保留、绝不覆盖）。topicdock 产品且
 停止守卫开启时额外接线 `PostToolUse` 与
 `Stop`（组级 `loop_limit: 2`）；停止守卫关闭时主动移除本产品托管的这两事件。
-PostToolUse 的 matcher 字面量为 ``Write|Edit|RunCommand``（正则交替，
-各工具名逐一命中）。
+PostToolUse 的 matcher 由协议数据 `post_tool_matcher(self.name)` 派生
+（正则交替，各工具名逐一命中）。
 """
 
 from __future__ import annotations
@@ -26,9 +27,11 @@ from .base import (
     skills_root_for,
     spec_for,
 )
+from .protocol_loader import load_host_protocols
 
 
 class _TraeBase(ClientAdapter):
+    name = "trae"
     shared_rule_group = TRAE_RULES_GROUP
     installs_command = True
     supports_hooks = True
@@ -96,7 +99,7 @@ class _TraeBase(ClientAdapter):
         if spec.installs_stop_hook and ctx.stop_guard_enabled:
             entries["PostToolUse"] = [
                 {
-                    "matcher": "Write|Edit|RunCommand",
+                    "matcher": load_host_protocols().post_tool_matcher(self.name),
                     "hooks": [
                         {
                             "type": "command",

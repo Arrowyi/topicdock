@@ -37,16 +37,8 @@ def _watermark_file_name(client: str, session_id: str) -> str:
 
 
 def _session_recorder_keys() -> list:
-    """双环境变量规则：只有 OPENCODE → opencode；只有 TOPICDOCK → client/generic；两者 → 两键。"""
-    keys: list = []
-    opencode_session = str(os.environ.get("OPENCODE_SESSION_ID") or "")
-    topicdock_session = str(os.environ.get("TOPICDOCK_SESSION_ID") or "")
-    if opencode_session:
-        keys.append(("opencode", opencode_session))
-    if topicdock_session:
-        client = str(os.environ.get("TOPICDOCK_CLIENT") or "generic")
-        keys.append((client, topicdock_session))
-    return keys
+    """会话身份键列表（环境变量绑定表见拼接的 host_env 协议切片）。"""
+    return [(x.client, x.session_id) for x in resolve_session_identities()]
 
 
 def _load_json_object(path: Path) -> dict:

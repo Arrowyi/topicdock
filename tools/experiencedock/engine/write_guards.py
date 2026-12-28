@@ -20,7 +20,7 @@ ED_GUARD_ORDER = (
     ED_GUARD_UNDO_TOO_LARGE,
 )
 
-# undo 环上限（35_guard 的 UNDO_TOO_LARGE 守卫与 40_undo 的环驱逐共用）。
+# undo 环上限（write_guards 的 UNDO_TOO_LARGE 守卫与 undo 的环驱逐共用）。
 ED_UNDO_MAX_ENTRIES = 5
 ED_UNDO_MAX_BYTES = 5 * 1024 * 1024
 

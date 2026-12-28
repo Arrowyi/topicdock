@@ -7,7 +7,7 @@
 # 载荷传输统一选 `--from-file <json>`（mirror knowledgedock 的 `--from-file` 纪律：缺失/不可读/
 # 非 UTF-8/非 JSON → 结构化错误；文件顶层必须是 JSON 对象）。
 
-import json  # 标准库；10_store 已导入，此处显式声明载荷解码依赖
+import json  # 标准库；store 已导入，此处显式声明载荷解码依赖
 
 _ED_ENTITY_PAYLOAD_KEYS = frozenset(
     (

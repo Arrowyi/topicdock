@@ -1,6 +1,6 @@
 # `knowledgedock` CLI Contract (schema_version: 1)
 
-Ground truth = the engine (`tools/knowledgedock/layers/`). Every `--json` output is a single JSON object carrying `"schema_version": 1`; keys are sorted and Unicode is emitted raw (`ensure_ascii=False`). Human (non-`--json`) output is a narrow-terminal short-line layout of the same payload. `argparse` usage errors exit **2** natively. All mutating commands emit one `--json` payload per invocation except `knowledgedock serve`, which prints its start line then blocks.
+Ground truth = the engine (`tools/knowledgedock/engine/`). Every `--json` output is a single JSON object carrying `"schema_version": 1`; keys are sorted and Unicode is emitted raw (`ensure_ascii=False`). Human (non-`--json`) output is a narrow-terminal short-line layout of the same payload. `argparse` usage errors exit **2** natively. All mutating commands emit one `--json` payload per invocation except `knowledgedock serve`, which prints its start line then blocks.
 
 **Store layout:** `<store_root>/` holds the Markdown SSOT (`docs/*.md`, `books/*.md`, `captures/<slug>/<capture_id>.md`, `assets/<slug>/**`), the versioned category-label store `<store_root>/categories.json` (`{"schema_version": 1, "labels": {"<cat_slug>": "<label>"}}`, source file — not in `.gitignore`, written exclusively by `knowledgedock category set|remove`), and discardable derived state in `.kd/` (`store.json`, `knowledgedock.db`, `site/`, `undo/`, `.lock`).
 

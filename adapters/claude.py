@@ -26,6 +26,7 @@ from .base import (
     skills_root_for,
     spec_for,
 )
+from .protocol_loader import load_host_protocols
 
 
 class ClaudeAdapter(ClientAdapter):
@@ -104,7 +105,7 @@ class ClaudeAdapter(ClientAdapter):
         }
         if ctx.stop_guard_enabled:
             entries["PostToolUse"] = [{
-                "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+                "matcher": load_host_protocols().post_tool_matcher(self.name),
                 "hooks": [command_item(
                     ["post-tool-use", "--client", self.name, "--stdin"],
                 )],

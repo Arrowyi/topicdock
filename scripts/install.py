@@ -47,6 +47,7 @@ from adapters import (  # noqa: E402
     PRODUCT_SPECS,
 )
 from adapters.base import InstallContext, GlobalRuleSharingPolicy  # noqa: E402
+from adapters.protocol_loader import load_host_env  # noqa: E402
 
 _CLIENT_NAMES = CLIENT_NAMES
 # 兼容旧属性名（外部脚本可能读取）；值由注册表/spec 派生，不再硬编码。
@@ -66,6 +67,8 @@ EXIT_UNWRITABLE = 1
 EXIT_USAGE = 2
 
 _EXIT_CODE_LINE = _TD_SPEC.exit_code_line
+
+_SESSION_ENV_SCRUB_KEYS = tuple(load_host_env().SESSION_ENV_SCRUB_KEYS)
 
 _WATERMARK_FILE_RE = re.compile(r"^[a-z0-9-]+-[0-9a-f]{16}\.json$")
 _WATERMARK_LOCK_RE = re.compile(r"^[a-z0-9-]+-[0-9a-f]{16}\.json\.lock$")
@@ -276,16 +279,37 @@ def _make_block_factory(spec):
 
 
 def _ensure_engine(spec=None) -> None:
-    """构建产物缺失时以本文件解释器自动运行 scripts/build.py。"""
+    """构建产物缺失时以本文件解释器自动运行 scripts/build.py。
+
+    topicdock 的独立钩子同为构建产物（`--tool topicdock` 同时写出引擎与钩子），
+    任一缺失即重建并要求两者都存在（区分「引擎构建失败」与「钩子仍缺失」错误）；
+    非构建管理的钩子（experiencedock 受管源码文件）缺失时直接报错并点名该钩子
+    文件，绝不误报为引擎构建失败。
+    """
     spec = spec or _TD_SPEC
-    engine = _effective_paths(spec)["engine_path"]
-    if engine.is_file():
-        return
-    subprocess.run(
-        [sys.executable, str(_BUILD), "--tool", spec.tool], check=True
-    )
-    if not engine.is_file():
-        raise SystemExit(f"构建产物 {spec.engine_output_rel} 生成失败")
+    paths = _effective_paths(spec)
+    engine = paths["engine_path"]
+    hook = paths["hook_script_source"]
+    hook_is_built = spec.tool == _TD_SPEC.tool
+
+    def _missing(path) -> bool:
+        return path is not None and not Path(path).is_file()
+
+    if not engine.is_file() or (hook_is_built and _missing(hook)):
+        subprocess.run(
+            [sys.executable, str(_BUILD), "--tool", spec.tool], check=True
+        )
+        if not engine.is_file():
+            raise SystemExit(f"构建产物 {spec.engine_output_rel} 生成失败")
+        if hook_is_built and _missing(hook):
+            raise SystemExit(
+                f"钩子构建产物 {Path(hook).name} 生成失败（{hook}）"
+            )
+    if _missing(hook):
+        raise SystemExit(
+            f"钩子脚本缺失: {hook}（非 scripts/build.py 构建管理的文件；"
+            "请确认仓库分发资产完整）"
+        )
 
 
 def _init_global_store(engine_path: Path, notes: list, spec=None) -> None:
@@ -1125,9 +1149,7 @@ def _doctor_engine(engine: Path, dest, spec=None):
         env["TOPICDOCK_WATERMARK_DIR"] = str(work_watermarks)
         env["TOPICDOCK_STOP_GUARD_DIR"] = str(work_stop_guard)
         for key in (
-            "OPENCODE_SESSION_ID",
-            "TOPICDOCK_SESSION_ID",
-            "TOPICDOCK_CLIENT",
+            *_SESSION_ENV_SCRUB_KEYS,
             "KNOWLEDGEDOCK_DIR",
             "EXPERIENCEDOCK_DIR",
         ):

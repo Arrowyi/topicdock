@@ -2,7 +2,7 @@
 # 守卫优先（Guard-First Ordering）：全部非变更检查（INTERRUPTED_OP、SHA / plan_token、
 # 后续里程碑注册的 SHRINK_GUARD / PENDING_CAPTURES、UNDO_TOO_LARGE）在排他
 # FileLock 内、写任何 pending undo 条目之前执行；任一拒绝 → 0 磁盘写入。
-# 本分片只做只读判定；落盘与 undo 环在 40_undo。
+# 本分片只做只读判定；落盘与 undo 环在 undo。
 
 KD_GUARD_INTERRUPTED_OP = "INTERRUPTED_OP"
 KD_GUARD_SHA_PLAN = "SHA_PLAN"
@@ -20,8 +20,8 @@ KD_GUARD_ORDER = (
     KD_GUARD_UNDO_TOO_LARGE,
 )
 
-# 单次 op 的 undo 条目载荷上限（5 MB；35_guard 的 UNDO_TOO_LARGE 守卫与
-# 40_undo 的环上限共用同一常量）。
+# 单次 op 的 undo 条目载荷上限（5 MB；write_guards 的 UNDO_TOO_LARGE 守卫与
+# undo 的环上限共用同一常量）。
 KD_UNDO_MAX_BYTES = 5 * 1024 * 1024
 
 KD_FILE_KIND_REPLACE = "replace"

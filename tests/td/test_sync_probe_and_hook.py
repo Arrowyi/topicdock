@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -37,6 +38,8 @@ _ENV_KEYS = (
     "XDG_STATE_HOME",
     "TOPICDOCK_WATERMARK_DIR",
     "TOPICDOCK_STOP_GUARD_DIR",
+    "CURSOR_AGENT",
+    "CURSOR_CONVERSATION_ID",
     "CURSOR_VERSION",
     "CURSOR_PROJECT_DIR",
     "GROK_HOOK_EVENT",
@@ -527,6 +530,76 @@ class TestWatermarkContract(SyncTestCase):
         os.environ["TOPICDOCK_CLIENT"] = "cursor"
         run_cli_json(["use", "alpha", "--store-dir", str(store), "--json"])
         self.assertTrue(self._wm_path("cursor", "only-td").is_file())
+
+    def test_cursor_conversation_env_records_cursor_watermark(self):
+        store = make_store()
+        code, _saved = self._save_topic(store, "alpha")
+        self.assertEqual(code, 0)
+        os.environ["CURSOR_CONVERSATION_ID"] = "ac8-cursor-probe"
+        code, _mounted = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        path = self._wm_path("cursor", "ac8-cursor-probe")
+        self.assertEqual(
+            path.name, topicdock._watermark_file_name("cursor", "ac8-cursor-probe")
+        )
+        self.assertTrue(path.is_file())
+        json_names = sorted(
+            item.name for item in self.watermark_dir.iterdir()
+            if item.name.endswith(".json")
+        )
+        self.assertEqual(json_names, [path.name])
+        entry = self._load_wm("cursor", "ac8-cursor-probe")["topics"]["alpha"]
+        self.assertNotIn("last_save_at", entry, "读路径不写 last_save_at")
+        # 写路径盖 last_save_at，且仍只落 cursor 一份水位
+        code, _created = self._save_topic(store, "beta")
+        self.assertEqual(code, 0)
+        payload = self._load_wm("cursor", "ac8-cursor-probe")
+        self.assertIn("beta", payload["topics"])
+        self.assertIn("last_save_at", payload["topics"]["beta"])
+        self.assertEqual(
+            sorted(
+                item.name for item in self.watermark_dir.iterdir()
+                if item.name.endswith(".json")
+            ),
+            [path.name],
+        )
+
+    def test_cursor_and_topicdock_same_id_deduplicate_to_one_file(self):
+        store = make_store()
+        code, _saved = self._save_topic(store, "alpha")
+        self.assertEqual(code, 0)
+        os.environ["CURSOR_CONVERSATION_ID"] = "ac8-same-id"
+        os.environ["TOPICDOCK_SESSION_ID"] = "ac8-same-id"
+        os.environ["TOPICDOCK_CLIENT"] = "cursor"
+        code, _mounted = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            sorted(
+                item.name for item in self.watermark_dir.iterdir()
+                if item.name.endswith(".json")
+            ),
+            [topicdock._watermark_file_name("cursor", "ac8-same-id")],
+        )
+        self.assertIn("alpha", self._load_wm("cursor", "ac8-same-id")["topics"])
+
+    def test_opencode_and_cursor_env_record_two_files(self):
+        store = make_store()
+        code, _saved = self._save_topic(store, "alpha")
+        self.assertEqual(code, 0)
+        os.environ["OPENCODE_SESSION_ID"] = "ac8-oc"
+        os.environ["CURSOR_CONVERSATION_ID"] = "ac8-cur"
+        code, _mounted = run_cli_json(
+            ["use", "alpha", "--store-dir", str(store), "--json"]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(self._wm_path("opencode", "ac8-oc").is_file())
+        self.assertTrue(self._wm_path("cursor", "ac8-cur").is_file())
+        self.assertIn("alpha", self._load_wm("opencode", "ac8-oc")["topics"])
+        self.assertIn("alpha", self._load_wm("cursor", "ac8-cur")["topics"])
 
     def test_use_without_selector_list_mode_records_nothing(self):
         store = make_store()
@@ -1315,11 +1388,122 @@ class TestHookSafety(SyncTestCase):
             command = topicdock_hook.build_launcher(
                 python_bin, script, ["probe", "--session-id", "x"]
             )
-            self.assertIn("; exit 0", command)
+            self.assertIn(" || true ; }", command)
+            self.assertTrue(command.endswith("; }"))
             proc = subprocess.run(
                 ["sh", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    @unittest.skipUnless(
+        shutil.which("sh") and shutil.which("bash"),
+        "sh and bash are required for the heredoc round-trip",
+    )
+    def test_launcher_brace_group_binds_heredoc_stdin_and_absorbs_failure(self):
+        """AC5：POSIX 花括号组把宿主 heredoc stdin 绑定到钩子进程（探针/钩子
+        拿到完整 JSON stdin），且缺解释器/缺脚本在 `sh -ec` 下被
+        `{ ... || true ; }` 吸收仍整组退出 0（`set -e` 宿主安全）。"""
+        import topicdock_hook
+
+        real_hook = str(
+            Path(__file__).resolve().parent.parent.parent / "scripts" / "topicdock_hook.py"
+        )
+        shells = ["sh", "bash"]
+        if shutil.which("zsh"):
+            shells.append("zsh")
+        for shell in shells:
+            with self.subTest(shell=shell):
+                env_file = self.tmp_root / f"hook-env-{shell}.sh"
+                command = topicdock_hook.build_launcher(
+                    sys.executable, real_hook,
+                    [
+                        "session-start", "--stdin", "--client", "trae",
+                        "--env-file", str(env_file),
+                    ],
+                )
+                self.assertTrue(command.startswith("{ "))
+                self.assertTrue(command.endswith(" || true ; }"))
+                script = (
+                    command + " <<'CURSOR_HOOK_EOF'\n"
+                    + json.dumps({"session_id": f"sess-{shell}"})
+                    + "\nCURSOR_HOOK_EOF\n"
+                )
+                proc = subprocess.run(
+                    [shell, "-ec", script],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                # 钩子收到完整 JSON stdin：session-start 把 stdin 里的
+                # session_id 写进 env 文件（session_id 缺失时不会有该行）。
+                text = env_file.read_text(encoding="utf-8")
+                self.assertIn(f'export TOPICDOCK_SESSION_ID="sess-{shell}"', text)
+                self.assertIn('export TOPICDOCK_CLIENT="trae"', text)
+
+        for python_bin, script_path in (
+            (str(self.tmp_root / "no-such-python"), real_hook),
+            (sys.executable, str(self.tmp_root / "no-such-hook.py")),
+        ):
+            command = topicdock_hook.build_launcher(python_bin, script_path, ["probe"])
+            proc = subprocess.run(
+                ["sh", "-ec", command],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    @unittest.skipUnless(
+        shutil.which("sh") and shutil.which("bash"),
+        "sh and bash are required for the launcher parity subtests",
+    )
+    def test_launcher_parity_with_adapters_base(self):
+        """双实现并存钉：`topicdock_hook.build_launcher` 与
+        `adapters.base.build_hook_command` 对相同参数字节一致。"""
+        import topicdock_hook
+        from adapters.base import build_hook_command
+
+        real_hook = str(
+            Path(__file__).resolve().parent.parent.parent / "scripts" / "topicdock_hook.py"
+        )
+        shapes = [
+            (sys.executable, real_hook, (), {}),
+            (
+                "/Applications/Python 3.13/bin/python3",
+                "/Users/a b/skill scripts/topicdock_hook.py",
+                ["probe", "--session-id", "x"],
+                {},
+            ),
+            (
+                "/opt/py3.9/bin/python3",
+                "/tmp/o'brien/topicdock_hook.py",
+                ["session-start", "--client", "trae"],
+                {},
+            ),
+            (
+                r"C:\Program Files\Python\python.exe",
+                r"C:\Users\o'brien\topicdock_hook.py",
+                ["probe"],
+                {"shell": "powershell"},
+            ),
+            (
+                "/usr/bin/python3",
+                "/path/hook.py",
+                ["probe", "post-tool-use"],
+                {"managed_by": "experiencedock"},
+            ),
+            (
+                "/usr/bin/python3",
+                "/path/hook.py",
+                ["probe"],
+                {"shell": "powershell", "managed_by": "experiencedock"},
+            ),
+        ]
+        for python_bin, hook_script, extra_args, kwargs in shapes:
+            with self.subTest(python_bin=python_bin, kwargs=kwargs):
+                self.assertEqual(
+                    topicdock_hook.build_launcher(
+                        python_bin, hook_script, extra_args, **kwargs
+                    ),
+                    build_hook_command(python_bin, hook_script, extra_args, **kwargs),
+                )
 
     def test_windows_uri_and_powershell_quoting_units(self):
         from pathlib import PureWindowsPath
@@ -2339,6 +2523,338 @@ class StopGuardTestCase(SyncTestCase):
         self.assertEqual(after, before)
 
 
+class TestProtocolDataParity(StopGuardTestCase):
+    """C3/C4 协议切片行为保持：编辑工具集恒为 5 名集合，env 文件路由逐客户端不变。"""
+
+    _EDIT_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "ApplyPatch")
+    _CLIENTS = (
+        "cursor", "claude", "trae", "trae-cn", "opencode", "generic",
+        "unknown-host",
+    )
+
+    def _protocols(self):
+        from adapters.protocol_loader import load_host_env, load_host_protocols
+        return load_host_env(), load_host_protocols()
+
+    def test_protocol_modules_cached_and_dual_use_shape(self):
+        host_env, host_protocols = self._protocols()
+        from adapters.protocol_loader import load_host_env, load_host_protocols
+        self.assertIs(host_env, load_host_env())
+        self.assertIs(host_protocols, load_host_protocols())
+        with self.assertRaises(AttributeError):
+            host_protocols.CLIENT_HOOK_PROTOCOLS[0].name = "x"
+        self.assertEqual(
+            tuple(host_env.SESSION_ENV_SCRUB_KEYS),
+            (
+                "OPENCODE_SESSION_ID", "CURSOR_AGENT", "CURSOR_CONVERSATION_ID",
+                "TOPICDOCK_SESSION_ID", "TOPICDOCK_CLIENT",
+            ),
+        )
+        self.assertEqual(
+            [binding.session_env for binding in host_env.HOST_ENV_BINDINGS],
+            ["OPENCODE_SESSION_ID", "CURSOR_CONVERSATION_ID", "TOPICDOCK_SESSION_ID"],
+        )
+
+    def test_resolve_session_identities_matches_engine_keys(self):
+        host_env, _ = self._protocols()
+        resolve = host_env.resolve_session_identities
+        self.assertEqual(list(resolve({})), [])
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve({"OPENCODE_SESSION_ID": "oc"})],
+            [("opencode", "oc")],
+        )
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve({"TOPICDOCK_SESSION_ID": "td"})],
+            [("generic", "td")],
+        )
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve(
+                {"TOPICDOCK_SESSION_ID": "td", "TOPICDOCK_CLIENT": "trae"}
+            )],
+            [("trae", "td")],
+        )
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve({
+                "OPENCODE_SESSION_ID": "oc",
+                "TOPICDOCK_SESSION_ID": "td",
+                "TOPICDOCK_CLIENT": "trae",
+            })],
+            [("opencode", "oc"), ("trae", "td")],
+        )
+        # AC8 Cursor：仅 CURSOR_CONVERSATION_ID → cursor（不要求 CURSOR_AGENT）
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve(
+                {"CURSOR_CONVERSATION_ID": "cur"}
+            )],
+            [("cursor", "cur")],
+        )
+        # CURSOR + TOPICDOCK(client=cursor, 同 id) → 去重为一条
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve({
+                "CURSOR_CONVERSATION_ID": "same",
+                "TOPICDOCK_SESSION_ID": "same",
+                "TOPICDOCK_CLIENT": "cursor",
+            })],
+            [("cursor", "same")],
+        )
+        # OPENCODE + CURSOR → 两条独立入口（opencode 在前）
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve({
+                "OPENCODE_SESSION_ID": "oc",
+                "CURSOR_CONVERSATION_ID": "cur",
+            })],
+            [("opencode", "oc"), ("cursor", "cur")],
+        )
+        # 去重按 (归一化 client slug, session_id)，先见者保留
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve({
+                "OPENCODE_SESSION_ID": "same",
+                "TOPICDOCK_SESSION_ID": "same",
+                "TOPICDOCK_CLIENT": "OpenCode",
+            })],
+            [("opencode", "same")],
+        )
+        os.environ["TOPICDOCK_SESSION_ID"] = "env-default"
+        self.assertEqual(
+            [(x.client, x.session_id) for x in resolve()],
+            [("generic", "env-default")],
+        )
+
+    def test_edit_tool_set_and_matchers_per_client(self):
+        _, host_protocols = self._protocols()
+        expected_others = frozenset(self._EDIT_TOOLS)
+        expected_cursor = frozenset(self._EDIT_TOOLS) | frozenset(
+            ("StrReplace", "EditNotebook")
+        )
+        self.assertEqual(
+            [entry.name for entry in host_protocols.CLIENT_HOOK_PROTOCOLS],
+            ["cursor", "claude", "trae", "trae-cn", "opencode", "generic"],
+        )
+        for client in self._CLIENTS:
+            with self.subTest(client=client):
+                expected = (
+                    expected_cursor if client == "cursor" else expected_others
+                )
+                self.assertEqual(host_protocols.all_edit_tools(client), expected)
+                if client == "unknown-host":
+                    self.assertEqual(
+                        host_protocols.get_client_protocol(client).name, "generic"
+                    )
+        self.assertEqual(
+            host_protocols.post_tool_matcher("trae"), "Write|Edit|RunCommand"
+        )
+        self.assertEqual(
+            host_protocols.post_tool_matcher("trae-cn"), "Write|Edit|RunCommand"
+        )
+        self.assertEqual(
+            host_protocols.post_tool_matcher("claude"),
+            "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        )
+        self.assertEqual(
+            host_protocols.post_tool_matcher("cursor"),
+            "Write|StrReplace|EditNotebook|Shell",
+        )
+        self.assertEqual(
+            host_protocols.get_client_protocol("cursor").session_env_fallbacks,
+            ("CURSOR_CONVERSATION_ID", "TOPICDOCK_SESSION_ID"),
+        )
+        self.assertEqual(
+            host_protocols.get_client_protocol("claude").env_file_var,
+            "CLAUDE_ENV_FILE",
+        )
+        for client in ("trae", "trae-cn", "generic", "opencode"):
+            self.assertEqual(
+                host_protocols.get_client_protocol(client).env_file_var,
+                "TRAE_ENV_FILE",
+            )
+        self.assertEqual(
+            host_protocols.get_client_protocol("opencode").env_delivery_mode,
+            "none",
+        )
+        self.assertEqual(
+            host_protocols.get_client_protocol("cursor").env_delivery_mode,
+            "json_stdout",
+        )
+
+    def test_post_tool_use_counts_all_protocol_edit_tools_for_every_client(self):
+        for index, client in enumerate(self._CLIENTS):
+            with self.subTest(client=client):
+                session = f"proto-edit-{index}"
+                expected_tools = (
+                    (*self._EDIT_TOOLS, "StrReplace", "EditNotebook")
+                    if client == "cursor"
+                    else self._EDIT_TOOLS
+                )
+                for tool in expected_tools:
+                    if client == "cursor":
+                        payload = {
+                            "conversation_id": session, "tool_name": tool,
+                            "tool_input": {},
+                            "tool_output": {"exitCode": 0, "stdout": ""},
+                        }
+                    else:
+                        payload = {"session_id": session, "tool_name": tool}
+                    self._hook_ok(
+                        ["post-tool-use", "--client", client, "--stdin"], payload
+                    )
+                for extra_tool in ("Bash", "RunCommand", "Read"):
+                    if client == "cursor":
+                        payload = {
+                            "conversation_id": session, "tool_name": extra_tool,
+                            "tool_input": {},
+                            "tool_output": {"exitCode": 0, "stdout": ""},
+                        }
+                    else:
+                        payload = {"session_id": session, "tool_name": extra_tool}
+                    self._hook_ok(
+                        ["post-tool-use", "--client", client, "--stdin"], payload
+                    )
+                guard = self._read_guard(client, session)
+                self.assertEqual(
+                    guard["turn_files_changed"], len(expected_tools), client
+                )
+                self.assertEqual(
+                    guard["cumulative_files_changed"], len(expected_tools), client
+                )
+
+    def test_cursor_str_replace_and_edit_notebook_increment_edit_counters(self):
+        session = "ac9-cursor-edits"
+        for expected, tool_name in enumerate(("StrReplace", "EditNotebook"), 1):
+            with self.subTest(tool_name=tool_name):
+                self._hook_ok(
+                    ["post-tool-use", "--client", "cursor", "--stdin"],
+                    {
+                        "conversation_id": session,
+                        "tool_name": tool_name,
+                        "tool_input": {},
+                        "tool_output": {"exitCode": 0, "stdout": ""},
+                    },
+                )
+                guard = self._read_guard("cursor", session)
+                self.assertEqual(guard["turn_files_changed"], expected)
+                self.assertEqual(guard["cumulative_files_changed"], expected)
+
+    def test_cursor_session_id_falls_back_to_conversation_env(self):
+        env_session = "ac9-env-fallback"
+        self._hook_ok(
+            ["post-tool-use", "--client", "cursor", "--stdin"],
+            {"tool_name": "StrReplace"},
+            extra_env={"CURSOR_CONVERSATION_ID": env_session},
+        )
+        guard = self._read_guard("cursor", env_session)
+        self.assertEqual(guard["turn_files_changed"], 1)
+        self.assertEqual(guard["cumulative_files_changed"], 1)
+        # CURSOR_CONVERSATION_ID 优先于 TOPICDOCK_SESSION_ID 回落
+        self._hook_ok(
+            ["post-tool-use", "--client", "cursor", "--stdin"],
+            {"tool_name": "Write"},
+            extra_env={
+                "CURSOR_CONVERSATION_ID": env_session,
+                "TOPICDOCK_SESSION_ID": "ac9-ignored-td",
+            },
+        )
+        self.assertEqual(
+            self._read_guard("cursor", env_session)["turn_files_changed"], 2
+        )
+        self.assertEqual(self._read_guard("cursor", "ac9-ignored-td"), {})
+
+    def test_session_start_env_file_routing_per_client(self):
+        routing = (
+            ("claude", "CLAUDE_ENV_FILE"),
+            ("trae", "TRAE_ENV_FILE"),
+            ("trae-cn", "TRAE_ENV_FILE"),
+            ("generic", "TRAE_ENV_FILE"),
+            ("unknown-host", "TRAE_ENV_FILE"),
+            ("opencode", "TRAE_ENV_FILE"),
+        )
+        for index, (client, expected_var) in enumerate(routing):
+            with self.subTest(client=client):
+                session = f"proto-env-{index}"
+                trae_file = self.tmp_root / f"proto-{index}-trae.sh"
+                claude_file = self.tmp_root / f"proto-{index}-claude.sh"
+                files = {
+                    "TRAE_ENV_FILE": trae_file,
+                    "CLAUDE_ENV_FILE": claude_file,
+                }
+                self._hook_ok(
+                    ["session-start", "--client", client, "--stdin"],
+                    {"session_id": session},
+                    extra_env={key: str(value) for key, value in files.items()},
+                )
+                expected_file = files[expected_var]
+                other_key = (
+                    "CLAUDE_ENV_FILE"
+                    if expected_var == "TRAE_ENV_FILE"
+                    else "TRAE_ENV_FILE"
+                )
+                other_file = files[other_key]
+                self.assertTrue(expected_file.is_file(), client)
+                self.assertFalse(other_file.exists(), client)
+                text = expected_file.read_text(encoding="utf-8")
+                self.assertIn(f'export TOPICDOCK_SESSION_ID="{session}"', text)
+                self.assertIn(f'export TOPICDOCK_CLIENT="{client}"', text)
+
+
+class TestKernelPurityAndAdapterTaxonomy(StopGuardTestCase):
+    """AC7 源码纯度 + C5 HookHostAdapter 分类学调度。"""
+
+    def _repo_root(self):
+        return Path(__file__).resolve().parent.parent.parent
+
+    def test_guard_kernel_has_no_client_key_branching(self):
+        source = (
+            self._repo_root()
+            / "tools"
+            / "topicdock"
+            / "hook"
+            / "guard_kernel.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("client_key ==", source)
+        self.assertNotIn("client_key !=", source)
+        self.assertNotIn("client_key in", source)
+
+    def test_watermark_recorder_source_is_host_name_free(self):
+        import re
+        source = (
+            self._repo_root()
+            / "tools"
+            / "topicdock"
+            / "engine"
+            / "watermark_recorder.py"
+        ).read_text(encoding="utf-8")
+        hits = re.findall(
+            r"\b(?:opencode|cursor|claude|trae|grok|codex)\b",
+            source,
+            re.IGNORECASE,
+        )
+        self.assertEqual(hits, [])
+
+    def test_get_host_adapter_taxonomy_and_protocol_names(self):
+        import topicdock_hook
+        cases = (
+            ("opencode", topicdock_hook.OpenCodeHostAdapter),
+            ("claude", topicdock_hook.ClaudeHostAdapter),
+            ("trae", topicdock_hook.TraeHostAdapter),
+            ("trae-cn", topicdock_hook.TraeCnHostAdapter),
+            ("cursor", topicdock_hook.CursorHostAdapter),
+            ("generic", topicdock_hook.GenericHostAdapter),
+        )
+        for client, expected_cls in cases:
+            with self.subTest(client=client):
+                adapter = topicdock_hook.get_host_adapter(client)
+                self.assertIs(type(adapter), expected_cls)
+                self.assertIsInstance(adapter, topicdock_hook.HookHostAdapter)
+                self.assertEqual(adapter.protocol.name, client)
+        for key in ("unknown-host", None, ""):
+            with self.subTest(key=key):
+                adapter = topicdock_hook.get_host_adapter(key)
+                self.assertIs(type(adapter), topicdock_hook.GenericHostAdapter)
+                self.assertEqual(adapter.protocol.name, "generic")
+        normalized = topicdock_hook.get_host_adapter("  OpenCode  ")
+        self.assertIs(type(normalized), topicdock_hook.OpenCodeHostAdapter)
+        self.assertEqual(normalized.protocol.name, "opencode")
+
+
 class TestStopGuardKernel(StopGuardTestCase):
     # ---------- AC2 (a) ----------
 
@@ -2448,6 +2964,71 @@ class TestStopGuardKernel(StopGuardTestCase):
                         session_started=False)
         proc = self._stop_claude("c2", text=anchor_text)
         self.assertEqual(proc.stdout, b"")
+
+    def test_ac2c_anchor_unproven_requires_zero_cursor_last_save_at(self):
+        # The pre-M4 predicate applied the cursor_last_save_at == 0.0 conjunct
+        # to ALL non-opencode clients: a positive older save timestamp proves
+        # propagation and must reach Phase C rescue instead of the anchor bypass.
+        anchor_text = "Done.\n⚓ TopicDock: alpha (H001@abcdef123456)"
+        T = time.time() - 50.0
+        save_at = T - 10.0
+        clients = ("claude", "trae", "cursor", "generic", "unknown-host")
+
+        def run_stop(client, session):
+            if client == "claude":
+                return self._stop_claude(session, text=anchor_text)
+            if client == "trae":
+                return self._stop_trae(session, text=anchor_text)
+            if client == "cursor":
+                return self._stop_cursor(session, text=anchor_text)
+            return self._hook_ok(
+                ["stop-check", "--client", client, "--stdin"],
+                {"session_id": session,
+                 "last_assistant_message": anchor_text,
+                 "stop_hook_active": False},
+            )
+
+        def seed_guard(client, session, cursor_last_save_at):
+            self._mounted(client, session)
+            self._write_guard(
+                client, session,
+                turn_started_at=T,
+                turn_seq=1,
+                last_counted_turn_seq=0,
+                turn_files_changed=1,
+                turn_tool_calls=1,
+                cumulative_files_changed=1,
+                session_started=False,
+                cursor_last_save_at=cursor_last_save_at,
+            )
+
+        for index, client in enumerate(clients):
+            with self.subTest(client=client, case="positive-save-at-rescues"):
+                session = f"ac2c-pos-{index}"
+                seed_guard(client, session, save_at)
+                proc = run_stop(client, session)
+                self.assertTrue(proc.stdout, (client, proc.stdout))
+                payload = json.loads(proc.stdout.decode("utf-8"))
+                if client == "cursor":
+                    self.assertIn("followup_message", payload)
+                    self.assertIn("1-line no-op", payload["followup_message"])
+                else:
+                    self.assertEqual(payload["decision"], "block", payload)
+                    self.assertIn("1-line no-op", payload["reason"])
+                guard = self._read_guard(client, session)
+                self.assertEqual(guard["reminded_turn_started_at"], T)
+                self.assertEqual(guard["reminded_turn_seq"], 1)
+                self.assertTrue(guard["pending_rescue_eval"])
+
+            with self.subTest(client=client, case="zero-save-at-bypasses"):
+                session = f"ac2c-zero-{index}"
+                seed_guard(client, session, 0.0)
+                proc = run_stop(client, session)
+                self.assertEqual(proc.stdout, b"")
+                guard = self._read_guard(client, session)
+                self.assertIsNone(guard.get("reminded_turn_started_at"))
+                self.assertIsNone(guard.get("reminded_turn_seq"))
+                self.assertFalse(guard.get("pending_rescue_eval"))
 
     # ---------- AC2 (d) ----------
 
