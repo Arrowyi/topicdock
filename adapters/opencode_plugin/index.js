@@ -37,12 +37,20 @@
 // while `ctx.session.context({sessionID})` returns Session.Message.Info
 // records (`type: "user" | "synthetic" | "assistant"`, assistant parts in
 // `content`, `snapshot.files`), with a bounded legacy fallback to
-// `role`/`parts` when `type`/`content` are absent. Telemetry aggregates across
-// all assistant records of the final turn (since the last user-or-synthetic
-// record): tool calls summed, snapshot.files unioned, final assistant text
-// only. Parentage must be proven via `ctx.session.get` (existing session with
-// `parentID === undefined`) before ANY probe/guard activity; lookup failure
-// or missing session fails open.
+// `role`/`parts` when `type`/`content` are absent. A turn boundary is a
+// genuine user record or a TopicDock stop-guard synthetic; other typed
+// "synthetic" records (e.g. subagent completions) are skipped, so the
+// boundary scan continues past them. Telemetry aggregates across all
+// assistant records after that boundary: tool calls summed over every
+// `type === "tool"` part, and files unioned from `snapshot.files` plus
+// write/edit/patch tool parts (state/input or part/input path fields, or
+// `state.input.patchText` header paths for the patch tool), normalized
+// against the project root (`ctx.location.project.directory`, falling back
+// to `ctx.location.directory`): relative edit paths resolve against the
+// session location directory and absolute paths under the anchor become
+// anchor-relative. Parentage must be proven via `ctx.session.get` (existing
+// session with `parentID === undefined`) before ANY probe/guard activity;
+// lookup failure or missing session fails open.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -60,6 +68,11 @@ const STOP_GUARD_DESCRIPTION = "TopicDock: 检查是否需要保存本轮进展"
 const STOP_GUARD_METADATA_KEY = "topicdock_stop_guard";
 const METADATA_BLOCK_KEYS = ["topicdock_pointer", "topicdock_nudge"];
 const MIN_METADATA_VERSION = [2, 3, 0];
+const EDIT_TOOL_NAMES = new Set([
+  "write", "edit", "patch", "multiedit", "notebookedit",
+  "apply_patch", "applypatch",
+]);
+const PATCH_TOOL_NAMES = new Set(["patch", "apply_patch", "applypatch"]);
 
 /** Host-import-free pure helper (QS2): append one normalized pointer block.
  *
@@ -446,14 +459,22 @@ function snapshotFileKeys(record) {
   return [];
 }
 
+/** A turn boundary is a genuine user record (typed or legacy role-only) or
+ * a TopicDock stop-guard synthetic; any other synthetic record is skipped
+ * and the downward boundary scan continues past it. */
+function isTurnBoundaryRecord(record) {
+  const kind = recordKind(record);
+  if (kind === "user") return true;
+  return kind === "synthetic" && isStopGuardMarker(record);
+}
+
 /** All assistant records in the final assistant run: every record after the
- * last user-or-synthetic record (the turn spans multiple assistant steps). */
+ * turn boundary (the turn spans multiple assistant steps). */
 function collectTurnAssistantRecords(messages, finalAssistantIndex) {
   const upper = Math.min(finalAssistantIndex, messages.length - 1);
   let boundary = -1;
   for (let i = upper; i >= 0; i -= 1) {
-    const kind = recordKind(messages[i]);
-    if (kind === "user" || kind === "synthetic") {
+    if (isTurnBoundaryRecord(messages[i])) {
       boundary = i;
       break;
     }
@@ -465,18 +486,180 @@ function collectTurnAssistantRecords(messages, finalAssistantIndex) {
   return records;
 }
 
-function extractTurnTelemetry(messages, finalAssistant) {
+/** POSIX join/resolve of a relative path against an absolute base directory. */
+function resolvePosixJoin(baseDir, relativePath) {
+  const segments = [];
+  for (const segment of (baseDir + "/" + relativePath).split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") segments.pop();
+    else segments.push(segment);
+  }
+  return "/" + segments.join("/");
+}
+
+/** Anchor = project root when available, else the location directory. */
+function locationAnchor(ctxLocation) {
+  if (!ctxLocation || typeof ctxLocation !== "object") return null;
+  const project = ctxLocation.project;
+  if (
+    project && typeof project === "object" &&
+    typeof project.directory === "string" && project.directory
+  ) {
+    return project.directory;
+  }
+  if (typeof ctxLocation.directory === "string" && ctxLocation.directory) {
+    return ctxLocation.directory;
+  }
+  return null;
+}
+
+/** Absolute path under the anchor becomes POSIX anchor-relative; an absolute
+ * path outside the anchor keeps its absolute form. */
+function anchorRelativeKey(absolutePath, ctxLocation) {
+  const anchor = locationAnchor(ctxLocation);
+  if (anchor && absolutePath.startsWith(anchor + "/")) {
+    return absolutePath.slice(anchor.length + 1);
+  }
+  return absolutePath;
+}
+
+/** Edit/patch path key: RELATIVE paths (including "./" forms) resolve against
+ * the session location directory (raw string kept when no location is
+ * known), then absolute results are anchored against the project root. */
+function normalizeEditPathKey(rawPath, ctxLocation) {
+  if (rawPath.startsWith("/")) return anchorRelativeKey(rawPath, ctxLocation);
+  const sessionDir =
+    ctxLocation && typeof ctxLocation === "object" &&
+    typeof ctxLocation.directory === "string" && ctxLocation.directory
+      ? ctxLocation.directory
+      : null;
+  if (!sessionDir) return rawPath;
+  return anchorRelativeKey(resolvePosixJoin(sessionDir, rawPath), ctxLocation);
+}
+
+/** snapshot.files entries are project-root-relative; only absolute entries
+ * are re-anchored, everything else stays as given. */
+function normalizeSnapshotKey(key, ctxLocation) {
+  if (typeof key === "string" && key.startsWith("/")) {
+    return anchorRelativeKey(key, ctxLocation);
+  }
+  return key;
+}
+
+/** First path-like field on an edit tool part: state.input.* then input.*,
+ * each trying path / file_path / filePath in order. */
+function editPartPathField(part, state) {
+  const sources = [
+    state && typeof state.input === "object" ? state.input : null,
+    part.input && typeof part.input === "object" ? part.input : null,
+  ];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const field of ["path", "file_path", "filePath"]) {
+      const value = source[field];
+      if (typeof value === "string" && value) return value;
+    }
+  }
+  return "";
+}
+
+/** Column-0 patch headers inside patchText. "*** Move to:" contributes BOTH
+ * the preceding "*** Update File:" source path and the move destination;
+ * patch body lines (+/-/space/@@) and "*** End of ..." style lines never
+ * match. Only state.input.patchText is scanned. */
+function patchTextFileKeys(patchText) {
+  if (typeof patchText !== "string") return [];
+  const keys = [];
+  let updateSource = null;
+  for (const line of patchText.split("\n")) {
+    let match = /^\*\*\* Update File:\s*(.+?)\s*$/.exec(line);
+    if (match) {
+      updateSource = match[1];
+      keys.push(match[1]);
+      continue;
+    }
+    match = /^\*\*\* Add File:\s*(.+?)\s*$/.exec(line);
+    if (match) {
+      keys.push(match[1]);
+      continue;
+    }
+    match = /^\*\*\* Delete File:\s*(.+?)\s*$/.exec(line);
+    if (match) {
+      keys.push(match[1]);
+      continue;
+    }
+    match = /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
+    if (match) {
+      if (updateSource !== null) keys.push(updateSource);
+      keys.push(match[1]);
+    }
+  }
+  return keys;
+}
+
+/** File keys contributed by one record's edit tool parts. Path-bearing tools
+ * (write/edit/multiedit/notebookedit) fall back to part.id then a
+ * deterministic record/part key; patch tools (patch/apply_patch/applypatch)
+ * parse state.input.patchText headers and contribute NOTHING when no header
+ * parses (never inflating what snapshot.files may already cover). Parts
+ * with state.status "error"/"failed" are skipped entirely. */
+function editToolFileKeys(parts, recordIndex, ctxLocation) {
+  const keys = [];
+  for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+    const part = parts[partIndex];
+    if (!part || typeof part !== "object") continue;
+    const type = typeof part.type === "string" ? part.type.toLowerCase() : "";
+    if (type !== "tool") continue;
+    const name = typeof part.name === "string" ? part.name.toLowerCase() : "";
+    if (!EDIT_TOOL_NAMES.has(name)) continue;
+    const state = part.state && typeof part.state === "object" ? part.state : null;
+    if (state && (state.status === "error" || state.status === "failed")) {
+      continue;
+    }
+    const rawPath = editPartPathField(part, state);
+    if (rawPath) {
+      keys.push(normalizeEditPathKey(rawPath, ctxLocation));
+      continue;
+    }
+    if (PATCH_TOOL_NAMES.has(name)) {
+      // patch/apply_patch: paths come from state.input.patchText headers
+      // only; zero parsed headers contribute zero keys (no id fallback).
+      const patchText =
+        state && state.input && typeof state.input.patchText === "string"
+          ? state.input.patchText
+          : "";
+      for (const raw of patchTextFileKeys(patchText)) {
+        keys.push(normalizeEditPathKey(raw, ctxLocation));
+      }
+      continue;
+    }
+    if (typeof part.id === "string" && part.id) {
+      keys.push(part.id);
+      continue;
+    }
+    keys.push(`record-${recordIndex}-part-${partIndex}`);
+  }
+  return keys;
+}
+
+function extractTurnTelemetry(messages, finalAssistant, ctxLocation) {
   const records = collectTurnAssistantRecords(messages, finalAssistant.index);
   let toolCalls = 0;
   const files = new Set();
-  for (const record of records) {
-    for (const part of assistantParts(record)) {
+  records.forEach((record, recordIndex) => {
+    const parts = assistantParts(record);
+    for (const part of parts) {
       if (!part || typeof part !== "object") continue;
       const type = typeof part.type === "string" ? part.type.toLowerCase() : "";
       if (type === "tool") toolCalls += 1;
     }
-    for (const key of snapshotFileKeys(record)) files.add(key);
-  }
+    for (const key of snapshotFileKeys(record)) {
+      files.add(normalizeSnapshotKey(key, ctxLocation));
+    }
+    for (const key of editToolFileKeys(parts, recordIndex, ctxLocation)) {
+      files.add(key);
+    }
+  });
   const texts = [];
   for (const part of assistantParts(finalAssistant.message)) {
     if (!part || typeof part !== "object") continue;
@@ -496,9 +679,11 @@ function extractTurnTelemetry(messages, finalAssistant) {
   };
 }
 
-/** stop_hook_active: the latest user/synthetic record is our rescue synthetic
- * iff its `type === "synthetic"` and `metadata.topicdock_stop_guard === true`
- * (legacy role-only records: marker metadata alone). */
+/** stop_hook_active: scanning from the end, a genuine typed user record is
+ * false; a typed synthetic counts only when it is our stop-guard marker
+ * (`metadata.topicdock_stop_guard === true`) while other synthetics are
+ * skipped (legacy role-only user/synthetic records keep the marker-alone
+ * discriminator). */
 function latestUserStopHookActive(messages) {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const record = messages[i];
@@ -507,7 +692,9 @@ function latestUserStopHookActive(messages) {
     if (kind !== "user" && kind !== "synthetic") continue;
     const marker = isStopGuardMarker(record);
     if (typeof record.type === "string" && record.type) {
-      return kind === "synthetic" && marker;
+      if (kind === "user") return false;
+      if (marker) return true;
+      continue; // non-guard typed synthetic: keep scanning upward
     }
     return marker; // legacy role-only discriminator
   }
@@ -588,7 +775,7 @@ export default Plugin.define({
         if (handledKeys.has(dedupKey)) return;
         rememberBounded(handledKeys, dedupKey, true, HANDLED_KEY_LIMIT);
         const telemetry = finalAssistant
-          ? extractTurnTelemetry(messages, finalAssistant)
+          ? extractTurnTelemetry(messages, finalAssistant, ctx?.location)
           : { turnFilesChanged: 0, turnToolCalls: 0, lastAssistantMessage: "" };
         const payload = {
           session_id: sessionID,

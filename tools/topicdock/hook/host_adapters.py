@@ -446,10 +446,14 @@ class HookHostAdapter(ABC):
 
     def classify_tool(self, data: dict):
         name = _tool_name(data)
+        key = name.strip().lower()
+        edit_tools = {
+            tool.strip().lower() for tool in all_edit_tools(self.protocol.name)
+        }
         return ToolSignal(
             name=name,
-            is_edit=name in all_edit_tools(self.protocol.name),
-            is_shell=name.strip().lower() == "shell",
+            is_edit=key in edit_tools or key == "apply_patch",
+            is_shell=key == "shell",
         )
 
     def observe_tool_after_count(self, signal, data: dict, guard: dict):

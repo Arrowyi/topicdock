@@ -2717,6 +2717,42 @@ class TestProtocolDataParity(StopGuardTestCase):
                     guard["cumulative_files_changed"], len(expected_tools), client
                 )
 
+    def test_classify_tool_case_and_snake_tolerances_count_as_edits(self):
+        counted = ("write", "EDIT", "MultiEdit", "notebookedit", "apply_patch",
+                   "ApplyPatch")
+        not_counted = ("Read", "bash", "RunCommand", "read")
+        session = "ac9-case-tolerant-edits"
+        for tool_name in counted:
+            self._hook_ok(
+                ["post-tool-use", "--client", "claude", "--stdin"],
+                {"session_id": session, "tool_name": tool_name},
+            )
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["turn_files_changed"], len(counted))
+        self.assertEqual(guard["cumulative_files_changed"], len(counted))
+        for tool_name in not_counted:
+            self._hook_ok(
+                ["post-tool-use", "--client", "claude", "--stdin"],
+                {"session_id": session, "tool_name": tool_name},
+            )
+        guard = self._read_guard("claude", session)
+        self.assertEqual(guard["turn_files_changed"], len(counted))
+        self.assertEqual(guard["cumulative_files_changed"], len(counted))
+        self.assertEqual(guard["turn_tool_calls"], len(counted) + len(not_counted))
+        cursor_session = "ac9-case-tolerant-cursor"
+        for tool_name in ("StrReplace", "strreplace"):
+            self._hook_ok(
+                ["post-tool-use", "--client", "cursor", "--stdin"],
+                {
+                    "conversation_id": cursor_session, "tool_name": tool_name,
+                    "tool_input": {},
+                    "tool_output": {"exitCode": 0, "stdout": ""},
+                },
+            )
+        guard = self._read_guard("cursor", cursor_session)
+        self.assertEqual(guard["turn_files_changed"], 2)
+        self.assertEqual(guard["cumulative_files_changed"], 2)
+
     def test_cursor_str_replace_and_edit_notebook_increment_edit_counters(self):
         session = "ac9-cursor-edits"
         for expected, tool_name in enumerate(("StrReplace", "EditNotebook"), 1):

@@ -4648,6 +4648,376 @@ assert.deepStrictEqual(readCalls()[0].argv, [
 console.log("M3_CONFIG_FALSE_OK");
 """
 
+_M1_TELEMETRY_DRIVER = r"""
+import assert from "node:assert";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import mod from "./plugin/index.js";
+
+const pyBin = process.env.TOPICDOCK_TEST_PY;
+assert.ok(pyBin, "TOPICDOCK_TEST_PY missing");
+const stage = process.cwd();
+const callsLog = join(stage, "calls.log");
+const stdinLog = join(stage, "stdin.log");
+
+function writeConfig(hookScript, extra = {}) {
+  writeFileSync(
+    join(stage, "plugin", "plugin-config.json"),
+    JSON.stringify({ v: 1, managed_by: "topicdock", python_bin: pyBin, hook_script: hookScript, ...extra }),
+  );
+}
+function clearLogs() {
+  for (const p of [callsLog, stdinLog]) { try { unlinkSync(p); } catch {} }
+}
+function readLines(path) {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split("\n").filter((line) => line.trim() !== "");
+}
+function readStdinPayloads() { return readLines(stdinLog).map((line) => JSON.parse(line)); }
+
+function makeCtx(opts = {}) {
+  const handlers = {};
+  const calls = { synthetic: [] };
+  const ctx = {
+    app: { version: "2.4.4" },
+    location: opts.location,
+    session: {
+      hook(name, fn) { handlers[name] = fn; },
+      async get() { return {}; },
+      async context() {
+        return typeof opts.messages === "function" ? opts.messages() : (opts.messages || []);
+      },
+      async synthetic(payload) { calls.synthetic.push(payload); },
+    },
+    event: {
+      subscribe() {
+        return { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) };
+      },
+    },
+  };
+  mod.setup(ctx);
+  return { handlers, calls };
+}
+
+// Surface B helpers: explicit-metadata synthetic + edit tool parts.
+function userMsg(id, text, metadata) {
+  return { type: "user", id, content: text, metadata: metadata || {} };
+}
+function syntheticMsg(id, text, metadata) {
+  return { type: "synthetic", id, content: text, metadata: metadata || {} };
+}
+function namedTool(name) {
+  return { type: "tool", name, state: { status: "completed", input: {} } };
+}
+function assistantMsg(id, text, opts = {}) {
+  const content = [];
+  if (text) content.push({ type: "text", text });
+  for (let i = 0; i < (opts.tools || 0); i += 1) {
+    content.push({ type: "tool", name: "bash" });
+  }
+  for (const spec of opts.editParts || []) {
+    content.push({
+      type: "tool",
+      name: spec.name || "edit",
+      state: {
+        status: spec.status === undefined ? "pending" : spec.status,
+        input: spec.patchText
+          ? { patchText: spec.patchText }
+          : (spec.input || { path: spec.path }),
+      },
+    });
+  }
+  if (opts.rawParts) content.push(...opts.rawParts);
+  return { type: "assistant", id, content, snapshot: { files: opts.files || [] } };
+}
+
+const PROJ_LOCATION = {
+  directory: "/proj",
+  project: { id: "p", directory: "/proj", canonical: "/proj" },
+};
+
+// S-B1 (AC1): a non-guard subagent synthetic must NOT truncate the turn.
+writeConfig(join(stage, "stub_hook_resume.py"));
+clearLogs();
+const sb1Messages = [
+  userMsg("u1", "do work"),
+  assistantMsg("a1", "working", { tools: 7, editParts: [{ path: "/ext/a.md" }] }),
+  syntheticMsg("s-sub", "subagent completed", {
+    source: "subagent", childID: "ses-x", agent: "build", state: "completed",
+  }),
+  assistantMsg("a2", "more work", { tools: 2, editParts: [{ path: "/ext/b.md" }] }),
+];
+let env = makeCtx({ location: PROJ_LOCATION, messages: () => sb1Messages });
+await env.handlers["experimental.idle"]({ sessionID: "sb1" });
+let payloads = readStdinPayloads();
+assert.strictEqual(payloads.length, 1);
+assert.strictEqual(
+  payloads[0].turn_tool_calls, 11,
+  "S-B1: tool calls must span records past the subagent synthetic",
+);
+assert.strictEqual(
+  payloads[0].turn_files_changed, 2,
+  "S-B1: out-of-snapshot edit parts must count",
+);
+assert.strictEqual(payloads[0].stop_hook_active, false, "S-B1: no rescue in progress");
+
+// S-B2 (AC2a/2b/2d): same-path dedup, error/failed skip, non-edit tools +0.
+clearLogs();
+const sb2Messages = [
+  userMsg("u2", "edit same file twice"),
+  assistantMsg("b1", "editing", {
+    editParts: [
+      { path: "/ext/dup.md" },
+      { path: "/ext/dup.md" },
+      { path: "/ext/err.md", status: "error" },
+      { path: "/ext/fail.md", status: "failed" },
+    ],
+    rawParts: [
+      namedTool("bash"), namedTool("shell"),
+      namedTool("read"), namedTool("execute"),
+      { type: "tool" },
+    ],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb2Messages });
+await env.handlers["experimental.idle"]({ sessionID: "sb2" });
+payloads = readStdinPayloads();
+assert.strictEqual(payloads.length, 1);
+assert.strictEqual(
+  payloads[0].turn_files_changed, 1,
+  "S-B2: same path dedups to one key; error/failed parts add zero",
+);
+assert.strictEqual(
+  payloads[0].turn_tool_calls, 9,
+  "S-B2: all tool parts (incl. nameless) still counted",
+);
+
+// S-B3 (AC2): absolute edit under the project anchor dedups with snapshot key.
+clearLogs();
+const sb3Messages = [
+  userMsg("u3", "root session"),
+  assistantMsg("c1", "edited", {
+    files: ["src/a.js"],
+    editParts: [{ path: "/proj/src/a.js" }],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb3Messages });
+await env.handlers["experimental.idle"]({ sessionID: "sb3" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 1,
+  "S-B3: absolute edit under anchor dedups with snapshot key",
+);
+
+// S-B3 subdir: relative edit resolves against the session dir, then anchors.
+const subdirLocation = { directory: "/repo/sub", project: { directory: "/repo" } };
+for (const [label, raw] of [["plain", "a.js"], ["dot-slash", "./a.js"]]) {
+  clearLogs();
+  const messages = () => [
+    userMsg("u3b", "subdir session"),
+    assistantMsg("c2", "edited", {
+      files: ["sub/a.js"],
+      editParts: [{ input: { path: raw } }],
+    }),
+  ];
+  env = makeCtx({ location: subdirLocation, messages });
+  await env.handlers["experimental.idle"]({ sessionID: "sb3-" + label });
+  payloads = readStdinPayloads();
+  assert.strictEqual(
+    payloads[0].turn_files_changed, 1,
+    "S-B3/" + label + ": relative edit must anchor to the project root",
+  );
+}
+
+// S-B4 (AC2e patch): headers parse, dedup, anchor, zero-inflate, error skip.
+const patchSame = "*** Begin Patch\n*** Update File: /ext/patched.md\n+line\n*** End Patch";
+clearLogs();
+const sb4aMessages = [
+  userMsg("u4a", "patch twice"),
+  assistantMsg("p1", "patching", {
+    editParts: [
+      { name: "patch", patchText: patchSame },
+      { name: "patch", patchText: patchSame },
+    ],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb4aMessages });
+await env.handlers["experimental.idle"]({ sessionID: "sb4a" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 1,
+  "S-B4a: two identical patch parts dedup to one file",
+);
+
+clearLogs();
+const patchMulti = [
+  "*** Begin Patch",
+  "*** Update File: a.md",
+  "@@",
+  "*** Move to: b.md",
+  "*** Add File: c.md",
+  "+content",
+  "*** End Patch",
+].join("\n");
+const sb4bMessages = [
+  userMsg("u4b", "multi patch"),
+  assistantMsg("p2", "patching", {
+    editParts: [{ name: "patch", patchText: patchMulti }],
+  }),
+];
+env = makeCtx({ messages: () => sb4bMessages }); // no location: raw relative keys tolerated
+await env.handlers["experimental.idle"]({ sessionID: "sb4b" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 3,
+  "S-B4b: Update+Move to contributes source+destination, Add File adds one",
+);
+
+clearLogs();
+const patchAnchor = "*** Begin Patch\n*** Update File: /proj/src/b.js\n+line\n*** End Patch";
+const sb4cMessages = [
+  userMsg("u4c", "anchored patch"),
+  assistantMsg("p3", "patching", {
+    files: ["src/b.js"],
+    editParts: [{ name: "apply_patch", patchText: patchAnchor }],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb4cMessages });
+await env.handlers["experimental.idle"]({ sessionID: "sb4c" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 1,
+  "S-B4c: patch path under anchor dedups with snapshot key",
+);
+
+clearLogs();
+const sb4dMessages = [
+  userMsg("u4d", "unparseable patch"),
+  assistantMsg("p4", "patching", {
+    files: ["only.txt"],
+    editParts: [{
+      name: "patch",
+      patchText: "*** Begin Patch\n+just a line\n*** End Patch",
+    }],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb4dMessages });
+await env.handlers["experimental.idle"]({ sessionID: "sb4d" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 1,
+  "S-B4d: header-less patch inflates nothing; snapshot file still counts",
+);
+
+clearLogs();
+const sb4eMessages = [
+  userMsg("u4e", "failed patch"),
+  assistantMsg("p5", "patching", {
+    files: ["v.txt"],
+    editParts: [{ name: "patch", patchText: patchSame, status: "error" }],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb4eMessages });
+await env.handlers["experimental.idle"]({ sessionID: "sb4e" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 1,
+  "S-B4e: error-status patch part skipped entirely",
+);
+
+// S-B5 (AC3): stop-guard synthetic is the boundary; trailing non-guard
+// subagent synthetic must not flip stop_hook_active to false.
+clearLogs();
+const sb5Messages = [
+  userMsg("u5", "first turn"),
+  assistantMsg("d1", "did stuff", { tools: 2 }),
+  syntheticMsg("g1", "rescue", { topicdock_stop_guard: true }),
+  assistantMsg("d2", "follow-up", { editParts: [{ path: "/ext/f.md" }] }),
+  syntheticMsg("g2", "subagent completed", { source: "subagent", state: "completed" }),
+  assistantMsg("d3", "saved"),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb5Messages });
+await env.handlers["experimental.idle"]({ sessionID: "sb5" });
+payloads = readStdinPayloads();
+assert.strictEqual(payloads.length, 1);
+assert.strictEqual(
+  payloads[0].stop_hook_active, true,
+  "S-B5: guard synthetic wins past a trailing subagent synthetic",
+);
+assert.strictEqual(
+  payloads[0].turn_tool_calls, 1,
+  "S-B5: only records after the guard synthetic aggregate",
+);
+assert.strictEqual(
+  payloads[0].turn_files_changed, 1,
+  "S-B5: follow-up edit part counts once",
+);
+
+// S-B6: path-shape recognition, part.id fallback, fail-open tolerance.
+clearLogs();
+const sb6aMessages = [
+  userMsg("u6a", "shapes"),
+  assistantMsg("e1", "shapes", {
+    editParts: [
+      { input: { file_path: "/ext/one.md" } },
+      { input: { file_path: "/ext/two.md" } },
+    ],
+    rawParts: [{ type: "tool", name: "edit", input: { path: "/ext/three.md" } }],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb6aMessages });
+await env.handlers["experimental.idle"]({ sessionID: "sb6a" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 3,
+  "S-B6: state.input.file_path and part.input.path both recognized",
+);
+
+clearLogs();
+const sb6bMessages = [
+  userMsg("u6b", "id fallback"),
+  assistantMsg("e2", "writes", {
+    rawParts: [
+      { type: "tool", name: "write", state: { status: "completed" }, id: "part-aaa" },
+      { type: "tool", name: "write", state: { status: "completed" }, id: "part-bbb" },
+    ],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb6bMessages });
+await env.handlers["experimental.idle"]({ sessionID: "sb6b" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads[0].turn_files_changed, 2,
+  "S-B6: path-less edit parts fall back to distinct part.id keys",
+);
+
+clearLogs();
+const sb6cMessages = [
+  userMsg("u6c", "garbage tolerance"),
+  assistantMsg("e3", "weird", {
+    files: [{ nested: true }],
+    rawParts: [null, { type: 5 }, { type: "tool", name: "edit" }, { type: "tool", state: null }],
+  }),
+];
+env = makeCtx({ location: PROJ_LOCATION, messages: () => sb6cMessages });
+await env.handlers["experimental.idle"]({ sessionID: "sb6c" });
+payloads = readStdinPayloads();
+assert.strictEqual(
+  payloads.length, 1,
+  "S-B6: malformed parts must not throw out of the handler",
+);
+assert.strictEqual(
+  payloads[0].turn_tool_calls, 2,
+  "S-B6: tool counting tolerates malformed shapes",
+);
+assert.strictEqual(
+  payloads[0].turn_files_changed, 2,
+  "S-B6: fallback keys stay deterministic on malformed parts",
+);
+
+console.log("M1_TELEMETRY_OK");
+"""
+
 
 class TestOpenCodePlugin(InstallLayoutTestCase):
     """M3：OpenCode V2 薄插件（design M8/C3）安装/卸载对称、manifest、--dest、QS2。"""
@@ -4983,6 +5353,35 @@ class TestOpenCodePlugin(InstallLayoutTestCase):
             node, stage, "run_m3_config_false.mjs", _M3_CONFIG_FALSE_DRIVER
         )
         self.assertIn("M3_CONFIG_FALSE_OK", proc.stdout)
+
+    def test_m1_turn_telemetry_blind_spots_via_node(self):
+        """M1：turn 遥测盲区——非守卫 synthetic 不截断轮；edit/patch 部件文件
+        与 snapshot.files 联合去重并按 project-root 归一；stop_hook_active
+        越过尾随非守卫 synthetic；path 形态识别、part.id 回落与 fail-open。"""
+        node, stage = self._stage_node_plugin()
+        probe = json.dumps(
+            {
+                "v": 1,
+                "status": "OK",
+                "changed": True,
+                "items": [],
+                "pointer": _M3_POINTER,
+                "nudge": _M3_NUDGE,
+                "turn_started_at": _M3_TURN_STAMP,
+            }
+        ) + "\n"
+        resume = json.dumps(
+            {
+                "action": "resume",
+                "reason": "[TopicDock stop-guard] save now.",
+                "description": "TopicDock stop-guard rescue",
+            }
+        ) + "\n"
+        _write_m3_stub(stage, "stub_hook_resume.py", probe_stdout=probe, stop_stdout=resume)
+        proc = self._run_node_driver(
+            node, stage, "run_m1_telemetry.mjs", _M1_TELEMETRY_DRIVER
+        )
+        self.assertIn("M1_TELEMETRY_OK", proc.stdout)
 
 
 class TestM7StopGuardPluginKernelBridge(InstallLayoutTestCase):
